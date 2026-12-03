@@ -282,4 +282,7 @@ See [CLAUDE.md](CLAUDE.md) for the architecture and invariants.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Sam.
+kfuse is released under the [MIT license](LICENSE). Copyright (c) 2026 Sam.
+
+A verbatim copy of the [Apache License 2.0](LICENSE-APACHE) text is also kept in
+this repository. It does not alter the terms of the MIT license above.
