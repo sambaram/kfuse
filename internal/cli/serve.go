@@ -1,0 +1,185 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/sambaram/kfuse/internal/proxy"
+	"github.com/sambaram/kfuse/internal/scanner"
+)
+
+// ServeOptions configures the standalone loopback proxy used by IDE agents.
+type ServeOptions struct {
+	BudgetUSD         float64
+	Mode              scanner.Mode
+	Port              int
+	Stderr            io.Writer
+	AnthropicUpstream string
+	OpenAIUpstream    string
+	Allowlist         []string
+	LogPath           string
+	// Ready, if non-nil, receives the bound address once the listener is up.
+	// Tests use it to connect before cancelling the context.
+	Ready func(addr net.Addr)
+}
+
+// ServeSummary is the post-session report for `kfuse serve`.
+type ServeSummary struct {
+	SpentUSD         float64
+	BudgetUSD        float64
+	BudgetTripped    bool
+	SecretsCaught    int64
+	SecretRequests   int64
+	RedactedRequests int64
+	BlockedRequests  int64
+	BudgetRejected   int64
+	Requests         int64
+	LogPath          string
+	LogErr           string
+}
+
+// Serve runs the loopback proxy on a fixed port until ctx is cancelled. It is
+// the background counterpart to Run: no child process is launched, so IDE
+// extensions can point their custom base URL at kfuse continuously.
+func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Mode == "" {
+		opts.Mode = scanner.ModeRedact
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = os.Stderr
+	}
+	if opts.Port < 0 || opts.Port > 65535 {
+		return ServeSummary{}, fmt.Errorf("port must be between 0 and 65535")
+	}
+
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return ServeSummary{}, fmt.Errorf("listen on %s (is another kfuse running?): %w", listenAddr, err)
+	}
+
+	sess, err := newSession(sessionConfig{
+		BudgetUSD:         opts.BudgetUSD,
+		Mode:              opts.Mode,
+		Stderr:            opts.Stderr,
+		AnthropicUpstream: opts.AnthropicUpstream,
+		OpenAIUpstream:    opts.OpenAIUpstream,
+		Allowlist:         opts.Allowlist,
+		LogPath:           opts.LogPath,
+	})
+	if err != nil {
+		_ = listener.Close()
+		return ServeSummary{}, err
+	}
+	defer sess.shutdown("")
+
+	server := &http.Server{
+		Handler:           sess.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          log.New(sess.live, "[kfuse http] ", 0),
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- server.Serve(listener)
+	}()
+
+	printServeBanner(sess, listener.Addr().String(), opts)
+	if opts.Ready != nil {
+		opts.Ready(listener.Addr())
+	}
+
+	var serveFailure error
+	shutDownServer := true
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		// Serve returned on its own; the channel is already drained.
+		shutDownServer = false
+		_ = listener.Close()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveFailure = fmt.Errorf("proxy server: %w", err)
+		}
+	}
+	if shutDownServer {
+		serveFailure = shutdownServer(server, listener, serveErr)
+	}
+
+	stats := sess.handler.Stats()
+	snapshot := sess.tracker.Snapshot()
+	summary := ServeSummary{
+		SpentUSD:         snapshot.SpentUSD,
+		BudgetUSD:        snapshot.LimitUSD,
+		BudgetTripped:    snapshot.Tripped,
+		SecretsCaught:    stats.SecretsCaught,
+		SecretRequests:   stats.SecretRequests,
+		RedactedRequests: stats.RedactedRequests,
+		BlockedRequests:  stats.BlockedRequests,
+		BudgetRejected:   stats.BudgetRejected,
+		Requests:         stats.Requests,
+		LogPath:          sess.logPath,
+		LogErr:           sess.logErr,
+	}
+	sess.shutdown(fmt.Sprintf("[KFUSE] serve stopped: spend=$%.6f tripped=%t secrets=%d requests=%d",
+		snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught, stats.Requests))
+	printServeSummary(sess.ui, summary)
+	return summary, serveFailure
+}
+
+func printServeBanner(sess *session, addr string, opts ServeOptions) {
+	base := "http://" + addr
+	fmt.Fprintln(sess.ui, "\n[KFUSE] ================= KFUSE SERVE ===================")
+	fmt.Fprintf(sess.ui, "[KFUSE] listening   : %s (loopback only)\n", base)
+	fmt.Fprintf(sess.ui, "[KFUSE] Anthropic   : %s%s\n", base, proxy.AnthropicPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] OpenAI      : %s%s  (with /v1: %s%s/v1)\n",
+		base, proxy.OpenAIPrefix, base, proxy.OpenAIPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] budget      : $%.2f (mode %s)\n", opts.BudgetUSD, opts.Mode)
+	switch {
+	case sess.alerts != nil:
+		fmt.Fprintf(sess.ui, "[KFUSE] session log : %s\n", sess.logPath)
+	case sess.logErr != "":
+		fmt.Fprintf(sess.ui, "[KFUSE] session log : disabled (%s)\n", sess.logErr)
+	}
+	fmt.Fprintln(sess.ui, "[KFUSE] press Ctrl+C to stop")
+	fmt.Fprintln(sess.ui, "[KFUSE] ===================================================")
+}
+
+func printServeSummary(w io.Writer, summary ServeSummary) {
+	percent := 0.0
+	if summary.BudgetUSD > 0 {
+		percent = summary.SpentUSD / summary.BudgetUSD * 100
+	}
+	breaker := "OK"
+	if summary.BudgetTripped {
+		breaker = "TRIPPED - HTTP 429 hard stop active"
+	}
+
+	fmt.Fprintln(w, "\n[KFUSE] ================= SERVE SUMMARY ===================")
+	fmt.Fprintf(w, "[KFUSE] requests       : %d\n", summary.Requests)
+	fmt.Fprintf(w, "[KFUSE] spend          : $%.6f of $%.2f (%.2f%%)\n", summary.SpentUSD, summary.BudgetUSD, percent)
+	fmt.Fprintf(w, "[KFUSE] budget breaker : %s\n", breaker)
+	fmt.Fprintf(w, "[KFUSE] secrets caught : %d in %d request(s)\n", summary.SecretsCaught, summary.SecretRequests)
+	fmt.Fprintf(w, "[KFUSE] secret actions : %d redacted, %d blocked\n", summary.RedactedRequests, summary.BlockedRequests)
+	if summary.BudgetRejected > 0 {
+		fmt.Fprintf(w, "[KFUSE] requests refused by breaker: %d\n", summary.BudgetRejected)
+	}
+	switch {
+	case summary.LogPath != "" && summary.LogErr == "":
+		fmt.Fprintf(w, "[KFUSE] session log    : %s\n", summary.LogPath)
+	case summary.LogPath != "":
+		fmt.Fprintf(w, "[KFUSE] session log    : %s (unavailable: %s)\n", summary.LogPath, summary.LogErr)
+	case summary.LogErr != "":
+		fmt.Fprintf(w, "[KFUSE] session log    : unavailable (%s)\n", summary.LogErr)
+	}
+	fmt.Fprintln(w, "[KFUSE] ===================================================")
+}

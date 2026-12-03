@@ -1,0 +1,327 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sambaram/kfuse/internal/scanner"
+)
+
+func TestEnvWithOverridesPreservesAndReplaces(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"ANTHROPIC_BASE_URL=https://old.example",
+		"OPENAI_BASE_URL=https://old.example",
+		"KFUSE_TEST_MARKER=preserved",
+	}
+	out := envWithOverrides(base,
+		[2]string{"ANTHROPIC_BASE_URL", "http://127.0.0.1:1111/anthropic"},
+		[2]string{"OPENAI_BASE_URL", "http://127.0.0.1:1111/openai"},
+	)
+
+	if countEnv(out, "ANTHROPIC_BASE_URL") != 1 || countEnv(out, "OPENAI_BASE_URL") != 1 {
+		t.Fatalf("duplicate base URL entries: %v", out)
+	}
+	if value, _ := lookupEnv(out, "ANTHROPIC_BASE_URL"); value != "http://127.0.0.1:1111/anthropic" {
+		t.Fatalf("anthropic value = %q", value)
+	}
+	if value, _ := lookupEnv(out, "OPENAI_BASE_URL"); value != "http://127.0.0.1:1111/openai" {
+		t.Fatalf("openai value = %q", value)
+	}
+	if value, _ := lookupEnv(out, "KFUSE_TEST_MARKER"); value != "preserved" {
+		t.Fatalf("marker = %q", value)
+	}
+	if value, _ := lookupEnv(out, "PATH"); value != "/usr/bin" {
+		t.Fatalf("PATH = %q", value)
+	}
+}
+
+func TestRunnerInjectsEnvironmentAndPrintsSummary(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_HELPER") == "1" {
+		fmt.Println("ANTHROPIC=" + os.Getenv("ANTHROPIC_BASE_URL"))
+		fmt.Println("OPENAI=" + os.Getenv("OPENAI_BASE_URL"))
+		fmt.Println("MARKER=" + os.Getenv("KFUSE_MARKER"))
+		os.Exit(0)
+	}
+
+	var stdout, stderr bytes.Buffer
+	env := append(os.Environ(),
+		"GO_WANT_KFUSE_HELPER=1",
+		"KFUSE_MARKER=preserved",
+	)
+	runner := NewRunner(Options{
+		BudgetUSD: 1.00,
+		Mode:      scanner.ModeRedact,
+		Command:   []string{os.Args[0], "-test.run=TestRunnerInjectsEnvironmentAndPrintsSummary"},
+		Stdin:     strings.NewReader(""),
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		Env:       env,
+		LogPath:   filepath.Join(t.TempDir(), "latest.log"),
+	})
+	summary, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v (stderr: %s)", err, stderr.String())
+	}
+	if summary.ExitCode != 0 {
+		t.Fatalf("exit code = %d (stderr: %s)", summary.ExitCode, stderr.String())
+	}
+
+	out := stdout.String()
+	if !strings.Contains(out, "ANTHROPIC=http://127.0.0.1:") || !strings.Contains(out, "/anthropic") {
+		t.Fatalf("child did not see injected Anthropic base URL:\n%s", out)
+	}
+	if !strings.Contains(out, "OPENAI=http://127.0.0.1:") || !strings.Contains(out, "/openai") {
+		t.Fatalf("child did not see injected OpenAI base URL:\n%s", out)
+	}
+	if !strings.Contains(out, "MARKER=preserved") {
+		t.Fatalf("child environment was not preserved:\n%s", out)
+	}
+	if !strings.Contains(stderr.String(), "SESSION SUMMARY") {
+		t.Fatalf("missing summary:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "secrets caught") {
+		t.Fatalf("summary missing secret count:\n%s", stderr.String())
+	}
+}
+
+func TestRunnerRejectsMissingCommandAndBadBudget(t *testing.T) {
+	if _, err := NewRunner(Options{}).Run(context.Background()); err == nil {
+		t.Fatal("expected missing-command error")
+	}
+	if _, err := NewRunner(Options{
+		BudgetUSD: 0,
+		Command:   []string{"does-not-matter"},
+	}).Run(context.Background()); err == nil {
+		t.Fatal("expected invalid-budget error")
+	}
+}
+
+func TestRunnerWritesLiveAlertsToSessionLog(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_ALERT_HELPER") == "1" {
+		client := &http.Client{Timeout: 5 * time.Second}
+		base := os.Getenv("ANTHROPIC_BASE_URL")
+		body := `{"messages":[{"role":"user","content":"sk-ant-api03-AbCdEf0123456789"}]}`
+		resp, err := client.Post(base+"/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			fmt.Println("STATUS=error")
+			os.Exit(1)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		fmt.Printf("STATUS=%d\n", resp.StatusCode)
+		os.Exit(0)
+	}
+
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	var stdout, stderr bytes.Buffer
+	runner := NewRunner(Options{
+		BudgetUSD:         10,
+		Mode:              scanner.ModeBlock,
+		Command:           []string{os.Args[0], "-test.run=TestRunnerWritesLiveAlertsToSessionLog"},
+		Stdin:             strings.NewReader(""),
+		Stdout:            &stdout,
+		Stderr:            &stderr,
+		Env:               append(os.Environ(), "GO_WANT_KFUSE_ALERT_HELPER=1"),
+		AnthropicUpstream: upstream.URL,
+		OpenAIUpstream:    upstream.URL,
+		LogPath:           logPath,
+	})
+	summary, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v (stderr: %s)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "STATUS=403") {
+		t.Fatalf("child did not observe a blocked response:\n%s", stdout.String())
+	}
+	if strings.Contains(stderr.String(), "SECRET DETECTED") {
+		t.Fatalf("live alert reached stderr:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "SESSION SUMMARY") {
+		t.Fatalf("missing summary:\n%s", stderr.String())
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatal("blocked request reached upstream")
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(data)
+	if !strings.Contains(logText, "SECRET DETECTED") || !strings.Contains(logText, "BLOCKED") {
+		t.Fatalf("live alert missing from session log:\n%s", logText)
+	}
+	if strings.Contains(logText, "sk-ant-api03-AbCdEf0123456789") {
+		t.Fatal("session log leaked the secret value")
+	}
+	if summary.SecretsCaught != 1 || summary.BlockedRequests != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	if summary.LogPath != logPath || summary.LogErr != "" {
+		t.Fatalf("summary log fields = %q, %q", summary.LogPath, summary.LogErr)
+	}
+}
+
+func TestRunnerPassesAllowlistToScanner(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_ALLOWLIST_HELPER") == "1" {
+		client := &http.Client{Timeout: 5 * time.Second}
+		base := os.Getenv("ANTHROPIC_BASE_URL")
+		body := `{"messages":[{"role":"user","content":"AKIAZZ7QW3XY4PQR8TST"}]}`
+		resp, err := client.Post(base+"/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			fmt.Println("STATUS=error")
+			os.Exit(1)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		fmt.Printf("STATUS=%d\n", resp.StatusCode)
+		os.Exit(0)
+	}
+
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	var stdout, stderr bytes.Buffer
+	runner := NewRunner(Options{
+		BudgetUSD:         10,
+		Mode:              scanner.ModeBlock,
+		Command:           []string{os.Args[0], "-test.run=TestRunnerPassesAllowlistToScanner"},
+		Stdin:             strings.NewReader(""),
+		Stdout:            &stdout,
+		Stderr:            &stderr,
+		Env:               append(os.Environ(), "GO_WANT_KFUSE_ALLOWLIST_HELPER=1"),
+		AnthropicUpstream: upstream.URL,
+		OpenAIUpstream:    upstream.URL,
+		Allowlist:         []string{"AKIAZZ7QW3XY4PQR8TST"},
+		LogPath:           logPath,
+	})
+	summary, err := runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v (stderr: %s)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "STATUS=200") {
+		t.Fatalf("allowlisted request was not forwarded:\n%s", stdout.String())
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits)
+	}
+	if summary.SecretsCaught != 0 || summary.BlockedRequests != 0 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "SECRET DETECTED") {
+		t.Fatalf("allowlisted value produced an alert:\n%s", data)
+	}
+}
+
+func TestRunnerContextCancellationStopsChildAndShutsDownCleanly(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_CANCEL_HELPER") == "1" {
+		fmt.Println("CHILD_READY")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stdoutReader, stdoutWriter := io.Pipe()
+	defer stdoutReader.Close()
+	defer stdoutWriter.Close()
+	var stderr bytes.Buffer
+
+	runner := NewRunner(Options{
+		BudgetUSD: 1,
+		Mode:      scanner.ModeRedact,
+		Command:   []string{os.Args[0], "-test.run=TestRunnerContextCancellationStopsChildAndShutsDownCleanly"},
+		Stdin:     strings.NewReader(""),
+		Stdout:    stdoutWriter,
+		Stderr:    &stderr,
+		Env:       append(os.Environ(), "GO_WANT_KFUSE_CANCEL_HELPER=1"),
+		LogPath:   filepath.Join(t.TempDir(), "latest.log"),
+	})
+	type result struct {
+		summary Summary
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		summary, err := runner.Run(ctx)
+		done <- result{summary: summary, err: err}
+	}()
+
+	ready := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(stdoutReader).ReadString('\n')
+		ready <- line
+	}()
+	select {
+	case line := <-ready:
+		if !strings.Contains(line, "CHILD_READY") {
+			t.Fatalf("unexpected child output: %q", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("child did not start")
+	}
+
+	cancel()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("Run after cancellation: %v (stderr: %s)", got.err, stderr.String())
+		}
+		if got.summary.ExitCode == 0 {
+			t.Fatal("cancelled child unexpectedly reported a clean zero exit")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner deadlocked after context cancellation")
+	}
+	if !strings.Contains(stderr.String(), "SESSION SUMMARY") {
+		t.Fatalf("missing shutdown summary after cancellation:\n%s", stderr.String())
+	}
+}
+
+func countEnv(env []string, key string) int {
+	count := 0
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && k == key {
+			count++
+		}
+	}
+	return count
+}
+
+func lookupEnv(env []string, key string) (string, bool) {
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}

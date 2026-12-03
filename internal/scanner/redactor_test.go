@@ -1,0 +1,514 @@
+package scanner
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func TestKnownSecretFamiliesAreDetectedAndRedacted(t *testing.T) {
+	tests := []struct {
+		name     string
+		secret   string
+		wantType string
+	}{
+		{"anthropic", "sk-ant-api03-AbCdEf0123456789", TypeAnthropic},
+		{"openai-project", "sk-proj-AbCdEf0123456789_ghIJkl", TypeOpenAI},
+		{"openai-legacy", "sk-AbCdEf0123456789ghIJkl", TypeOpenAI},
+		{"aws", "AKIAZZ7QW3XY4PQR8TST", TypeAWS},
+		{"github-pat", "ghp_1234567890abcdefghijklmnopqrstuvwxyz", TypeGitHub},
+		{"github-fine-grained", "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", TypeGitHub},
+		{"stripe", "sk_live_AbCdEf0123456789ghIJkl", TypeStripe},
+		{"bearer", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345", TypeBearer},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var warning bytes.Buffer
+			s, err := New(ModeRedact, &warning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Appendf(nil, `{"model":"claude-opus-5-5","content":%q}`, test.secret)
+			result, err := s.ScanJSON(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.Modified {
+				t.Fatal("expected body to be modified")
+			}
+			if bytes.Contains(result.Body, []byte(test.secret)) {
+				t.Fatal("secret survived redaction")
+			}
+			if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+test.wantType+"]")) {
+				t.Fatalf("missing %s marker in %s", test.wantType, result.Body)
+			}
+			if len(result.Findings) != 1 || result.Findings[0].Type != test.wantType || result.Findings[0].Count != 1 {
+				t.Fatalf("findings = %+v, want one %s", result.Findings, test.wantType)
+			}
+			if !json.Valid(result.Body) {
+				t.Fatalf("redacted body is not valid JSON: %s", result.Body)
+			}
+			if !strings.Contains(warning.String(), "SECRET DETECTED") {
+				t.Fatal("expected a warning banner")
+			}
+			if strings.Contains(warning.String(), test.secret) {
+				t.Fatal("warning leaked the secret value")
+			}
+		})
+	}
+}
+
+func TestBlockModeLeavesBodyUntouchedAndWarns(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeBlock, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := fmt.Appendf(nil, `{"content":%q}`, secret)
+	original := append([]byte(nil), body...)
+
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Modified {
+		t.Fatal("block mode must not rewrite the payload")
+	}
+	if !bytes.Equal(result.Body, original) {
+		t.Fatal("block mode changed the payload")
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != TypeAnthropic {
+		t.Fatalf("findings = %+v", result.Findings)
+	}
+	if !strings.Contains(warning.String(), "BLOCKED") {
+		t.Fatalf("missing block warning: %s", warning.String())
+	}
+	if strings.Contains(warning.String(), secret) {
+		t.Fatal("warning leaked the secret value")
+	}
+}
+
+func TestHighEntropyEnvAssignment(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := ".env\r\n" +
+		"APP_SECRET=vT7qL2mN9xR4cB8kP6wZ1sH5\r\n" +
+		"LOW_ENTROPY=aaaaaaaaaaaaaaaaaaaaaaaa\r\n" +
+		"API_URL=https://example.com/a/long/path/value\r\n"
+	body := fmt.Appendf(nil, `{"messages":[{"role":"user","content":%q}]}`, content)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified {
+		t.Fatal("expected high-entropy env value to be redacted")
+	}
+	if !bytes.Contains(result.Body, []byte("APP_SECRET=[KFUSE_REDACTED:HIGH_ENTROPY_ENV]")) {
+		t.Fatalf("env value was not redacted: %s", result.Body)
+	}
+	if bytes.Contains(result.Body, []byte("LOW_ENTROPY=[KFUSE_REDACTED")) {
+		t.Fatal("low-entropy value should not be redacted")
+	}
+	if bytes.Contains(result.Body, []byte("API_URL=[KFUSE_REDACTED")) {
+		t.Fatal("URL should not be treated as an env secret")
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvValue {
+		t.Fatalf("findings = %+v", result.Findings)
+	}
+	if !json.Valid(result.Body) {
+		t.Fatal("redacted env body is not valid JSON")
+	}
+}
+
+func TestKnownSecretInEnvIsNotDoubleCounted(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-proj-AbCdEf0123456789_ghIJkl"
+	body := fmt.Appendf(nil, `{"content":%q}`, "OPENAI_API_KEY="+secret)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != TypeOpenAI {
+		t.Fatalf("findings = %+v, want only OPENAI_API_KEY", result.Findings)
+	}
+	if bytes.Contains(result.Body, []byte("HIGH_ENTROPY_ENV")) {
+		t.Fatalf("placeholder was scanned as an env secret: %s", result.Body)
+	}
+}
+
+func TestMultipleOccurrencesAreCounted(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := fmt.Appendf(nil, `{"a":%q,"b":%q}`, secret, secret)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Count != 2 {
+		t.Fatalf("findings = %+v, want count 2", result.Findings)
+	}
+	if bytes.Count(result.Body, []byte("KFUSE_REDACTED")) != 2 {
+		t.Fatalf("expected two markers: %s", result.Body)
+	}
+}
+
+func TestCleanBodyIsUnchanged(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"messages":[{"role":"user","content":"read main.go"}]}`)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Modified || len(result.Findings) != 0 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if warning.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", warning.String())
+	}
+}
+
+func TestMalformedJSONFallsBackToRawScan(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := []byte("not-json " + secret)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || bytes.Contains(result.Body, []byte(secret)) {
+		t.Fatalf("raw fallback did not redact: %s", result.Body)
+	}
+}
+
+func TestTrailingContentCannotBypassRawScan(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := []byte(`{"safe":"ok"} ` + secret)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || bytes.Contains(result.Body, []byte(secret)) {
+		t.Fatalf("trailing secret was not redacted: %s", result.Body)
+	}
+}
+
+func TestSecretInJSONKeyIsDetected(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := fmt.Appendf(nil, `{%q:"value"}`, secret)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || bytes.Contains(result.Body, []byte(secret)) {
+		t.Fatalf("key secret survived redaction: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:ANTHROPIC_API_KEY]")) {
+		t.Fatalf("missing key marker: %s", result.Body)
+	}
+}
+
+func TestShannonEntropy(t *testing.T) {
+	cases := []struct {
+		value string
+		want  float64
+	}{
+		{"", 0},
+		{"aaaa", 0},
+		{"ab", 1},
+		{"abcd", 2},
+	}
+	for _, test := range cases {
+		if got := ShannonEntropy(test.value); got != test.want {
+			t.Fatalf("ShannonEntropy(%q) = %v, want %v", test.value, got, test.want)
+		}
+	}
+}
+
+func TestParseMode(t *testing.T) {
+	for _, input := range []string{"redact", " REDACT ", "Block"} {
+		if _, err := ParseMode(input); err != nil {
+			t.Fatalf("ParseMode(%q): %v", input, err)
+		}
+	}
+	if _, err := ParseMode("allow"); err == nil {
+		t.Fatal("expected invalid mode error")
+	}
+}
+
+func TestDefaultAllowlistSuppressesPublishedExamples(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"access_key":"AKIAIOSFODNN7EXAMPLE","env":"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}`)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Modified || len(result.Findings) != 0 {
+		t.Fatalf("documentation examples were flagged: %+v", result.Findings)
+	}
+	if !bytes.Equal(result.Body, body) {
+		t.Fatalf("documentation examples changed the body: %s", result.Body)
+	}
+	if warning.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", warning.String())
+	}
+}
+
+func TestCustomAllowlistSuppressesSubstringAndRegex(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := NewWithOptions(Options{
+		Mode:      ModeRedact,
+		Warn:      &warning,
+		Allowlist: []string{"AKIAZZ7QW3XY4PQR8TST", `re:^sk-ant-fixture-[0-9]+$`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"aws":"AKIAZZ7QW3XY4PQR8TST","anthropic":"sk-ant-fixture-123456","github":"ghp_1234567890abcdefghijklmnopqrstuvwxyz"}`)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != TypeGitHub || result.Findings[0].Count != 1 {
+		t.Fatalf("findings = %+v, want only GITHUB_TOKEN", result.Findings)
+	}
+	if bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:AWS_ACCESS_KEY_ID]")) ||
+		bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:ANTHROPIC_API_KEY]")) {
+		t.Fatalf("allowlisted credential was redacted: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:GITHUB_TOKEN]")) {
+		t.Fatalf("non-allowlisted credential was not redacted: %s", result.Body)
+	}
+	if strings.Contains(warning.String(), "AWS_ACCESS_KEY_ID") || strings.Contains(warning.String(), "ANTHROPIC_API_KEY") {
+		t.Fatalf("allowlisted findings were reported: %s", warning.String())
+	}
+	if !strings.Contains(warning.String(), "GITHUB_TOKEN") {
+		t.Fatalf("missing GitHub warning: %s", warning.String())
+	}
+}
+
+func TestAllowlistValidationFailsClosed(t *testing.T) {
+	tests := [][]string{
+		{""},
+		{"re:"},
+		{"re:[abc"},
+	}
+	for _, allowlist := range tests {
+		if _, err := NewWithOptions(Options{Mode: ModeRedact, Allowlist: allowlist}); err == nil {
+			t.Fatalf("NewWithOptions accepted invalid allowlist %q", allowlist)
+		}
+	}
+}
+
+func TestDefaultAllowlistReturnsCopy(t *testing.T) {
+	first := DefaultAllowlist()
+	if len(first) == 0 {
+		t.Fatal("expected built-in documentation examples")
+	}
+	first[0] = "mutated"
+	if DefaultAllowlist()[0] == "mutated" {
+		t.Fatal("DefaultAllowlist exposed its backing slice")
+	}
+}
+
+func TestJSONEscapedBearerAndMultilineEnvDumpAreDetected(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer := "AbCdEf0123456789ghIJklMNopQRst"
+	envSecret := "vT7qL2mN9xR4cB8kP6wZ1sH5"
+	content := "request header:\r\nAuthorization: Bearer " + bearer +
+		"\r\n\r\n.env dump:\r\nexport APP_SECRET=" + envSecret + "\r\nLOG_LEVEL=debug"
+	body, err := json.Marshal(map[string]any{
+		"messages": []any{map[string]any{"role": "user", "content": content}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`\r\n`)) {
+		t.Fatalf("test body was not JSON-escaped: %s", body)
+	}
+
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || !json.Valid(result.Body) {
+		t.Fatalf("result was not valid modified JSON: %s", result.Body)
+	}
+	if bytes.Contains(result.Body, []byte(bearer)) || bytes.Contains(result.Body, []byte(envSecret)) {
+		t.Fatalf("escaped secret survived redaction: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+TypeBearer+"]")) {
+		t.Fatalf("bearer header was not detected: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("APP_SECRET=[KFUSE_REDACTED:"+TypeEnvValue+"]")) {
+		t.Fatalf("multiline env value was not detected: %s", result.Body)
+	}
+	if len(result.Findings) != 2 {
+		t.Fatalf("findings = %+v, want bearer and env findings", result.Findings)
+	}
+}
+
+func TestBase64WrappedCredentialsAreDetectedWithoutChangingBenignData(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	encoded := base64.StdEncoding.EncodeToString([]byte("Authorization: Bearer " + secret))
+	doubleEncoded := base64.StdEncoding.EncodeToString([]byte(encoded))
+	benign := base64.StdEncoding.EncodeToString([]byte("hello from a harmless code comment"))
+
+	body, err := json.Marshal(map[string]any{
+		"encoded_header": encoded,
+		"nested":         doubleEncoded,
+		"benign":         benign,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || !json.Valid(result.Body) {
+		t.Fatalf("result was not valid modified JSON: %s", result.Body)
+	}
+	if bytes.Contains(result.Body, []byte(encoded)) || bytes.Contains(result.Body, []byte(doubleEncoded)) {
+		t.Fatalf("encoded credential survived: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte(benign)) {
+		t.Fatalf("benign base64 data was changed: %s", result.Body)
+	}
+	if bytes.Count(result.Body, []byte("[KFUSE_REDACTED:")) != 2 {
+		t.Fatalf("expected two encoded-secret markers: %s", result.Body)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != TypeAnthropic || result.Findings[0].Count != 2 {
+		t.Fatalf("findings = %+v, want two encoded Anthropic keys", result.Findings)
+	}
+}
+
+func TestSensitiveURLQueryValuesAreDetected(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := "R9fK2mQ7xV4cN8sL1pZ6wT3y"
+	urlValue := "https://example.test/callback?access_token=" + token + "&safe=next_page"
+
+	body, err := json.Marshal(map[string]any{"content": urlValue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || bytes.Contains(result.Body, []byte(token)) {
+		t.Fatalf("URL query credential survived: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+TypeQuery+"]")) {
+		t.Fatalf("missing query redaction marker: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("safe=next_page")) {
+		t.Fatalf("non-sensitive query parameter changed: %s", result.Body)
+	}
+
+	textResult := s.ScanText("?api_key=" + token + "&limit=10")
+	if !textResult.Modified || strings.Contains(string(textResult.Body), token) {
+		t.Fatalf("ScanText did not redact query credential: %s", textResult.Body)
+	}
+	if !strings.Contains(string(textResult.Body), "limit=10") {
+		t.Fatalf("ScanText changed benign query parameter: %s", textResult.Body)
+	}
+}
+
+func TestCommonGoAndTypeScriptSnippetsDoNotTrigger(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := `
+package main
+
+import (
+    "encoding/base64"
+    "net/http"
+)
+
+func request(r *http.Request, token string) {
+    r.Header.Set("Authorization", "Bearer "+token)
+    url := "https://api.example.test/v1/items?limit=100&cursor=next_page"
+    data := base64.StdEncoding.EncodeToString([]byte("hello world"))
+    _ = url
+    _ = data
+}
+`
+	content += `
+const headers = { Authorization: ` + "`Bearer ${process.env.API_TOKEN}`" + ` };
+const endpoint = "https://api.example.test/v1/items?limit=100&cursor=next_page";
+const encoded = Buffer.from("hello world").toString("base64");
+`
+	body, err := json.Marshal(map[string]any{
+		"messages": []any{map[string]any{"role": "user", "content": content}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Modified || len(result.Findings) != 0 {
+		t.Fatalf("common source snippets triggered findings: %+v\n%s", result.Findings, result.Body)
+	}
+	if !bytes.Equal(result.Body, body) {
+		t.Fatal("clean source snippets changed during scanning")
+	}
+	if warning.Len() != 0 {
+		t.Fatalf("unexpected warning: %s", warning.String())
+	}
+}

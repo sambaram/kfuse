@@ -1,0 +1,235 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sambaram/kfuse/internal/scanner"
+)
+
+type serveResult struct {
+	summary ServeSummary
+	err     error
+}
+
+func startServe(t *testing.T, opts ServeOptions) (net.Addr, <-chan serveResult, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan net.Addr, 1)
+	opts.Ready = func(addr net.Addr) { ready <- addr }
+	done := make(chan serveResult, 1)
+	go func() {
+		summary, err := Serve(ctx, opts)
+		done <- serveResult{summary: summary, err: err}
+	}()
+
+	select {
+	case addr := <-ready:
+		return addr, done, cancel
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("Serve did not become ready")
+		return nil, nil, nil
+	}
+}
+
+func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if r.URL.Path != "/v1/messages" {
+			t.Errorf("upstream path = %q, want /v1/messages", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	var stderr bytes.Buffer
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	addr, done, cancel := startServe(t, ServeOptions{
+		BudgetUSD:         10,
+		Mode:              scanner.ModeRedact,
+		Port:              0,
+		Stderr:            &stderr,
+		AnthropicUpstream: upstream.URL,
+		OpenAIUpstream:    upstream.URL,
+		LogPath:           logPath,
+	})
+	defer cancel()
+
+	if !strings.HasPrefix(addr.String(), "127.0.0.1:") {
+		t.Fatalf("address = %q, want loopback only", addr)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	body := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}]}`
+	resp, err := client.Post("http://"+addr.String()+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	cancel()
+	var got serveResult
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not stop after cancellation")
+	}
+	if got.err != nil {
+		t.Fatalf("Serve: %v (stderr: %s)", got.err, stderr.String())
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits)
+	}
+	if got.summary.Requests != 1 || got.summary.SecretsCaught != 0 {
+		t.Fatalf("summary = %+v", got.summary)
+	}
+	if got.summary.LogPath != logPath || got.summary.LogErr != "" {
+		t.Fatalf("summary log fields = %q, %q", got.summary.LogPath, got.summary.LogErr)
+	}
+
+	out := stderr.String()
+	if !strings.Contains(out, "KFUSE SERVE") {
+		t.Fatalf("missing startup banner:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr.String()+"/anthropic") {
+		t.Fatalf("banner missing Anthropic endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr.String()+"/openai") {
+		t.Fatalf("banner missing OpenAI endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "budget      : $10.00") {
+		t.Fatalf("banner missing budget:\n%s", out)
+	}
+	if !strings.Contains(out, "session log : "+logPath) {
+		t.Fatalf("banner missing session log:\n%s", out)
+	}
+	if !strings.Contains(out, "SERVE SUMMARY") {
+		t.Fatalf("missing shutdown summary:\n%s", out)
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("session log missing: %v", err)
+	}
+}
+
+func TestServeBlockModeRejectsSecretBeforeUpstream(t *testing.T) {
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	var stderr bytes.Buffer
+	addr, done, cancel := startServe(t, ServeOptions{
+		BudgetUSD:         10,
+		Mode:              scanner.ModeBlock,
+		Port:              0,
+		Stderr:            &stderr,
+		AnthropicUpstream: upstream.URL,
+		OpenAIUpstream:    upstream.URL,
+		LogPath:           filepath.Join(t.TempDir(), "latest.log"),
+	})
+	defer cancel()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	body := `{"messages":[{"role":"user","content":"sk-ant-api03-AbCdEf0123456789"}]}`
+	resp, err := client.Post("http://"+addr.String()+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	if strings.Contains(string(responseBody), "sk-ant-api03-AbCdEf0123456789") {
+		t.Fatal("error response leaked the secret")
+	}
+
+	cancel()
+	var got serveResult
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not stop after cancellation")
+	}
+	if got.err != nil {
+		t.Fatalf("Serve: %v", got.err)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatal("blocked request reached upstream")
+	}
+	if got.summary.BlockedRequests != 1 || got.summary.SecretsCaught != 1 {
+		t.Fatalf("summary = %+v", got.summary)
+	}
+}
+
+func TestServeRejectsInvalidPort(t *testing.T) {
+	for _, port := range []int{-1, 70000} {
+		if _, err := Serve(context.Background(), ServeOptions{
+			Port:   port,
+			Stderr: io.Discard,
+		}); err == nil {
+			t.Fatalf("Serve accepted port %d", port)
+		}
+	}
+}
+
+func TestServePortConflictReturnsCleanErrorWithoutBanner(t *testing.T) {
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	port := held.Addr().(*net.TCPAddr).Port
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	staleLog := []byte("previous session alerts\n")
+	if err := os.WriteFile(logPath, staleLog, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	summary, err := Serve(context.Background(), ServeOptions{
+		BudgetUSD: 1,
+		Mode:      scanner.ModeRedact,
+		Port:      port,
+		Stderr:    &stderr,
+		LogPath:   logPath,
+	})
+	if err == nil {
+		t.Fatal("expected a port-conflict error")
+	}
+	if !strings.Contains(err.Error(), "is another kfuse running?") {
+		t.Fatalf("port-conflict error is not actionable: %v", err)
+	}
+	if summary != (ServeSummary{}) {
+		t.Fatalf("unexpected summary on failed listen: %+v", summary)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("failed listen wrote a startup banner or partial TUI: %s", stderr.String())
+	}
+	logContents, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(logContents, staleLog) {
+		t.Fatalf("failed listen changed the previous session log: %q", logContents)
+	}
+}

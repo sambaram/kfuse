@@ -1,0 +1,18 @@
+# Local build artifacts
+bin/
+/kfuse
+/kfuse.exe
+
+# Local secrets
+*.env
+
+# Test/coverage output
+coverage.out
+*.test
+*.prof
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

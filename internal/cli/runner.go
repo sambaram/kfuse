@@ -1,0 +1,334 @@
+// Package cli runs a child coding agent behind the kfuse loopback proxy.
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sambaram/kfuse/internal/proxy"
+	"github.com/sambaram/kfuse/internal/scanner"
+)
+
+// Options configures one kfuse session.
+type Options struct {
+	BudgetUSD         float64
+	Mode              scanner.Mode
+	Command           []string
+	Stdin             io.Reader
+	Stdout            io.Writer
+	Stderr            io.Writer
+	Env               []string
+	AnthropicUpstream string
+	OpenAIUpstream    string
+	// Allowlist holds user-supplied credential allowlist entries.
+	Allowlist []string
+	// LogPath overrides the live-alert log location. Empty means
+	// ~/.kfuse/latest.log.
+	LogPath string
+}
+
+// Summary is the concise post-session report printed to stderr.
+type Summary struct {
+	ExitCode         int
+	SpentUSD         float64
+	BudgetUSD        float64
+	BudgetTripped    bool
+	SecretsCaught    int64
+	SecretRequests   int64
+	RedactedRequests int64
+	BlockedRequests  int64
+	BudgetRejected   int64
+	Requests         int64
+	LogPath          string
+	LogErr           string
+}
+
+// Runner owns the proxy lifecycle and the child process.
+type Runner struct {
+	opts Options
+}
+
+// NewRunner creates a runner. Run validates the options.
+func NewRunner(opts Options) *Runner {
+	return &Runner{opts: opts}
+}
+
+// Run starts the loopback proxy, launches the child agent, forwards its stdio
+// and termination signals, then shuts the proxy down and prints a summary.
+func (r *Runner) Run(ctx context.Context) (Summary, error) {
+	opts := r.opts
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(opts.Command) == 0 {
+		return Summary{}, fmt.Errorf("no command supplied")
+	}
+	if opts.Mode == "" {
+		opts.Mode = scanner.ModeRedact
+	}
+	if opts.Stdin == nil {
+		opts.Stdin = os.Stdin
+	}
+	if opts.Stdout == nil {
+		opts.Stdout = os.Stdout
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = os.Stderr
+	}
+	if opts.Env == nil {
+		opts.Env = os.Environ()
+	}
+
+	// Live alerts must never touch the child's terminal: full-screen agents
+	// own stderr while they run. Sanitized alerts go to the session log and
+	// stderr is reserved for pre-launch notices and the post-exit summary.
+	sess, err := newSession(sessionConfig{
+		BudgetUSD:         opts.BudgetUSD,
+		Mode:              opts.Mode,
+		Stderr:            opts.Stderr,
+		AnthropicUpstream: opts.AnthropicUpstream,
+		OpenAIUpstream:    opts.OpenAIUpstream,
+		Allowlist:         opts.Allowlist,
+		LogPath:           opts.LogPath,
+	})
+	if err != nil {
+		return Summary{}, err
+	}
+	defer sess.shutdown("")
+	sess.announceLog()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return Summary{}, fmt.Errorf("start loopback listener: %w", err)
+	}
+
+	server := &http.Server{
+		Handler:           sess.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          log.New(sess.live, "[kfuse http] ", 0),
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- server.Serve(listener)
+	}()
+
+	baseURL := "http://" + listener.Addr().String()
+	anthropicBase := baseURL + proxy.AnthropicPrefix
+	openAIBase := baseURL + proxy.OpenAIPrefix
+
+	fmt.Fprintf(sess.ui, "[KFUSE] listening on %s (loopback only)\n", listener.Addr().String())
+	fmt.Fprintf(sess.ui, "[KFUSE] ANTHROPIC_BASE_URL=%s\n", anthropicBase)
+	fmt.Fprintf(sess.ui, "[KFUSE] OPENAI_BASE_URL=%s\n", openAIBase)
+	fmt.Fprintf(sess.ui, "[KFUSE] budget $%.2f | mode %s\n", opts.BudgetUSD, opts.Mode)
+
+	child := exec.Command(opts.Command[0], opts.Command[1:]...)
+	child.Env = envWithOverrides(opts.Env,
+		[2]string{"ANTHROPIC_BASE_URL", anthropicBase},
+		[2]string{"OPENAI_BASE_URL", openAIBase},
+	)
+	child.Stdin = opts.Stdin
+	child.Stdout = opts.Stdout
+	child.Stderr = opts.Stderr
+
+	if err := ctx.Err(); err != nil {
+		_ = shutdownServer(server, listener, serveErr)
+		return Summary{}, err
+	}
+	if err := child.Start(); err != nil {
+		_ = shutdownServer(server, listener, serveErr)
+		return Summary{}, fmt.Errorf("start %s: %w", opts.Command[0], err)
+	}
+
+	stopSignals := watchSignals(child)
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if child.Process != nil {
+				_ = child.Process.Kill()
+			}
+		case <-waitDone:
+		}
+	}()
+
+	waitErr := child.Wait()
+	close(waitDone)
+	stopSignals()
+
+	exitCode := 0
+	var runErr error
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+			if exitCode < 0 {
+				exitCode = 1
+			}
+		} else {
+			runErr = fmt.Errorf("wait for child: %w", waitErr)
+			exitCode = 1
+		}
+	}
+
+	serverErr := shutdownServer(server, listener, serveErr)
+	stats := sess.handler.Stats()
+	snapshot := sess.tracker.Snapshot()
+	summary := Summary{
+		ExitCode:         exitCode,
+		SpentUSD:         snapshot.SpentUSD,
+		BudgetUSD:        snapshot.LimitUSD,
+		BudgetTripped:    snapshot.Tripped,
+		SecretsCaught:    stats.SecretsCaught,
+		SecretRequests:   stats.SecretRequests,
+		RedactedRequests: stats.RedactedRequests,
+		BlockedRequests:  stats.BlockedRequests,
+		BudgetRejected:   stats.BudgetRejected,
+		Requests:         stats.Requests,
+		LogPath:          sess.logPath,
+		LogErr:           sess.logErr,
+	}
+	sess.shutdown(fmt.Sprintf("[KFUSE] session ended: exit=%d spend=$%.6f tripped=%t secrets=%d",
+		exitCode, snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught))
+	printSummary(sess.ui, summary)
+
+	if serverErr != nil {
+		return summary, serverErr
+	}
+	return summary, runErr
+}
+
+func printSummary(w io.Writer, summary Summary) {
+	percent := 0.0
+	if summary.BudgetUSD > 0 {
+		percent = summary.SpentUSD / summary.BudgetUSD * 100
+	}
+	breaker := "OK"
+	if summary.BudgetTripped {
+		breaker = "TRIPPED - HTTP 429 hard stop active"
+	}
+
+	fmt.Fprintln(w, "\n[KFUSE] ================= SESSION SUMMARY =================")
+	fmt.Fprintf(w, "[KFUSE] exit code      : %d\n", summary.ExitCode)
+	fmt.Fprintf(w, "[KFUSE] spend          : $%.6f of $%.2f (%.2f%%)\n", summary.SpentUSD, summary.BudgetUSD, percent)
+	fmt.Fprintf(w, "[KFUSE] budget breaker : %s\n", breaker)
+	fmt.Fprintf(w, "[KFUSE] secrets caught : %d in %d request(s)\n", summary.SecretsCaught, summary.SecretRequests)
+	fmt.Fprintf(w, "[KFUSE] secret actions : %d redacted, %d blocked\n", summary.RedactedRequests, summary.BlockedRequests)
+	if summary.BudgetRejected > 0 {
+		fmt.Fprintf(w, "[KFUSE] requests refused by breaker: %d\n", summary.BudgetRejected)
+	}
+	switch {
+	case summary.LogPath != "" && summary.LogErr == "":
+		fmt.Fprintf(w, "[KFUSE] session log    : %s\n", summary.LogPath)
+	case summary.LogPath != "":
+		fmt.Fprintf(w, "[KFUSE] session log    : %s (unavailable: %s)\n", summary.LogPath, summary.LogErr)
+	case summary.LogErr != "":
+		fmt.Fprintf(w, "[KFUSE] session log    : unavailable (%s)\n", summary.LogErr)
+	}
+	fmt.Fprintln(w, "[KFUSE] ===================================================")
+}
+
+func shutdownServer(server *http.Server, listener net.Listener, serveErr <-chan error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
+	_ = listener.Close()
+	err := <-serveErr
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("proxy server: %w", err)
+	}
+	return nil
+}
+
+func watchSignals(child *exec.Cmd) func() {
+	ch := make(chan os.Signal, 4)
+	notifySignals(ch)
+	done := make(chan struct{})
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			signal.Stop(ch)
+			close(done)
+		})
+	}
+
+	go func() {
+		count := 0
+		for {
+			select {
+			case sig := <-ch:
+				if sig == nil || child.Process == nil {
+					continue
+				}
+				count++
+				if count == 1 {
+					// On Unix this forwards SIGINT/SIGTERM. On Windows the child
+					// normally receives the console Ctrl+C directly; Process.Signal
+					// reports that interrupt forwarding is unsupported.
+					_ = forwardSignal(child.Process, sig)
+				} else {
+					_ = child.Process.Kill()
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return stop
+}
+
+func envWithOverrides(base []string, overrides ...[2]string) []string {
+	drop := make(map[string]struct{}, len(overrides))
+	for _, override := range overrides {
+		drop[envKey(override[0])] = struct{}{}
+	}
+
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, found := strings.Cut(entry, "=")
+		if !found {
+			out = append(out, entry)
+			continue
+		}
+		if _, replaced := drop[envKey(key)]; replaced {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for _, override := range overrides {
+		out = append(out, override[0]+"="+override[1])
+	}
+	return out
+}
+
+func envKey(key string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(key)
+	}
+	return key
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.w.Write(p)
+}
