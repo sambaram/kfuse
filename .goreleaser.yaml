@@ -58,7 +58,9 @@ brews:
     repository:
       owner: sambaram
       name: homebrew-tap
-      token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
+      # GoReleaser v2 rejects anything other than the bare
+      # `{{ .Env.VAR_NAME }}` form here: "expected {{ .Env.VAR_NAME }} only".
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     directory: Formula
     homepage: https://github.com/sambaram/kfuse
     description: Local budget circuit breaker and secret redactor for AI coding agents
