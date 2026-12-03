@@ -2,6 +2,7 @@
 bin/
 /kfuse
 /kfuse.exe
+/dist/
 
 # Local secrets
 *.env
@@ -10,6 +11,9 @@ bin/
 coverage.out
 *.test
 *.prof
+
+# Demo recording scratch (scripts/demo-setup.sh)
+.demo-home/
 
 # Editor / OS noise
 .DS_Store

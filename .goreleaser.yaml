@@ -41,6 +41,34 @@ checksum:
   name_template: checksums.txt
   algorithm: sha256
 
+# Homebrew formula published to github.com/sambaram/homebrew-tap.
+#
+# Setup: create sambaram/homebrew-tap and add a HOMEBREW_TAP_GITHUB_TOKEN
+# repository secret (fine-grained PAT with Contents: Read and write on the
+# tap). When the secret is absent, skip_upload resolves to "true": the formula
+# is still generated under dist/, but the GitHub Release and every other
+# publisher continue to work. With the token set, "auto" publishes the formula
+# on tagged releases and skips prereleases.
+#
+# A formula (brews) is used rather than a cask so plain
+# `brew install sambaram/tap/kfuse` resolves without --cask. GoReleaser v2.10+
+# marks brews as deprecated in favor of casks but still supports it.
+brews:
+  - name: kfuse
+    repository:
+      owner: sambaram
+      name: homebrew-tap
+      token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
+    directory: Formula
+    homepage: https://github.com/sambaram/kfuse
+    description: Local budget circuit breaker and secret redactor for AI coding agents
+    license: MIT
+    skip_upload: '{{ if index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
+    install: |
+      bin.install "kfuse"
+    test: |
+      system "#{bin}/kfuse", "version"
+
 changelog:
   sort: asc
   filters:

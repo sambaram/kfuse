@@ -31,6 +31,11 @@ jobs:
           go vet ./...
           go test -race ./...
 
+      - name: Verify install script
+        run: |
+          sh -n scripts/install.sh
+          sh scripts/install_test.sh
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
@@ -39,3 +44,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional. When this repository secret is absent, GoReleaser's
+          # skip_upload template keeps the Homebrew tap update disabled while
+          # the GitHub Release still publishes normally.
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

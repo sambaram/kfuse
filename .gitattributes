@@ -1,0 +1,4 @@
+# Keep shell scripts and VHS tapes LF-only so they run on macOS/Linux even
+# when the repository is cloned on Windows.
+*.sh text eol=lf
+*.tape text eol=lf

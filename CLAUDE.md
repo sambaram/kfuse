@@ -26,6 +26,10 @@ internal/scanner/redactor.go  JSON walker, markers, session-log banners, block/r
 internal/budget/pricing.go    Model → USD/MTok table (input/output/cache)
 internal/budget/tracker.go    Mutex-protected spend counter + SSE usage parser
 internal/config/config.go     Defaults + flat-YAML loader
+scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
+scripts/install_test.sh     Offline installer matrix + local-release checksum tests
+demo.tape                   VHS recording of redaction + budget hard stop
+scripts/demo-agent/         Deterministic mock agent used only by the tape
 ```
 
 ## Request/response flow
@@ -157,6 +161,8 @@ Current coverage is package-level:
   port defaults/validation, invalid values.
 - cmd: command routing, `init` config creation/idempotence, OS-tailored
   snippets, invalid `serve` flags without binding.
+- scripts: installer dry-run OS/arch matrix, local checksum-verified install,
+  and tampered-checksum rejection (`make install-script`).
 
 Add a regression test for every fixed bug. Use `httptest` for proxy tests; never
 call real provider APIs in tests.
