@@ -82,3 +82,8 @@ changelog:
 
 release:
   prerelease: auto
+  # Re-running a failed tag job ("Re-run failed jobs" in Actions) rebuilds and
+  # tries to upload the same asset names. GoReleaser treats GitHub's 422
+  # "already_exists" as fatal unless this is enabled; with it, the conflicting
+  # asset is deleted and uploaded again, so re-runs are idempotent.
+  replace_existing_artifacts: true
