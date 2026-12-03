@@ -392,8 +392,15 @@ Release. The version is injected via ldflags.
 
 The same release publishes the Homebrew formula to
 `sambaram/homebrew-tap` when a `HOMEBREW_TAP_GITHUB_TOKEN` repository secret is
-configured. Without that secret, the tap update is skipped and the GitHub
-Release still publishes normally.
+configured. That token must be allowed to write to the tap: a fine-grained PAT
+with **Contents: Read and write** and `sambaram/homebrew-tap` in its repository
+access list, or a classic PAT with the `repo` scope.
+
+Without the secret, the tap update is skipped and the GitHub Release still
+publishes normally. With a token that is set but under-scoped, the GitHub
+Release publishes and then the job fails at the `homebrew formula` step with
+`403 Resource not accessible by personal access token`; re-run the job once the
+secret is corrected (the formula is written to `dist/homebrew/` either way).
 
 ## License
 
