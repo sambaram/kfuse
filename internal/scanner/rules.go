@@ -62,11 +62,13 @@ var Rules = []Rule{
 }
 
 // EnvAssignmentRule catches .env-style KEY=VALUE lines whose values look like
-// randomly generated credentials. The regex is multiline because JSON strings
-// are decoded before scanning, restoring embedded newlines.
+// randomly generated credentials. Variable names are case-insensitive because
+// dotenv files commonly use both uppercase and lowercase keys. The regex is
+// multiline because JSON strings are decoded before scanning, restoring
+// embedded newlines.
 var EnvAssignmentRule = Rule{
 	Type:        TypeEnvValue,
-	Pattern:     regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]{2,}[ \t]*=[ \t]*([^\s#\r\n]{12,})(?:[ \t]+#.*)?\r?$`),
+	Pattern:     regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]{2,}[ \t]*=[ \t]*([^\s#\r\n]{12,})(?:[ \t]+#.*)?\r?$`),
 	SecretGroup: 1,
 	MinEntropy:  3.5,
 }

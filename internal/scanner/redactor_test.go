@@ -128,6 +128,70 @@ func TestHighEntropyEnvAssignment(t *testing.T) {
 	}
 }
 
+func TestLowerCaseAndMixedCaseEnvAssignments(t *testing.T) {
+	secret := "vT7qL2mN9xR4cB8kP6wZ1sH5"
+	tests := []struct {
+		name       string
+		assignment string
+	}{
+		{"lowercase", "app_secret=" + secret},
+		{"mixed-case", "db_Password=" + secret},
+		{"export-lowercase", "export app_secret=" + secret},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var warning bytes.Buffer
+			s, err := New(ModeRedact, &warning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Appendf(nil, `{"content":%q}`, test.assignment)
+			result, err := s.ScanJSON(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.Modified {
+				t.Fatal("expected assignment to be redacted")
+			}
+			if bytes.Contains(result.Body, []byte(secret)) {
+				t.Fatal("secret survived redaction")
+			}
+			if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+TypeEnvValue+"]")) {
+				t.Fatalf("missing env redaction marker: %s", result.Body)
+			}
+			if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvValue || result.Findings[0].Count != 1 {
+				t.Fatalf("findings = %+v, want one %s", result.Findings, TypeEnvValue)
+			}
+			if strings.Contains(warning.String(), secret) {
+				t.Fatal("warning leaked the secret value")
+			}
+
+			var blockWarning bytes.Buffer
+			blockScanner, err := New(ModeBlock, &blockWarning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blockResult, err := blockScanner.ScanJSON(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if blockResult.Modified {
+				t.Fatal("block mode must not rewrite the payload")
+			}
+			if len(blockResult.Findings) != 1 || blockResult.Findings[0].Type != TypeEnvValue {
+				t.Fatalf("block findings = %+v, want one %s", blockResult.Findings, TypeEnvValue)
+			}
+			if !strings.Contains(blockWarning.String(), "BLOCKED") {
+				t.Fatal("block mode did not emit a blocked warning")
+			}
+			if strings.Contains(blockWarning.String(), secret) {
+				t.Fatal("block warning leaked the secret value")
+			}
+		})
+	}
+}
+
 func TestKnownSecretInEnvIsNotDoubleCounted(t *testing.T) {
 	var warning bytes.Buffer
 	s, err := New(ModeRedact, &warning)

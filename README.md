@@ -186,7 +186,7 @@ inspects sensitive request URL query parameters.
 | Stripe | `sk_live_...` |
 | Generic bearer | `Bearer <long token>` |
 | URL query credential | sensitive keys such as `access_token=...` |
-| `.env` / high entropy | `KEY=<value>` lines with Shannon entropy ≥ 3.5 bits/byte |
+| `.env` / high entropy | `KEY=<value>` lines with case-insensitive variable names and Shannon entropy ≥ 3.5 bits/byte |
 
 Known credentials wrapped in base64 are detected by narrowly decoding bounded
 candidates and scanning the result. Benign base64 data is left byte-for-byte
