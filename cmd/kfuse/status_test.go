@@ -1,0 +1,110 @@
+package main
+
+import (
+	"bytes"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sambaram/kfuse/internal/config"
+	"github.com/sambaram/kfuse/internal/state"
+)
+
+func TestPrintStatusSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	store, err := state.New(state.Options{
+		Path:      path,
+		LimitUSD:  2,
+		SessionID: "abcdef1234567890",
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddSpend(0.4); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSecrets([]state.SecretFinding{{Type: "ANTHROPIC_API_KEY", Count: 2}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSecrets([]state.SecretFinding{{Type: "ANTHROPIC_API_KEY", Count: 1}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordBudgetTrip(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if code := printStatus(&out, config.Config{DailyBudgetUSD: 2}, path, now); code != 0 {
+		t.Fatalf("printStatus = %d", code)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"STATUS  2026-12-04",
+		"daily spend : $0.400000 / $2.00 (20.00%)",
+		"active      : 1 session(s), $0.400000 / $2.00",
+		"abcdef12 started",
+		"last session: none today",
+		"secret      : ANTHROPIC_API_KEY redacted=2 blocked=1",
+		"budget trips: 1",
+		"state file  : " + path,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestPrintStatusWithoutDailyCapOrState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.json")
+	var out bytes.Buffer
+	if code := printStatus(&out, config.Config{DailyBudgetUSD: 0}, path, time.Now()); code != 0 {
+		t.Fatalf("printStatus = %d", code)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"daily spend : $0.000000 (no daily cap)",
+		"active      : none",
+		"last session: none today",
+		"secrets     : none recorded today",
+		"budget trips: 0",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestStatusCommandReadsHomeStateAndRejectsArguments(t *testing.T) {
+	home := setTempHome(t)
+	statePath := filepath.Join(home, ".kfuse", "state.json")
+	store, err := state.New(state.Options{Path: statePath, LimitUSD: 3, SessionID: "home-session", Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddSpend(0.5); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status = %d, stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "$0.500000") {
+		t.Fatalf("status did not read home state:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status", "extra"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("status with argument = %d, want 2", code)
+	}
+}

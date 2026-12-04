@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/internal/state"
 )
 
 type serveResult struct {
@@ -57,6 +58,8 @@ func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
 
 	var stderr bytes.Buffer
 	logPath := filepath.Join(t.TempDir(), "latest.log")
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	addr, done, cancel := startServe(t, ServeOptions{
 		BudgetUSD:         10,
 		Mode:              scanner.ModeRedact,
@@ -65,6 +68,8 @@ func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
 		AnthropicUpstream: upstream.URL,
 		OpenAIUpstream:    upstream.URL,
 		LogPath:           logPath,
+		StatePath:         statePath,
+		AuditPath:         auditPath,
 	})
 	defer cancel()
 
@@ -103,6 +108,9 @@ func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
 	if got.summary.LogPath != logPath || got.summary.LogErr != "" {
 		t.Fatalf("summary log fields = %q, %q", got.summary.LogPath, got.summary.LogErr)
 	}
+	if got.summary.StatePath != statePath || got.summary.AuditPath != auditPath {
+		t.Fatalf("summary persistence = %q, %q", got.summary.StatePath, got.summary.AuditPath)
+	}
 
 	out := stderr.String()
 	if !strings.Contains(out, "KFUSE SERVE") {
@@ -113,6 +121,12 @@ func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
 	}
 	if !strings.Contains(out, "http://"+addr.String()+"/openai") {
 		t.Fatalf("banner missing OpenAI endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr.String()+"/gemini") {
+		t.Fatalf("banner missing Gemini endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr.String()+"/openrouter") {
+		t.Fatalf("banner missing OpenRouter endpoint:\n%s", out)
 	}
 	if !strings.Contains(out, "budget      : $10.00") {
 		t.Fatalf("banner missing budget:\n%s", out)
@@ -145,6 +159,8 @@ func TestServeBlockModeRejectsSecretBeforeUpstream(t *testing.T) {
 		AnthropicUpstream: upstream.URL,
 		OpenAIUpstream:    upstream.URL,
 		LogPath:           filepath.Join(t.TempDir(), "latest.log"),
+		StatePath:         filepath.Join(t.TempDir(), "state.json"),
+		AuditPath:         filepath.Join(t.TempDir(), "audit.jsonl"),
 	})
 	defer cancel()
 
@@ -192,6 +208,84 @@ func TestServeRejectsInvalidPort(t *testing.T) {
 	}
 }
 
+func TestServeDailyBudgetRejectsBeforeUpstream(t *testing.T) {
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	seed, err := state.New(state.Options{Path: statePath, LimitUSD: 10, SessionID: "seed", Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.AddSpend(1.0); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.EndSession(); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "latest.log")
+	var stderr bytes.Buffer
+	addr, done, cancel := startServe(t, ServeOptions{
+		BudgetUSD:         10,
+		DailyBudgetUSD:    1.0,
+		Mode:              scanner.ModeRedact,
+		Port:              0,
+		Stderr:            &stderr,
+		AnthropicUpstream: upstream.URL,
+		OpenAIUpstream:    upstream.URL,
+		LogPath:           logPath,
+		StatePath:         statePath,
+		AuditPath:         filepath.Join(t.TempDir(), "audit.jsonl"),
+	})
+	defer cancel()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get("http://" + addr.String() + "/anthropic/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+	if !strings.Contains(string(responseBody), "[KFUSE HARD STOP]") {
+		t.Fatalf("429 body = %q", responseBody)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatal("daily-exhausted request reached upstream")
+	}
+
+	cancel()
+	var got serveResult
+	select {
+	case got = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not stop after cancellation")
+	}
+	if got.err != nil {
+		t.Fatalf("Serve: %v", got.err)
+	}
+	if !got.summary.BudgetTripped || got.summary.DailyBudgetUSD != 1.0 || got.summary.DailySpendUSD < 1.0 {
+		t.Fatalf("summary = %+v", got.summary)
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logData), "daily_budget") {
+		t.Fatalf("missing daily trip banner:\n%s", logData)
+	}
+}
+
 func TestServePortConflictReturnsCleanErrorWithoutBanner(t *testing.T) {
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -212,6 +306,8 @@ func TestServePortConflictReturnsCleanErrorWithoutBanner(t *testing.T) {
 		Port:      port,
 		Stderr:    &stderr,
 		LogPath:   logPath,
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+		AuditPath: filepath.Join(t.TempDir(), "audit.jsonl"),
 	})
 	if err == nil {
 		t.Fatal("expected a port-conflict error")

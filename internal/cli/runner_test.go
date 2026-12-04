@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/audit"
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/internal/state"
 )
 
 func TestEnvWithOverridesPreservesAndReplaces(t *testing.T) {
@@ -69,6 +71,8 @@ func TestRunnerInjectsEnvironmentAndPrintsSummary(t *testing.T) {
 		Stderr:    &stderr,
 		Env:       env,
 		LogPath:   filepath.Join(t.TempDir(), "latest.log"),
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+		AuditPath: filepath.Join(t.TempDir(), "audit.jsonl"),
 	})
 	summary, err := runner.Run(context.Background())
 	if err != nil {
@@ -132,6 +136,8 @@ func TestRunnerWritesLiveAlertsToSessionLog(t *testing.T) {
 	defer upstream.Close()
 
 	logPath := filepath.Join(t.TempDir(), "latest.log")
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	var stdout, stderr bytes.Buffer
 	runner := NewRunner(Options{
 		BudgetUSD:         10,
@@ -144,6 +150,8 @@ func TestRunnerWritesLiveAlertsToSessionLog(t *testing.T) {
 		AnthropicUpstream: upstream.URL,
 		OpenAIUpstream:    upstream.URL,
 		LogPath:           logPath,
+		StatePath:         statePath,
+		AuditPath:         auditPath,
 	})
 	summary, err := runner.Run(context.Background())
 	if err != nil {
@@ -178,6 +186,42 @@ func TestRunnerWritesLiveAlertsToSessionLog(t *testing.T) {
 	}
 	if summary.LogPath != logPath || summary.LogErr != "" {
 		t.Fatalf("summary log fields = %q, %q", summary.LogPath, summary.LogErr)
+	}
+	if summary.StatePath != statePath || summary.AuditPath != auditPath {
+		t.Fatalf("summary persistence paths = %q, %q", summary.StatePath, summary.AuditPath)
+	}
+
+	snapshot, err := state.LoadAt(statePath, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.SecretBlocked["ANTHROPIC_API_KEY"] != 1 {
+		t.Fatalf("state blocked counts = %v", snapshot.SecretBlocked)
+	}
+	events, err := audit.Read(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blockedEvent, summaryEvent bool
+	for _, event := range events {
+		switch event.EventType {
+		case audit.EventSecretBlocked:
+			if event.SecretType == "ANTHROPIC_API_KEY" && event.ActionTaken == "blocked" && event.Provider == "anthropic" {
+				blockedEvent = true
+			}
+		case audit.EventSessionSummary:
+			summaryEvent = true
+		}
+	}
+	if !blockedEvent || !summaryEvent {
+		t.Fatalf("audit events = %+v, want secret_blocked and session_summary", events)
+	}
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(auditData), "sk-ant-api03-AbCdEf0123456789") {
+		t.Fatal("audit log leaked the secret value")
 	}
 }
 
@@ -219,6 +263,8 @@ func TestRunnerPassesAllowlistToScanner(t *testing.T) {
 		OpenAIUpstream:    upstream.URL,
 		Allowlist:         []string{"AKIAZZ7QW3XY4PQR8TST"},
 		LogPath:           logPath,
+		StatePath:         filepath.Join(t.TempDir(), "state.json"),
+		AuditPath:         filepath.Join(t.TempDir(), "audit.jsonl"),
 	})
 	summary, err := runner.Run(context.Background())
 	if err != nil {
@@ -265,6 +311,8 @@ func TestRunnerContextCancellationStopsChildAndShutsDownCleanly(t *testing.T) {
 		Stderr:    &stderr,
 		Env:       append(os.Environ(), "GO_WANT_KFUSE_CANCEL_HELPER=1"),
 		LogPath:   filepath.Join(t.TempDir(), "latest.log"),
+		StatePath: filepath.Join(t.TempDir(), "state.json"),
+		AuditPath: filepath.Join(t.TempDir(), "audit.jsonl"),
 	})
 	type result struct {
 		summary Summary

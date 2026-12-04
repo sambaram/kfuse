@@ -1,6 +1,7 @@
 package budget
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"sync"
@@ -176,7 +177,12 @@ func TestPriceTableLookupAndFallback(t *testing.T) {
 		{ProviderAnthropic, "claude-opus-5-5[1m]", 4, 20, true},
 		{ProviderOpenAI, "gpt-4o-2024-08-06", 2.5, 10, true},
 		{ProviderOpenAI, "gpt-5.4", 2.5, 15, true},
+		{ProviderGemini, "gemini-2.5-flash", 0.30, 2.50, true},
+		{ProviderGemini, "models/gemini-2.5-pro", 1.25, 10, true},
+		{ProviderOpenRouter, "openai/gpt-5.4", 2.5, 15, true},
+		{ProviderOpenRouter, "anthropic/claude-3.5-sonnet", 3, 15, true},
 		{ProviderOpenAI, "brand-new-model", 30, 180, false},
+		{ProviderGemini, "gemini-from-the-future", 1.25, 10, false},
 	}
 	for _, test := range tests {
 		t.Run(string(test.provider)+"/"+test.model, func(t *testing.T) {
@@ -262,6 +268,114 @@ func TestConcurrentChargesAtBoundaryNeverOverspend(t *testing.T) {
 	}
 }
 
+func TestChargeJSONResponseAnthropicUsage(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{
+		"id":"msg_1",
+		"type":"message",
+		"role":"assistant",
+		"model":"claude-opus-5-5",
+		"content":[{"type":"text","text":"hello"}],
+		"stop_reason":"end_turn",
+		"usage":{
+			"input_tokens":1000,
+			"cache_creation_input_tokens":2000,
+			"cache_read_input_tokens":3000,
+			"output_tokens":100
+		}
+	}`)
+
+	if tracker.ChargeJSONResponse(ProviderAnthropic, body) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	want := (1000*4.0 + 2000*5.0 + 3000*0.20 + 100*20.0) / 1e6
+	snapshot := tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+	if snapshot.ChargedEvents != 1 {
+		t.Fatalf("charged events = %d, want 1", snapshot.ChargedEvents)
+	}
+}
+
+func TestChargeJSONResponseOpenAICachedTokens(t *testing.T) {
+	// Cached prompt tokens are a subset of prompt/input tokens and must be
+	// priced once at the cache-read rate, not twice.
+	want := (600*2.50 + 400*0.25 + 100*15.0) / 1e6
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "chat completions",
+			body: `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-5.4","usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":400}}}`,
+		},
+		{
+			name: "responses",
+			body: `{"id":"resp_1","object":"response","model":"gpt-5.4","usage":{"input_tokens":1000,"output_tokens":100,"input_tokens_details":{"cached_tokens":400}}}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tracker, err := NewTracker(10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tracker.ChargeJSONResponse(ProviderOpenAI, []byte(test.body)) {
+				t.Fatal("budget tripped unexpectedly")
+			}
+			if got := tracker.Snapshot().SpentUSD; math.Abs(got-want) > epsilon {
+				t.Fatalf("spent = %.12f, want %.12f", got, want)
+			}
+		})
+	}
+}
+
+func TestChargeJSONResponseIgnoresBodiesWithoutUsage(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"missing usage", `{"model":"gpt-5.4","choices":[]}`},
+		{"null usage", `{"model":"gpt-5.4","usage":null}`},
+		{"empty usage", `{"model":"gpt-5.4","usage":{}}`},
+		{"zero usage", `{"model":"claude-3-haiku","usage":{"input_tokens":0,"output_tokens":0}}`},
+		{"malformed json", `{"usage":`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tracker, err := NewTracker(10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tracker.ChargeJSONResponse(ProviderOpenAI, []byte(test.body)) {
+				t.Fatal("body without usage must not trip the breaker")
+			}
+			snapshot := tracker.Snapshot()
+			if snapshot.SpentUSD != 0 || snapshot.ChargedEvents != 0 {
+				t.Fatalf("spent = %v, events = %d; want no charge", snapshot.SpentUSD, snapshot.ChargedEvents)
+			}
+		})
+	}
+}
+
+func TestChargeJSONResponseTripsBreaker(t *testing.T) {
+	tracker, err := NewTracker(0.001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":1}}`)
+	if !tracker.ChargeJSONResponse(ProviderAnthropic, body) {
+		t.Fatal("expected breaker to trip")
+	}
+	if !tracker.Tripped() || tracker.AllowRequest() {
+		t.Fatal("tracker still admits requests after the hard stop")
+	}
+}
+
 func TestStreamParserHandlesIgnoredLines(t *testing.T) {
 	tracker, err := NewTracker(1)
 	if err != nil {
@@ -281,5 +395,294 @@ func TestStreamParserHandlesIgnoredLines(t *testing.T) {
 	}
 	if got := tracker.Snapshot().SpentUSD; got != 0 {
 		t.Fatalf("spent = %v, want 0", got)
+	}
+}
+
+type fakeDailyMeter struct {
+	mu    sync.Mutex
+	spent float64
+	err   error
+}
+
+func (m *fakeDailyMeter) AddSpend(cost float64) (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return 0, m.err
+	}
+	m.spent += cost
+	return m.spent, nil
+}
+
+func (m *fakeDailyMeter) DailySpent() (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return 0, m.err
+	}
+	return m.spent, nil
+}
+
+func (m *fakeDailyMeter) setSpent(value float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.spent = value
+}
+
+func TestGeminiStreamUsageMetadata(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser := NewStreamParser(ProviderGemini, tracker)
+	event := "data: {\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{" +
+		"\"promptTokenCount\":1000,\"cachedContentTokenCount\":400," +
+		"\"candidatesTokenCount\":100,\"thoughtsTokenCount\":20}}\n\n"
+	if parser.Feed([]byte(event)) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	want := (600*1.25 + 400*0.125 + 120*10.0) / 1e6
+	snapshot := tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+	if parser.Model() != "gemini-2.5-pro" {
+		t.Fatalf("model = %q", parser.Model())
+	}
+	parser.Feed([]byte(event))
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-want) > epsilon {
+		t.Fatalf("replayed usage charged twice: %.12f", got)
+	}
+}
+
+func TestGeminiJSONUsageMetadata(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"modelVersion":"gemini-2.5-flash","usageMetadata":{
+		"promptTokenCount":1000,"cachedContentTokenCount":200,
+		"candidatesTokenCount":100,"thoughtsTokenCount":10}}`)
+	if tracker.ChargeJSONResponse(ProviderGemini, body) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	want := (800*0.30 + 200*0.03 + 110*2.50) / 1e6
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", got, want)
+	}
+}
+
+func TestGeminiModelHintPricesResponseWithoutModelVersion(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100}}`)
+	if tracker.ChargeJSONResponseWithModel(ProviderGemini, "gemini-2.5-pro", body) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	want := (1000*1.25 + 100*10.0) / 1e6
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", got, want)
+	}
+	if snap := tracker.Snapshot(); snap.LastModel != "gemini-2.5-pro" {
+		t.Fatalf("last model = %q", snap.LastModel)
+	}
+}
+
+func TestOpenRouterStreamPrefersReportedCost(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser := NewStreamParser(ProviderOpenRouter, tracker)
+	first := "data: {\"model\":\"anthropic/claude-3.5-sonnet\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	if parser.Feed([]byte(first)) {
+		t.Fatal("content chunk tripped the breaker")
+	}
+	final := "data: {\"model\":\"anthropic/claude-3.5-sonnet\",\"choices\":[],\"usage\":{" +
+		"\"prompt_tokens\":1000000,\"completion_tokens\":1000,\"cost\":0.0123}}\n\n"
+	if parser.Feed([]byte(final)) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-0.0123) > epsilon {
+		t.Fatalf("spent = %.12f, want reported cost 0.0123", got)
+	}
+	parser.Feed([]byte(final))
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-0.0123) > epsilon {
+		t.Fatalf("repeated reported cost changed spend to %.12f", got)
+	}
+}
+
+func TestOpenRouterStreamFallsBackToTokenPricing(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser := NewStreamParser(ProviderOpenRouter, tracker)
+	event := "data: {\"model\":\"openai/gpt-5.4\",\"choices\":[],\"usage\":{" +
+		"\"prompt_tokens\":1000,\"completion_tokens\":100}}\n\n"
+	parser.Feed([]byte(event))
+	want := (1000*2.50 + 100*15.0) / 1e6
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", got, want)
+	}
+}
+
+func TestOpenRouterJSONReportedCost(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"model":"openai/gpt-5.4","usage":{
+		"prompt_tokens":1000000,"completion_tokens":1000,"cost":0.007}}`)
+	if tracker.ChargeJSONResponse(ProviderOpenRouter, body) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	snapshot := tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-0.007) > epsilon {
+		t.Fatalf("spent = %.12f, want 0.007", snapshot.SpentUSD)
+	}
+	if snapshot.ChargedEvents != 1 {
+		t.Fatalf("charged events = %d", snapshot.ChargedEvents)
+	}
+}
+
+func TestCustomProviderAutoDetectsUsageShapes(t *testing.T) {
+	tests := []struct {
+		name string
+		wire string
+		want float64
+	}{
+		{
+			name: "anthropic message_start",
+			wire: "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-3-haiku\"," +
+				"\"usage\":{\"input_tokens\":1000,\"output_tokens\":10}}}\n\n",
+			want: (1000*0.25 + 10*1.25) / 1e6,
+		},
+		{
+			name: "openai usage",
+			wire: "data: {\"model\":\"gpt-5.4\",\"choices\":[],\"usage\":{" +
+				"\"prompt_tokens\":1000,\"completion_tokens\":100}}\n\n",
+			want: (1000*2.50 + 100*15.0) / 1e6,
+		},
+		{
+			name: "gemini usageMetadata",
+			wire: "data: {\"modelVersion\":\"gemini-2.5-flash\",\"usageMetadata\":{" +
+				"\"promptTokenCount\":1000,\"candidatesTokenCount\":100}}\n\n",
+			want: (1000*0.30 + 100*2.50) / 1e6,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tracker, err := NewTracker(10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parser := NewStreamParser(ProviderCustom, tracker)
+			parser.Feed([]byte(test.wire))
+			if got := tracker.Snapshot().SpentUSD; math.Abs(got-test.want) > epsilon {
+				t.Fatalf("spent = %.12f, want %.12f", got, test.want)
+			}
+		})
+	}
+}
+
+func TestDailyBudgetCapTripsAtLimit(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	tracker, err := NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 0.6) {
+		t.Fatal("daily cap tripped too early")
+	}
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 0.4) {
+		t.Fatal("daily cap did not trip at the exact limit")
+	}
+	snapshot := tracker.Snapshot()
+	if snapshot.TripReason != "daily_budget" {
+		t.Fatalf("trip reason = %q", snapshot.TripReason)
+	}
+	if math.Abs(snapshot.DailySpentUSD-1.0) > epsilon {
+		t.Fatalf("daily spent = %v", snapshot.DailySpentUSD)
+	}
+	if tracker.AllowRequest() {
+		t.Fatal("tracker admitted a request after the daily hard stop")
+	}
+}
+
+func TestDailySpendRecordedWhenCapDisabled(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	tracker, err := NewTrackerWithDaily(10, meter, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 0.5) {
+		t.Fatal("disabled daily cap tripped the breaker")
+	}
+	if spent, _ := meter.DailySpent(); math.Abs(spent-0.5) > epsilon {
+		t.Fatalf("daily meter spend = %v", spent)
+	}
+	if got := tracker.Snapshot().DailySpentUSD; math.Abs(got-0.5) > epsilon {
+		t.Fatalf("snapshot daily spend = %v", got)
+	}
+}
+
+func TestDailyMeterErrorFailsClosedWhenCapEnabled(t *testing.T) {
+	meter := &fakeDailyMeter{err: errors.New("disk unavailable")}
+	tracker, err := NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 0.1) {
+		t.Fatal("state persistence error did not trip the daily breaker")
+	}
+	if got := tracker.Snapshot().TripReason; got != "state_error" {
+		t.Fatalf("trip reason = %q", got)
+	}
+}
+
+func TestDailyMeterErrorIgnoredWhenCapDisabled(t *testing.T) {
+	meter := &fakeDailyMeter{err: errors.New("disk unavailable")}
+	tracker, err := NewTrackerWithDaily(10, meter, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 0.1) {
+		t.Fatal("state error tripped a disabled daily cap")
+	}
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-0.1) > epsilon {
+		t.Fatalf("session spend = %v", got)
+	}
+}
+
+func TestAllowRequestRejectsExhaustedDailyBudget(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	meter.setSpent(1.0)
+	tracker, err := NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracker.AllowRequest() {
+		t.Fatal("request admitted after another process exhausted the daily cap")
+	}
+	if got := tracker.Snapshot().TripReason; got != "daily_budget" {
+		t.Fatalf("trip reason = %q", got)
+	}
+}
+
+func TestChargeUSDValidatesAmount(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, amount := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		if tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", amount) {
+			t.Fatalf("invalid amount %v tripped the breaker", amount)
+		}
+	}
+	if got := tracker.Snapshot().ChargedEvents; got != 0 {
+		t.Fatalf("charged events = %d", got)
 	}
 }

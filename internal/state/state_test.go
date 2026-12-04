@@ -1,0 +1,301 @@
+package state
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func fixedClock(value time.Time) func() time.Time {
+	return func() time.Time { return value }
+}
+
+func TestStoreLifecycleAndSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	store, err := New(Options{Path: path, LimitUSD: 2, SessionID: "session-1", Now: fixedClock(now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := store.AddSpend(0.25); err != nil || got != 0.25 {
+		t.Fatalf("AddSpend = %v, %v", got, err)
+	}
+	if got, err := store.AddSpend(0.50); err != nil || got != 0.75 {
+		t.Fatalf("AddSpend = %v, %v", got, err)
+	}
+	if err := store.RecordSecrets([]SecretFinding{{Type: "ANTHROPIC_API_KEY", Count: 2}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSecrets([]SecretFinding{{Type: "AWS_ACCESS_KEY_ID", Count: 1}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordBudgetTrip(); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Date != "2026-12-04" {
+		t.Fatalf("date = %q", snapshot.Date)
+	}
+	if math.Abs(snapshot.DailySpendUSD-0.75) > 1e-12 {
+		t.Fatalf("daily spend = %v", snapshot.DailySpendUSD)
+	}
+	if snapshot.SecretRedacted["ANTHROPIC_API_KEY"] != 2 || snapshot.SecretBlocked["AWS_ACCESS_KEY_ID"] != 1 {
+		t.Fatalf("secret counts = %v / %v", snapshot.SecretRedacted, snapshot.SecretBlocked)
+	}
+	if snapshot.BudgetTrips != 1 {
+		t.Fatalf("budget trips = %d", snapshot.BudgetTrips)
+	}
+	if len(snapshot.ActiveSessions) != 1 {
+		t.Fatalf("active sessions = %+v", snapshot.ActiveSessions)
+	}
+	session := snapshot.ActiveSessions[0]
+	if session.ID != "session-1" || session.LimitUSD != 2 || math.Abs(session.SpendUSD-0.75) > 1e-12 {
+		t.Fatalf("session = %+v", session)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("state mode = %o, want 600", perm)
+		}
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("state dir mode = %o, want 700", perm)
+		}
+	}
+
+	if err := store.EndSession(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.ActiveSessions) != 0 {
+		t.Fatalf("active sessions after end = %+v", snapshot.ActiveSessions)
+	}
+	if math.Abs(snapshot.LastSessionSpendUSD-0.75) > 1e-12 || snapshot.LastSessionEndedAt == "" {
+		t.Fatalf("last session = %v / %q", snapshot.LastSessionSpendUSD, snapshot.LastSessionEndedAt)
+	}
+
+	second, err := New(Options{Path: path, LimitUSD: 1, SessionID: "session-2", Now: fixedClock(now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.AddSpend(0.25); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(snapshot.DailySpendUSD-1.0) > 1e-12 {
+		t.Fatalf("daily spend after second session = %v", snapshot.DailySpendUSD)
+	}
+	if len(snapshot.ActiveSessions) != 1 || snapshot.ActiveSessions[0].ID != "session-2" {
+		t.Fatalf("active sessions = %+v", snapshot.ActiveSessions)
+	}
+}
+
+func TestDailyRolloverKeepsHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	dayOne := time.Date(2026, 12, 4, 23, 58, 0, 0, time.Local)
+	dayTwo := dayOne.AddDate(0, 0, 1)
+
+	first, err := New(Options{Path: path, LimitUSD: 5, SessionID: "day-one", Now: fixedClock(dayOne)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.AddSpend(1.25); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := first.DailySpent(); err != nil || math.Abs(got-1.25) > 1e-12 {
+		t.Fatalf("day one spent = %v, %v", got, err)
+	}
+
+	snapshot, err := LoadAt(path, dayTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.DailySpendUSD != 0 || snapshot.Date != "2026-12-05" {
+		t.Fatalf("day two snapshot = %+v", snapshot)
+	}
+
+	second, err := New(Options{Path: path, LimitUSD: 5, SessionID: "day-two", Now: fixedClock(dayTwo)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.AddSpend(0.5); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted fileState
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatalf("state file is not valid JSON: %v", err)
+	}
+	if persisted.Days["2026-12-04"] == nil || persisted.Days["2026-12-05"] == nil {
+		t.Fatalf("days after rollover = %+v", persisted.Days)
+	}
+	if math.Abs(persisted.Days["2026-12-04"].SpendUSD-1.25) > 1e-12 {
+		t.Fatalf("day one spend = %v", persisted.Days["2026-12-04"].SpendUSD)
+	}
+	if math.Abs(persisted.Days["2026-12-05"].SpendUSD-0.5) > 1e-12 {
+		t.Fatalf("day two spend = %v", persisted.Days["2026-12-05"].SpendUSD)
+	}
+}
+
+func TestConcurrentStoresDoNotLoseUpdates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	const (
+		stores     = 4
+		perStore   = 25
+		totalSpend = float64(stores*perStore) * 0.01
+	)
+
+	var wg sync.WaitGroup
+	for i := 0; i < stores; i++ {
+		store, err := New(Options{
+			Path:      path,
+			LimitUSD:  10,
+			SessionID: fmt.Sprintf("session-%d", i),
+			Now:       fixedClock(now),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.BeginSession(); err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < perStore; j++ {
+			wg.Add(1)
+			go func(store *Store) {
+				defer wg.Done()
+				if _, err := store.AddSpend(0.01); err != nil {
+					t.Errorf("AddSpend: %v", err)
+				}
+			}(store)
+		}
+	}
+	wg.Wait()
+
+	snapshot, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(snapshot.DailySpendUSD-totalSpend) > 1e-9 {
+		t.Fatalf("daily spend = %.12f, want %.12f", snapshot.DailySpendUSD, totalSpend)
+	}
+	if len(snapshot.ActiveSessions) != stores {
+		t.Fatalf("active sessions = %d, want %d", len(snapshot.ActiveSessions), stores)
+	}
+	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("lock file was not removed: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted fileState
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatalf("state file corrupted: %v\n%s", err, data)
+	}
+}
+
+func TestMissingFileAndInvalidCharges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store, err := New(Options{Path: path, LimitUSD: 1, SessionID: "s", Now: fixedClock(time.Now())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.DailySpent(); err != nil || got != 0 {
+		t.Fatalf("missing file DailySpent = %v, %v", got, err)
+	}
+	if _, err := store.AddSpend(-1); err == nil {
+		t.Fatal("negative charge was accepted")
+	}
+	if _, err := store.AddSpend(math.NaN()); err == nil {
+		t.Fatal("NaN charge was accepted")
+	}
+	snapshot, err := LoadAt(path, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.DailySpendUSD != 0 || len(snapshot.ActiveSessions) != 0 {
+		t.Fatalf("missing-file snapshot = %+v", snapshot)
+	}
+}
+
+func TestCorruptStateFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"days":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(Options{Path: path, LimitUSD: 1, SessionID: "s", Now: fixedClock(time.Now())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DailySpent(); err == nil {
+		t.Fatal("corrupt state was read successfully")
+	}
+	if err := store.BeginSession(); err == nil {
+		t.Fatal("corrupt state was overwritten")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"version":1,"days":` {
+		t.Fatalf("corrupt state was modified: %s", data)
+	}
+}
+
+func TestResetRemovesFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store, err := New(Options{Path: path, LimitUSD: 1, SessionID: "s", Now: fixedClock(time.Now())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reset(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("state file still exists: %v", err)
+	}
+}

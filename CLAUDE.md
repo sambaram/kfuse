@@ -2,30 +2,40 @@
 
 `kfuse` is a local, zero-dependency Go safety fuse for AI coding agents. It
 runs a loopback HTTP reverse proxy that scans outbound JSON bodies for
-credentials and enforces a real-time USD budget on SSE usage. `kfuse run`
-launches a child process behind the proxy; `kfuse serve` exposes the same proxy
-on a fixed loopback port for IDE extensions.
+credentials and enforces real-time session and persistent daily USD budgets on
+streamed and non-streamed usage. It routes Anthropic, OpenAI, Gemini,
+OpenRouter, and user-defined custom upstreams, and writes sanitized state and
+audit records. `kfuse run` launches a child process behind the proxy;
+`kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse status`,
+`kfuse watch`, and `kfuse audit` inspect local accounting.
 
 ## Layout
 
 ```text
 cmd/kfuse/main.go       CLI parsing, config defaults, exit codes
 cmd/kfuse/init.go       kfuse init config creation + OS-tailored snippets
-internal/cli/session.go    Shared tracker/scanner/proxy/log wiring
+cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
+cmd/kfuse/watch.go      kfuse watch config/state/log wiring
+cmd/kfuse/audit.go      kfuse audit JSONL/CSV export + summary
+internal/cli/session.go    Shared tracker/scanner/proxy/log/state/audit wiring
 internal/cli/runner.go  Listener, HTTP server, child process, env, signals, summary
 internal/cli/serve.go   Fixed-port foreground proxy for IDE extensions
+internal/cli/watch.go   ANSI terminal monitor (progress bar, endpoints, alerts)
 internal/cli/sessionlog.go  ~/.kfuse/latest.log live-alert writer
 internal/cli/signals_*  Platform-specific signal notification/forwarding
 .goreleaser.yaml        Cross-platform build/archive config
 .github/workflows/release.yml  Tag-driven release pipeline
-internal/proxy/router.go  /anthropic and /openai route matching + path stripping
-internal/proxy/server.go  ReverseProxy, request scanning, SSE body tap, 403/429
+internal/proxy/router.go  Multi-provider route matching + provider path mapping
+internal/proxy/server.go  ReverseProxy, scan + stream_options injection,
+                          SSE/JSON usage taps, recorder events, 403/429
 internal/scanner/rules.go     Credential regexes + Shannon entropy rule
 internal/scanner/allowlist.go Substring/regex allowlist + built-in doc examples
 internal/scanner/redactor.go  JSON walker, markers, session-log banners, block/redact result
-internal/budget/pricing.go    Model → USD/MTok table (input/output/cache)
-internal/budget/tracker.go    Mutex-protected spend counter + SSE usage parser
-internal/config/config.go     Defaults + flat-YAML loader
+internal/budget/pricing.go    Model → USD/MTok table (Anthropic/OpenAI/Gemini)
+internal/budget/tracker.go    Mutex-protected session/daily spend, SSE/JSON parsers
+internal/state/state.go       Atomic locked ~/.kfuse/state.json daily accounting
+internal/audit/audit.go       Sanitized JSONL audit writer/reader/export helpers
+internal/config/config.go     Defaults + flat-YAML loader (incl. custom_upstreams)
 scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
 scripts/install_test.sh     Offline installer matrix + local-release checksum tests
 demo.tape                   VHS recording of redaction + budget hard stop
@@ -35,11 +45,12 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 ## Request/response flow
 
 1. `cmd/kfuse` loads `~/.kfuse/config.yaml` (if present). `run` and `serve`
-   apply `--budget`, `--mode`, and (serve) `--port` overrides; `init` creates
-   the config file.
-2. The shared session builds `budget.Tracker`, `scanner.Scanner`, and
-   `proxy.Server` with the live-alert log. Runner then binds `127.0.0.1:0` and
-   starts `http.Server`.
+   apply `--budget`, `--daily-budget`, `--mode`, and (serve) `--port`
+   overrides; `init` creates the config file; `status`, `watch`, and `audit`
+   read local state/audit without starting the proxy.
+2. The shared session builds the persistent daily meter, `budget.Tracker`,
+   `scanner.Scanner`, sanitized `audit.Logger`, and `proxy.Server` with the
+   live-alert log. Runner then binds `127.0.0.1:0` and starts `http.Server`.
 3. Runner merges `os.Environ()` with overrides for:
    - `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/anthropic`
    - `OPENAI_BASE_URL=http://127.0.0.1:<port>/openai`
@@ -49,25 +60,45 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    Windows relies on the shared console for Ctrl+C and escalates a second
    signal to kill.
 5. On a proxied request:
-   - route match + prefix strip;
-   - if the breaker is tripped: 429 immediately;
-   - scan sensitive URL query values before forwarding;
+   - route match + prefix strip; OpenRouter paths are rooted at `/api`, custom
+     routes preserve the suffix after `/custom/<name>`;
+   - if the session breaker is tripped or persisted daily spend has reached
+     `daily_budget`: 429 immediately;
+   - scan sensitive URL query values before forwarding; on the built-in Gemini
+     route the `?key=` auth value is excluded and restored untouched;
    - if JSON: read the body, decode all strings, apply rules, append a sanitized
      banner to the session log, then either rewrite the body (redact) or return
      403 (block);
+   - for streaming OpenAI and OpenRouter Chat Completions requests, inject
+     `stream_options.include_usage=true` after scanning/redaction, preserving
+     existing `stream_options` fields; Responses and custom routes are
+     untouched;
    - set `ContentLength` and `Content-Length` from the exact forwarded body;
    - force `Accept-Encoding: identity` and dispatch to the route's
      `httputil.ReverseProxy` (`FlushInterval: -1`).
-6. SSE response bodies are wrapped in `trackedSSEBody`. Each `Read` feeds a
-   `budget.StreamParser`; usage deltas are priced and charged. A trip returns
-   `budget.ErrBudgetExceeded`, which makes ReverseProxy abort the response.
-   The trip banner goes to the session log.
-7. Child exit shuts the HTTP server down (3s grace), then a summary (including
-   the session-log path) is printed to stderr. Live alerts never touch the
+6. Response accounting runs in `ModifyResponse`:
+   - SSE bodies are wrapped in `trackedSSEBody`. Each `Read` feeds a
+     `budget.StreamParser`; Anthropic/OpenAI/Gemini usage deltas and
+     OpenRouter `usage.cost` are priced and charged. A trip returns
+     `budget.ErrBudgetExceeded`, which makes ReverseProxy abort the response.
+     The trip banner, daily-state trip counter, and audit event go to the
+     session recorder/log.
+   - Successful (HTTP 200) non-streaming JSON responses are buffered up to
+     32 MiB and their top-level `usage` or Gemini `usageMetadata` is priced
+     through `budget.Tracker.ChargeJSONResponseWithModel` with the same
+     normalization and table as streams. The body, status, and headers are
+     forwarded unchanged; the already-billed response finishes in full and a
+     trip makes future requests receive 429.
+7. Child exit shuts the HTTP server down (3s grace), ends the persisted
+   session, appends a `session_summary` audit event, then prints a summary
+   (including log/state/audit paths) to stderr. Live alerts never touch the
    child's terminal.
 8. `kfuse serve` uses the same session on `127.0.0.1:<port>` (default 8787),
-   blocks until SIGINT/SIGTERM, prints a startup banner and a serve summary,
-   and never launches a child process.
+   blocks until SIGINT/SIGTERM, prints a startup banner with all provider
+   endpoints, and never launches a child process.
+9. `kfuse status` and `kfuse watch` read `state.json`; `watch` also tails
+   `latest.log`. `kfuse audit` reads `audit.jsonl` and exports JSONL/CSV or an
+   aggregate summary. These commands are read-only.
 
 ## Invariants — do not break these
 
@@ -85,17 +116,22 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 5. **Recalculate Content-Length after rewriting.** Setting `r.ContentLength`
    alone is insufficient for every path; update the header as well and clear
    transfer encoding after reading a chunked request.
-6. **Admission is checked before forwarding.** Once `Tracker.Tripped()` is true,
-   new requests get the exact 429 body in `hardStopJSON`. No additional upstream
-   call is allowed. Active SSE readers also consult the global trip flag.
+6. **Admission is checked before forwarding.** Once `Tracker.Tripped()` is true
+   or persisted daily spend has reached `daily_budget`, new requests get the
+   exact 429 body in `hardStopJSON`. No additional upstream call is allowed.
+   Active SSE readers also consult the global trip flag; a daily hard stop
+   shared by another kfuse process is detected at admission and on charge.
 7. **Cumulative usage must not be double-billed.** Anthropic events may repeat
    cache/input counts, and message deltas report cumulative output. The parser
    tracks per-stream high-water marks and charges only positive deltas.
 8. **Only loopback exposure.** `run` binds `127.0.0.1:0`; `serve` binds
    `127.0.0.1:<configured port>`. Never bind `0.0.0.0`.
-9. **Do not scan authentication headers.** The upstream needs `x-api-key`,
-   `Authorization`, etc. Outbound JSON bodies and request URL query parameters
-   are in scope; authentication headers are not.
+9. **Do not scan authentication headers or Gemini's auth key.** The upstream
+   needs `x-api-key`, `Authorization`, etc. Outbound JSON bodies and request
+   URL query parameters are in scope; authentication headers are not. On the
+   built-in Gemini route, the `?key=` query value is treated as authentication
+   and excluded from scanning; every other query value and JSON string remains
+   in scope.
 10. **Preserve the child's stdio semantics.** Pass the actual `*os.File`-backed
     stdin/stdout/stderr through to `exec.Cmd`; the locked writer is only for
     kfuse's own messages.
@@ -104,8 +140,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     rejecting benign extra keys; invalid values for known keys still fail.
 13. **Live alerts stay off the child's terminal.** While the child runs, scanner
     findings, budget trips, proxy failures, and HTTP errors go to
-    `~/.kfuse/latest.log`. stderr is reserved for pre-launch notices and the
-    post-exit summary so full-screen TUI agents are not corrupted.
+    `~/.kfuse/latest.log`; sanitized counters go to `~/.kfuse/state.json` and
+    events to `~/.kfuse/audit.jsonl`. stderr is reserved for pre-launch notices
+    and the post-exit summary so full-screen TUI agents are not corrupted.
 14. **Allowlists suppress only matching candidates.** Built-in entries are
     limited to published documentation examples. Empty entries and invalid
     regexes are rejected. Allowlisted matches are left untouched and are not
@@ -115,6 +152,35 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     reuse its port in the printed snippets.
 16. **`serve` is foreground and interrupt-driven.** Do not daemonize or detach.
     Ctrl+C/SIGTERM shuts the HTTP server down and prints the summary.
+17. **Inject `stream_options` only for Chat Completions.** A streaming request
+    whose normalized OpenAI path is `/v1/chat/completions`, or OpenRouter's
+    `/api/v1/chat/completions`, gets `include_usage: true` injected after
+    scanning/redaction; existing `stream_options` fields are preserved and
+    `Content-Length` is recalculated. The Responses API and custom routes do
+    not accept the option and must be left untouched.
+18. **Non-streaming JSON responses are inspected, not altered.** Buffer at most
+    32 MiB, skip encoded or oversized bodies, and never change the body, status,
+    or headers. Charge once with the same pricing/normalization as SSE; an
+    already-billed response finishes in full before future requests see 429.
+19. **Provider routes are fixed and explicit.** `/anthropic`, `/openai`,
+    `/gemini`, `/openrouter`, and `/custom/<name>` only. OpenRouter mapping
+    always adds its `/api` prefix; custom routes preserve the suffix they were
+    given. Never derive an upstream from an arbitrary request path.
+20. **OpenRouter reported cost wins.** When `usage.cost` is present, charge that
+    USD value once per stream/response and do not also charge token estimates.
+    Fall back to `pricing.go` only when the field is absent.
+21. **Daily state is atomic and secret-free.** `~/.kfuse/state.json` is mode
+    `0600` inside a `0700` directory, keyed by local `YYYY-MM-DD`, and written
+    with a portable lock file plus temp-file rename. With `daily_budget > 0`,
+    an unreadable or unwritable state file must fail closed (refuse startup or
+    trip the breaker); never silently disable the cap.
+22. **Audit is sanitized JSONL.** `~/.kfuse/audit.jsonl` records exactly
+    `timestamp` (RFC3339), `event_type`, `provider`, `model`,
+    `estimated_cost_usd`, `secret_type`, and `action_taken`. Never add body,
+    prompt, or secret-value fields.
+23. **`status` and `watch` are read-only.** Never mutate state or audit while
+    reporting. `watch` is the only ANSI surface and must restore the terminal
+    cursor on every exit, including Ctrl+C.
 
 ## Pricing and rules
 
@@ -126,6 +192,22 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
   twice.
 - Anthropic `input_tokens` excludes cache creation/read tokens; price all three
   separately.
+- Gemini `cachedContentTokenCount` is a subset of `promptTokenCount`; normalize
+  it the same way. Add `thoughtsTokenCount` to output because thinking tokens
+  are billed at the output rate.
+- OpenRouter's `usage.cost` is authoritative USD. Charge it through
+  `Tracker.ChargeUSD` using per-stream high-water deltas instead of token
+  pricing; fall back to the table only when the field is absent. Never charge
+  both cost and token estimates for the same response.
+- Custom `/custom/<name>` routes auto-detect Anthropic, OpenAI, Gemini, and
+  OpenRouter usage shapes in SSE and JSON and reuse the same
+  `normalizeUsage`/`PriceFor` path.
+- Non-streaming JSON usage goes through
+  `Tracker.ChargeJSONResponseWithModel`, which shares `normalizeUsage` and
+  `PriceFor` with the SSE parser. Do not add a second pricing path.
+- Charges always record daily spend when a meter exists. `AllowRequest`
+  consults persisted daily spend only when `daily_budget > 0`; a state error
+  trips then, but is non-fatal when the daily cap is disabled.
 - Add new credential regexes to `Rules` before the generic Bearer rule. If a
   credential is inside an env assignment, earlier rules must claim it so the
   entropy rule does not double-count the placeholder.
@@ -145,22 +227,37 @@ go vet ./...
 ```
 
 Current coverage is package-level:
-- budget: Anthropic/OpenAI usage parsing, cache fields, cumulative dedupe,
-  exact boundary, fallback pricing, concurrency.
+- budget: Anthropic/OpenRouter/Gemini/custom SSE usage parsing, Gemini
+  `usageMetadata`, OpenRouter `usage.cost` preference + fallback, non-streaming
+  JSON usage, cache fields, cached-token normalization, cumulative dedupe,
+  daily-cap tripping/fail-closed behavior, exact boundary, fallback pricing,
+  concurrency.
+- state: lifecycle/snapshots, daily rollover with history retention, concurrent
+  stores without lost updates, missing/corrupt-file fail-closed behavior,
+  atomic file modes, reset.
+- audit: append/read JSONL, partial trailing line handling, corrupt-line
+  rejection, `--since` filtering, summaries, concurrent writes, CSV/JSONL
+  export, sanitized field set.
 - scanner: every family, entropy, env values, JSON-escaped multiline values,
   base64 wrapping, URL query values, common source-code false positives,
   block/redact, placeholder dedupe, malformed JSON fallback, warning redaction,
   allowlist defaults/substring/regex/fail-closed validation.
-- proxy: prefix stripping, OpenAI `/v1` normalization, content length,
-  real-time flush, block before upstream, stream termination + 429,
-  allowlisted-fixture passthrough.
+- proxy: prefix stripping, OpenAI `/v1` normalization, OpenRouter `/api`
+  mapping, Gemini query-auth exemption, custom route mapping, content length,
+  `stream_options.include_usage` injection/preservation for OpenAI/OpenRouter,
+  Gemini/OpenRouter/custom JSON and SSE metering, daily 429 before upstream,
+  recorder event sanitization, real-time flush, block before upstream, stream
+  termination + 429, allowlisted-fixture passthrough.
 - cli: env merge, child env injection, summary, live alerts routed to the
-  session log instead of stderr, `serve` loopback lifecycle/banner/summary,
-  serve block-before-upstream, invalid ports.
+  session log instead of stderr, state/audit persistence, `serve` loopback
+  lifecycle/banner/summary (including Gemini/OpenRouter endpoints), serve daily
+  cap, watch frame/alert rendering and cursor restore, invalid ports.
 - config: defaults, missing file, flat YAML, allowlist list/repeated-key forms,
+  daily budget, Gemini/OpenRouter upstreams, custom_upstreams mapping/merge,
   port defaults/validation, invalid values.
-- cmd: command routing, `init` config creation/idempotence, OS-tailored
-  snippets, invalid `serve` flags without binding.
+- cmd: command routing/help, `init` config creation/idempotence, OS-tailored
+  snippets, status snapshot rendering, audit export/summary/filtering, watch
+  endpoint discovery, invalid `run`/`serve` flags without binding.
 - scripts: installer dry-run OS/arch matrix, local checksum-verified install,
   and tampered-checksum rejection (`make install-script`).
 
@@ -172,10 +269,14 @@ call real provider APIs in tests.
 - Standard library only; wrap errors with context (`fmt.Errorf("...: %w", err)`).
 - Use `sync.Mutex` for shared counters; stream parsers are per-response and do
   not need locking.
-- Keep user-visible alerts ASCII and free of secret material.
-- Do not add ANSI color or TUI features to the v0.1 CLI.
+- Keep user-visible alerts ASCII and free of secret material. `kfuse watch` is
+  the only ANSI surface (clear/home, cursor hide/show); it must restore the
+  cursor on every exit and must not add color.
+- `state.Store` and `audit.Logger` are the only persistence layers. Do not write
+  request bodies, prompts, or candidate secret values anywhere.
 - `main.version` stays a `var` so GoReleaser can inject the tag via ldflags.
   Release builds are CGO-free for darwin/amd64, darwin/arm64, linux/amd64, and
   windows/amd64; the tag workflow gates on `go vet` and `go test -race`.
-- Keep documentation in sync with behavior, especially pricing limitations and
-  any change to the exact 429 body or injected env variable names.
+- Keep documentation in sync with behavior, especially pricing limitations,
+  provider route defaults, the audit field set, and any change to the exact 429
+  body or injected env variable names.

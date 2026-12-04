@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -23,20 +24,28 @@ import (
 
 // Options configures one kfuse session.
 type Options struct {
-	BudgetUSD         float64
-	Mode              scanner.Mode
-	Command           []string
-	Stdin             io.Reader
-	Stdout            io.Writer
-	Stderr            io.Writer
-	Env               []string
-	AnthropicUpstream string
-	OpenAIUpstream    string
+	BudgetUSD          float64
+	DailyBudgetUSD     float64
+	Mode               scanner.Mode
+	Command            []string
+	Stdin              io.Reader
+	Stdout             io.Writer
+	Stderr             io.Writer
+	Env                []string
+	AnthropicUpstream  string
+	OpenAIUpstream     string
+	GeminiUpstream     string
+	OpenRouterUpstream string
+	CustomUpstreams    map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
 	// LogPath overrides the live-alert log location. Empty means
 	// ~/.kfuse/latest.log.
 	LogPath string
+	// StatePath and AuditPath override the persistent daily-state and audit
+	// locations. Empty means ~/.kfuse/state.json and ~/.kfuse/audit.jsonl.
+	StatePath string
+	AuditPath string
 }
 
 // Summary is the concise post-session report printed to stderr.
@@ -45,6 +54,8 @@ type Summary struct {
 	SpentUSD         float64
 	BudgetUSD        float64
 	BudgetTripped    bool
+	DailySpendUSD    float64
+	DailyBudgetUSD   float64
 	SecretsCaught    int64
 	SecretRequests   int64
 	RedactedRequests int64
@@ -53,6 +64,10 @@ type Summary struct {
 	Requests         int64
 	LogPath          string
 	LogErr           string
+	StatePath        string
+	StateErr         string
+	AuditPath        string
+	AuditErr         string
 }
 
 // Runner owns the proxy lifecycle and the child process.
@@ -90,18 +105,31 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	if opts.Env == nil {
 		opts.Env = os.Environ()
 	}
+	// Reject invalid limits before opening the live log, state, or audit files.
+	if opts.BudgetUSD <= 0 || math.IsNaN(opts.BudgetUSD) || math.IsInf(opts.BudgetUSD, 0) {
+		return Summary{}, fmt.Errorf("budget must be a positive finite USD amount")
+	}
+	if opts.DailyBudgetUSD < 0 || math.IsNaN(opts.DailyBudgetUSD) || math.IsInf(opts.DailyBudgetUSD, 0) {
+		return Summary{}, fmt.Errorf("daily budget must be a non-negative finite USD amount")
+	}
 
 	// Live alerts must never touch the child's terminal: full-screen agents
 	// own stderr while they run. Sanitized alerts go to the session log and
 	// stderr is reserved for pre-launch notices and the post-exit summary.
 	sess, err := newSession(sessionConfig{
-		BudgetUSD:         opts.BudgetUSD,
-		Mode:              opts.Mode,
-		Stderr:            opts.Stderr,
-		AnthropicUpstream: opts.AnthropicUpstream,
-		OpenAIUpstream:    opts.OpenAIUpstream,
-		Allowlist:         opts.Allowlist,
-		LogPath:           opts.LogPath,
+		BudgetUSD:          opts.BudgetUSD,
+		DailyBudgetUSD:     opts.DailyBudgetUSD,
+		Mode:               opts.Mode,
+		Stderr:             opts.Stderr,
+		AnthropicUpstream:  opts.AnthropicUpstream,
+		OpenAIUpstream:     opts.OpenAIUpstream,
+		GeminiUpstream:     opts.GeminiUpstream,
+		OpenRouterUpstream: opts.OpenRouterUpstream,
+		CustomUpstreams:    opts.CustomUpstreams,
+		Allowlist:          opts.Allowlist,
+		LogPath:            opts.LogPath,
+		StatePath:          opts.StatePath,
+		AuditPath:          opts.AuditPath,
 	})
 	if err != nil {
 		return Summary{}, err
@@ -132,7 +160,18 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	fmt.Fprintf(sess.ui, "[KFUSE] listening on %s (loopback only)\n", listener.Addr().String())
 	fmt.Fprintf(sess.ui, "[KFUSE] ANTHROPIC_BASE_URL=%s\n", anthropicBase)
 	fmt.Fprintf(sess.ui, "[KFUSE] OPENAI_BASE_URL=%s\n", openAIBase)
-	fmt.Fprintf(sess.ui, "[KFUSE] budget $%.2f | mode %s\n", opts.BudgetUSD, opts.Mode)
+	fmt.Fprintf(sess.ui, "[KFUSE] endpoints: %s%s %s%s\n", baseURL, proxy.GeminiPrefix, baseURL, proxy.OpenRouterPrefix)
+	for _, route := range sess.handler.Routes() {
+		if strings.HasPrefix(route.Name, "custom/") {
+			fmt.Fprintf(sess.ui, "[KFUSE] endpoint : %s%s\n", baseURL, route.Prefix)
+		}
+	}
+	if opts.DailyBudgetUSD > 0 {
+		fmt.Fprintf(sess.ui, "[KFUSE] budget $%.2f | daily $%.2f | mode %s\n",
+			opts.BudgetUSD, opts.DailyBudgetUSD, opts.Mode)
+	} else {
+		fmt.Fprintf(sess.ui, "[KFUSE] budget $%.2f | mode %s\n", opts.BudgetUSD, opts.Mode)
+	}
 
 	child := exec.Command(opts.Command[0], opts.Command[1:]...)
 	child.Env = envWithOverrides(opts.Env,
@@ -191,6 +230,8 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		SpentUSD:         snapshot.SpentUSD,
 		BudgetUSD:        snapshot.LimitUSD,
 		BudgetTripped:    snapshot.Tripped,
+		DailySpendUSD:    snapshot.DailySpentUSD,
+		DailyBudgetUSD:   snapshot.DailyLimitUSD,
 		SecretsCaught:    stats.SecretsCaught,
 		SecretRequests:   stats.SecretRequests,
 		RedactedRequests: stats.RedactedRequests,
@@ -199,6 +240,10 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		Requests:         stats.Requests,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
+		StatePath:        sess.statePath,
+		StateErr:         sess.stateErr,
+		AuditPath:        sess.auditPath,
+		AuditErr:         sess.auditErr,
 	}
 	sess.shutdown(fmt.Sprintf("[KFUSE] session ended: exit=%d spend=$%.6f tripped=%t secrets=%d",
 		exitCode, snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught))
@@ -223,6 +268,11 @@ func printSummary(w io.Writer, summary Summary) {
 	fmt.Fprintln(w, "\n[KFUSE] ================= SESSION SUMMARY =================")
 	fmt.Fprintf(w, "[KFUSE] exit code      : %d\n", summary.ExitCode)
 	fmt.Fprintf(w, "[KFUSE] spend          : $%.6f of $%.2f (%.2f%%)\n", summary.SpentUSD, summary.BudgetUSD, percent)
+	if summary.DailyBudgetUSD > 0 {
+		fmt.Fprintf(w, "[KFUSE] daily spend    : $%.6f of $%.2f\n", summary.DailySpendUSD, summary.DailyBudgetUSD)
+	} else if summary.DailySpendUSD > 0 {
+		fmt.Fprintf(w, "[KFUSE] daily spend    : $%.6f (no daily cap)\n", summary.DailySpendUSD)
+	}
 	fmt.Fprintf(w, "[KFUSE] budget breaker : %s\n", breaker)
 	fmt.Fprintf(w, "[KFUSE] secrets caught : %d in %d request(s)\n", summary.SecretsCaught, summary.SecretRequests)
 	fmt.Fprintf(w, "[KFUSE] secret actions : %d redacted, %d blocked\n", summary.RedactedRequests, summary.BlockedRequests)
@@ -236,6 +286,18 @@ func printSummary(w io.Writer, summary Summary) {
 		fmt.Fprintf(w, "[KFUSE] session log    : %s (unavailable: %s)\n", summary.LogPath, summary.LogErr)
 	case summary.LogErr != "":
 		fmt.Fprintf(w, "[KFUSE] session log    : unavailable (%s)\n", summary.LogErr)
+	}
+	switch {
+	case summary.StatePath != "":
+		fmt.Fprintf(w, "[KFUSE] daily state    : %s\n", summary.StatePath)
+	case summary.StateErr != "":
+		fmt.Fprintf(w, "[KFUSE] daily state    : unavailable (%s)\n", summary.StateErr)
+	}
+	switch {
+	case summary.AuditPath != "":
+		fmt.Fprintf(w, "[KFUSE] audit log      : %s\n", summary.AuditPath)
+	case summary.AuditErr != "":
+		fmt.Fprintf(w, "[KFUSE] audit log      : unavailable (%s)\n", summary.AuditErr)
 	}
 	fmt.Fprintln(w, "[KFUSE] ===================================================")
 }

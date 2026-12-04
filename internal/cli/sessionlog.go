@@ -34,13 +34,16 @@ func openAlertLog(path string) (*alertLog, string, error) {
 			return nil, "", err
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, path, fmt.Errorf("create session log directory: %w", err)
 	}
+	_ = os.Chmod(dir, 0o700)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, path, fmt.Errorf("open session log: %w", err)
 	}
+	_ = f.Chmod(0o600)
 	return &alertLog{f: f}, path, nil
 }
 

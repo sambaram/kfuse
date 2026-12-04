@@ -18,7 +18,10 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"run", "--help"}, "kfuse run"},
 		{[]string{"serve", "--help"}, "kfuse serve"},
 		{[]string{"init", "--help"}, "kfuse init"},
-		{[]string{"version"}, "kfuse 0.1.0"},
+		{[]string{"status", "--help"}, "kfuse status"},
+		{[]string{"watch", "--help"}, "kfuse watch"},
+		{[]string{"audit", "--help"}, "kfuse audit"},
+		{[]string{"version"}, "kfuse 0.2.0"},
 	}
 	for _, test := range tests {
 		var stdout, stderr bytes.Buffer
@@ -57,8 +60,11 @@ func TestServeRejectsInvalidOptions(t *testing.T) {
 		{"serve", "--port", "0"},
 		{"serve", "--port", "70000"},
 		{"serve", "--budget", "0"},
+		{"serve", "--daily-budget", "-1"},
+		{"serve", "--daily-budget", "NaN"},
 		{"serve", "--mode", "allow"},
 		{"serve", "extra"},
+		{"run", "--daily-budget", "-1", "--", "does-not-matter"},
 	}
 	for _, args := range tests {
 		var stdout, stderr bytes.Buffer
@@ -80,5 +86,10 @@ func TestInitCommandCreatesHomeConfig(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Claude Code") {
 		t.Fatalf("init output missing setup snippets:\n%s", stdout.String())
+	}
+	for _, want := range []string{"/gemini", "/openrouter", "/custom/<name>"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("init output missing %q:\n%s", want, stdout.String())
+		}
 	}
 }

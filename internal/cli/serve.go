@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/proxy"
@@ -17,14 +19,20 @@ import (
 
 // ServeOptions configures the standalone loopback proxy used by IDE agents.
 type ServeOptions struct {
-	BudgetUSD         float64
-	Mode              scanner.Mode
-	Port              int
-	Stderr            io.Writer
-	AnthropicUpstream string
-	OpenAIUpstream    string
-	Allowlist         []string
-	LogPath           string
+	BudgetUSD          float64
+	DailyBudgetUSD     float64
+	Mode               scanner.Mode
+	Port               int
+	Stderr             io.Writer
+	AnthropicUpstream  string
+	OpenAIUpstream     string
+	GeminiUpstream     string
+	OpenRouterUpstream string
+	CustomUpstreams    map[string]string
+	Allowlist          []string
+	LogPath            string
+	StatePath          string
+	AuditPath          string
 	// Ready, if non-nil, receives the bound address once the listener is up.
 	// Tests use it to connect before cancelling the context.
 	Ready func(addr net.Addr)
@@ -35,6 +43,8 @@ type ServeSummary struct {
 	SpentUSD         float64
 	BudgetUSD        float64
 	BudgetTripped    bool
+	DailySpendUSD    float64
+	DailyBudgetUSD   float64
 	SecretsCaught    int64
 	SecretRequests   int64
 	RedactedRequests int64
@@ -43,6 +53,10 @@ type ServeSummary struct {
 	Requests         int64
 	LogPath          string
 	LogErr           string
+	StatePath        string
+	StateErr         string
+	AuditPath        string
+	AuditErr         string
 }
 
 // Serve runs the loopback proxy on a fixed port until ctx is cancelled. It is
@@ -58,6 +72,13 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	if opts.Stderr == nil {
 		opts.Stderr = os.Stderr
 	}
+	// Reject invalid limits before binding or opening session files.
+	if opts.BudgetUSD <= 0 || math.IsNaN(opts.BudgetUSD) || math.IsInf(opts.BudgetUSD, 0) {
+		return ServeSummary{}, fmt.Errorf("budget must be a positive finite USD amount")
+	}
+	if opts.DailyBudgetUSD < 0 || math.IsNaN(opts.DailyBudgetUSD) || math.IsInf(opts.DailyBudgetUSD, 0) {
+		return ServeSummary{}, fmt.Errorf("daily budget must be a non-negative finite USD amount")
+	}
 	if opts.Port < 0 || opts.Port > 65535 {
 		return ServeSummary{}, fmt.Errorf("port must be between 0 and 65535")
 	}
@@ -69,13 +90,19 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	}
 
 	sess, err := newSession(sessionConfig{
-		BudgetUSD:         opts.BudgetUSD,
-		Mode:              opts.Mode,
-		Stderr:            opts.Stderr,
-		AnthropicUpstream: opts.AnthropicUpstream,
-		OpenAIUpstream:    opts.OpenAIUpstream,
-		Allowlist:         opts.Allowlist,
-		LogPath:           opts.LogPath,
+		BudgetUSD:          opts.BudgetUSD,
+		DailyBudgetUSD:     opts.DailyBudgetUSD,
+		Mode:               opts.Mode,
+		Stderr:             opts.Stderr,
+		AnthropicUpstream:  opts.AnthropicUpstream,
+		OpenAIUpstream:     opts.OpenAIUpstream,
+		GeminiUpstream:     opts.GeminiUpstream,
+		OpenRouterUpstream: opts.OpenRouterUpstream,
+		CustomUpstreams:    opts.CustomUpstreams,
+		Allowlist:          opts.Allowlist,
+		LogPath:            opts.LogPath,
+		StatePath:          opts.StatePath,
+		AuditPath:          opts.AuditPath,
 	})
 	if err != nil {
 		_ = listener.Close()
@@ -121,6 +148,8 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		SpentUSD:         snapshot.SpentUSD,
 		BudgetUSD:        snapshot.LimitUSD,
 		BudgetTripped:    snapshot.Tripped,
+		DailySpendUSD:    snapshot.DailySpentUSD,
+		DailyBudgetUSD:   snapshot.DailyLimitUSD,
 		SecretsCaught:    stats.SecretsCaught,
 		SecretRequests:   stats.SecretRequests,
 		RedactedRequests: stats.RedactedRequests,
@@ -129,6 +158,10 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		Requests:         stats.Requests,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
+		StatePath:        sess.statePath,
+		StateErr:         sess.stateErr,
+		AuditPath:        sess.auditPath,
+		AuditErr:         sess.auditErr,
 	}
 	sess.shutdown(fmt.Sprintf("[KFUSE] serve stopped: spend=$%.6f tripped=%t secrets=%d requests=%d",
 		snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught, stats.Requests))
@@ -143,12 +176,36 @@ func printServeBanner(sess *session, addr string, opts ServeOptions) {
 	fmt.Fprintf(sess.ui, "[KFUSE] Anthropic   : %s%s\n", base, proxy.AnthropicPrefix)
 	fmt.Fprintf(sess.ui, "[KFUSE] OpenAI      : %s%s  (with /v1: %s%s/v1)\n",
 		base, proxy.OpenAIPrefix, base, proxy.OpenAIPrefix)
-	fmt.Fprintf(sess.ui, "[KFUSE] budget      : $%.2f (mode %s)\n", opts.BudgetUSD, opts.Mode)
+	fmt.Fprintf(sess.ui, "[KFUSE] Gemini      : %s%s\n", base, proxy.GeminiPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] OpenRouter  : %s%s\n", base, proxy.OpenRouterPrefix)
+	for _, route := range sess.handler.Routes() {
+		if strings.HasPrefix(route.Name, "custom/") {
+			fmt.Fprintf(sess.ui, "[KFUSE] Custom      : %s%s -> %s\n", base, route.Prefix, route.Target)
+		}
+	}
+	if opts.DailyBudgetUSD > 0 {
+		fmt.Fprintf(sess.ui, "[KFUSE] budget      : $%.2f session, $%.2f daily (mode %s)\n",
+			opts.BudgetUSD, opts.DailyBudgetUSD, opts.Mode)
+	} else {
+		fmt.Fprintf(sess.ui, "[KFUSE] budget      : $%.2f (mode %s)\n", opts.BudgetUSD, opts.Mode)
+	}
 	switch {
 	case sess.alerts != nil:
 		fmt.Fprintf(sess.ui, "[KFUSE] session log : %s\n", sess.logPath)
 	case sess.logErr != "":
 		fmt.Fprintf(sess.ui, "[KFUSE] session log : disabled (%s)\n", sess.logErr)
+	}
+	switch {
+	case sess.state != nil:
+		fmt.Fprintf(sess.ui, "[KFUSE] daily state : %s\n", sess.statePath)
+	case sess.stateErr != "":
+		fmt.Fprintf(sess.ui, "[KFUSE] daily state : disabled (%s)\n", sess.stateErr)
+	}
+	switch {
+	case sess.audit != nil:
+		fmt.Fprintf(sess.ui, "[KFUSE] audit log   : %s\n", sess.auditPath)
+	case sess.auditErr != "":
+		fmt.Fprintf(sess.ui, "[KFUSE] audit log   : disabled (%s)\n", sess.auditErr)
 	}
 	fmt.Fprintln(sess.ui, "[KFUSE] press Ctrl+C to stop")
 	fmt.Fprintln(sess.ui, "[KFUSE] ===================================================")
@@ -167,6 +224,11 @@ func printServeSummary(w io.Writer, summary ServeSummary) {
 	fmt.Fprintln(w, "\n[KFUSE] ================= SERVE SUMMARY ===================")
 	fmt.Fprintf(w, "[KFUSE] requests       : %d\n", summary.Requests)
 	fmt.Fprintf(w, "[KFUSE] spend          : $%.6f of $%.2f (%.2f%%)\n", summary.SpentUSD, summary.BudgetUSD, percent)
+	if summary.DailyBudgetUSD > 0 {
+		fmt.Fprintf(w, "[KFUSE] daily spend    : $%.6f of $%.2f\n", summary.DailySpendUSD, summary.DailyBudgetUSD)
+	} else if summary.DailySpendUSD > 0 {
+		fmt.Fprintf(w, "[KFUSE] daily spend    : $%.6f (no daily cap)\n", summary.DailySpendUSD)
+	}
 	fmt.Fprintf(w, "[KFUSE] budget breaker : %s\n", breaker)
 	fmt.Fprintf(w, "[KFUSE] secrets caught : %d in %d request(s)\n", summary.SecretsCaught, summary.SecretRequests)
 	fmt.Fprintf(w, "[KFUSE] secret actions : %d redacted, %d blocked\n", summary.RedactedRequests, summary.BlockedRequests)
@@ -180,6 +242,18 @@ func printServeSummary(w io.Writer, summary ServeSummary) {
 		fmt.Fprintf(w, "[KFUSE] session log    : %s (unavailable: %s)\n", summary.LogPath, summary.LogErr)
 	case summary.LogErr != "":
 		fmt.Fprintf(w, "[KFUSE] session log    : unavailable (%s)\n", summary.LogErr)
+	}
+	switch {
+	case summary.StatePath != "":
+		fmt.Fprintf(w, "[KFUSE] daily state    : %s\n", summary.StatePath)
+	case summary.StateErr != "":
+		fmt.Fprintf(w, "[KFUSE] daily state    : unavailable (%s)\n", summary.StateErr)
+	}
+	switch {
+	case summary.AuditPath != "":
+		fmt.Fprintf(w, "[KFUSE] audit log      : %s\n", summary.AuditPath)
+	case summary.AuditErr != "":
+		fmt.Fprintf(w, "[KFUSE] audit log      : unavailable (%s)\n", summary.AuditErr)
 	}
 	fmt.Fprintln(w, "[KFUSE] ===================================================")
 }

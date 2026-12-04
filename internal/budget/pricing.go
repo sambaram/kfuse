@@ -11,8 +11,14 @@ import (
 type Provider string
 
 const (
-	ProviderAnthropic Provider = "anthropic"
-	ProviderOpenAI    Provider = "openai"
+	ProviderAnthropic  Provider = "anthropic"
+	ProviderOpenAI     Provider = "openai"
+	ProviderGemini     Provider = "gemini"
+	ProviderOpenRouter Provider = "openrouter"
+	// ProviderCustom covers user-defined /custom/<name> routes. Usage from a
+	// custom gateway is auto-detected as Anthropic, OpenAI, Gemini, or
+	// OpenRouter shaped.
+	ProviderCustom Provider = "custom"
 )
 
 // ModelPrice is the standard, non-batch USD price per million tokens.
@@ -26,10 +32,13 @@ type ModelPrice struct {
 	CacheRead  float64
 }
 
-// pricing is intentionally kept in one place. Rates are first-party Claude API
-// and OpenAI standard-API prices verified on 2026-12-03. Batch, fast-mode,
-// data-residency, long-context premiums, and provider-specific cloud pricing
-// are not modeled in v0.1.
+// pricing is intentionally kept in one place. Rates are standard first-party
+// Anthropic, OpenAI, and Google Gemini API prices verified on 2026-12-04:
+// https://www.anthropic.com/pricing, https://openai.com/api/pricing, and
+// https://ai.google.dev/gemini-api/docs/pricing. OpenRouter is billed from the
+// provider-reported usage.cost field when present; this table is only its
+// fallback. Batch, fast-mode, data-residency, long-context premiums, and
+// provider-specific cloud pricing are not modeled.
 var pricing = map[string]ModelPrice{
 	// Anthropic (USD / MTok): input, output, 5m cache write, cache read.
 	"claude-fable-5-2":  {8, 40, 10, 0.20},
@@ -97,14 +106,33 @@ var pricing = map[string]ModelPrice{
 	"o4-mini":       {1.10, 4.40, 0, 0.275},
 	"o1":            {15, 60, 0, 7.50},
 	"o1-mini":       {1.10, 4.40, 0, 0.55},
+
+	// Google Gemini (USD / MTok): input, output, no separate cache-write
+	// charge, cached input. Thinking tokens are priced at the output rate.
+	// cachedContentTokenCount is a subset of promptTokenCount.
+	"gemini-2.5-pro":        {1.25, 10, 0, 0.125},
+	"gemini-2.5-flash":      {0.30, 2.50, 0, 0.03},
+	"gemini-2.5-flash-lite": {0.10, 0.40, 0, 0.01},
+	"gemini-2.0-flash":      {0.10, 0.40, 0, 0.025},
+	"gemini-2.0-flash-lite": {0.075, 0.30, 0, 0.01875},
+	"gemini-1.5-pro":        {1.25, 5, 0, 0.3125},
+	"gemini-1.5-flash":      {0.075, 0.30, 0, 0.01875},
+
+	// Dotted OpenRouter/Anthropic aliases.
+	"claude-3.7-sonnet": {3, 15, 3.75, 0.30},
+	"claude-3.5-sonnet": {3, 15, 3.75, 0.30},
+	"claude-3.5-haiku":  {0.80, 4, 1.00, 0.08},
 }
 
 // Fallbacks use the highest standard rates in the table so an unknown model
 // name can never understate spend. This can trip early for a new cheap model;
 // add the model to pricing above when it is released.
 var fallbackPrices = map[Provider]ModelPrice{
-	ProviderAnthropic: {Input: 15, Output: 75, CacheWrite: 18.75, CacheRead: 1.50},
-	ProviderOpenAI:    {Input: 30, Output: 180, CacheWrite: 0, CacheRead: 7.50},
+	ProviderAnthropic:  {Input: 15, Output: 75, CacheWrite: 18.75, CacheRead: 1.50},
+	ProviderOpenAI:     {Input: 30, Output: 180, CacheWrite: 0, CacheRead: 7.50},
+	ProviderGemini:     {Input: 1.25, Output: 10, CacheWrite: 0, CacheRead: 0.125},
+	ProviderOpenRouter: {Input: 30, Output: 180, CacheWrite: 0, CacheRead: 7.50},
+	ProviderCustom:     {Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50},
 }
 
 var dateSuffixPattern = regexp.MustCompile(`(?:-\d{4}-\d{2}-\d{2}|-\d{8})$`)
@@ -113,7 +141,7 @@ var dateSuffixPattern = regexp.MustCompile(`(?:-\d{4}-\d{2}-\d{2}|-\d{8})$`)
 // Unknown models deliberately use a conservative fallback so a new model name
 // cannot silently bypass the budget.
 func PriceFor(provider Provider, model string) (ModelPrice, bool) {
-	key := normalizeModel(model)
+	key := normalizeModel(provider, model)
 	if p, ok := pricing[key]; ok {
 		return p, true
 	}
@@ -123,7 +151,7 @@ func PriceFor(provider Provider, model string) (ModelPrice, bool) {
 	return ModelPrice{Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50}, false
 }
 
-func normalizeModel(model string) string {
+func normalizeModel(provider Provider, model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" {
 		return ""
@@ -135,6 +163,16 @@ func normalizeModel(model string) string {
 		m = m[:i]
 	}
 	m = strings.TrimPrefix(m, "models/")
+	// OpenRouter and OpenAI-compatible gateways prefix model IDs with a
+	// vendor namespace (for example "anthropic/claude-3.5-sonnet").
+	if provider == ProviderOpenRouter || provider == ProviderCustom {
+		if i := strings.IndexByte(m, ':'); i > 0 {
+			m = m[:i]
+		}
+		if i := strings.IndexByte(m, '/'); i > 0 {
+			m = m[i+1:]
+		}
+	}
 	for _, prefix := range []string{
 		"us.anthropic.", "eu.anthropic.", "apac.anthropic.", "global.anthropic.", "anthropic.",
 	} {

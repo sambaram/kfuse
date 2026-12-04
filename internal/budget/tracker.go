@@ -43,6 +43,25 @@ type Snapshot struct {
 	SpentUSD      float64
 	Tripped       bool
 	ChargedEvents int64
+	// DailyLimitUSD is zero when the daily cap is disabled.
+	DailyLimitUSD float64
+	DailySpentUSD float64
+	// DailyError is non-empty when persistent daily state could not be read.
+	DailyError string
+	// TripReason is "session_budget", "daily_budget", or "state_error" once
+	// the breaker trips.
+	TripReason   string
+	LastProvider Provider
+	LastModel    string
+	LastCostUSD  float64
+}
+
+// DailyMeter records spend for the local calendar day. Implementations must be
+// safe for concurrent use and shared across kfuse processes. AddSpend returns
+// the persisted total for today.
+type DailyMeter interface {
+	AddSpend(costUSD float64) (spentUSD float64, err error)
+	DailySpent() (float64, error)
 }
 
 // Tracker is a concurrency-safe cumulative USD counter and circuit breaker.
@@ -52,28 +71,78 @@ type Tracker struct {
 	spentUSD      float64
 	tripped       bool
 	chargedEvents int64
+	dailyMeter    DailyMeter
+	dailyLimitUSD float64
+	tripReason    string
+	lastProvider  Provider
+	lastModel     string
+	lastCostUSD   float64
 }
 
 // NewTracker creates a tracker with a positive USD session limit.
 func NewTracker(limitUSD float64) (*Tracker, error) {
+	return NewTrackerWithDaily(limitUSD, nil, 0)
+}
+
+// NewTrackerWithDaily adds a persistent daily meter and optional daily cap.
+// dailyLimitUSD=0 keeps session-only enforcement while still recording spend
+// through the meter. A positive daily cap requires a meter.
+func NewTrackerWithDaily(limitUSD float64, meter DailyMeter, dailyLimitUSD float64) (*Tracker, error) {
 	if limitUSD <= 0 || math.IsNaN(limitUSD) || math.IsInf(limitUSD, 0) {
 		return nil, fmt.Errorf("budget must be a positive finite USD amount")
 	}
-	return &Tracker{limitUSD: limitUSD}, nil
+	if dailyLimitUSD < 0 || math.IsNaN(dailyLimitUSD) || math.IsInf(dailyLimitUSD, 0) {
+		return nil, fmt.Errorf("daily budget must be a non-negative finite USD amount")
+	}
+	if dailyLimitUSD > 0 && meter == nil {
+		return nil, fmt.Errorf("daily budget requires persistent daily state")
+	}
+	return &Tracker{limitUSD: limitUSD, dailyMeter: meter, dailyLimitUSD: dailyLimitUSD}, nil
 }
 
-// AllowRequest rejects new API calls once the breaker has tripped.
+// AllowRequest rejects new API calls once the breaker has tripped. When a
+// daily cap is configured it also consults persisted state so a cap exhausted
+// by another kfuse process blocks this one too.
 func (t *Tracker) AllowRequest() bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return !t.tripped
+	if t.tripped {
+		t.mu.Unlock()
+		return false
+	}
+	meter, dailyLimit := t.dailyMeter, t.dailyLimitUSD
+	t.mu.Unlock()
+
+	if meter == nil || dailyLimit <= 0 {
+		return true
+	}
+	spent, err := meter.DailySpent()
+	if err != nil {
+		t.trip("state_error")
+		return false
+	}
+	if spent+1e-12 >= dailyLimit {
+		t.trip("daily_budget")
+		return false
+	}
+	return true
 }
 
-// Tripped reports whether the session budget has been exhausted.
+// Tripped reports whether the session or daily budget has been exhausted.
 func (t *Tracker) Tripped() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.tripped
+}
+
+func (t *Tracker) trip(reason string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.tripped {
+		t.tripped = true
+	}
+	if t.tripReason == "" {
+		t.tripReason = reason
+	}
 }
 
 // Charge adds a token delta at the model's price and trips the breaker when
@@ -89,7 +158,19 @@ func (t *Tracker) Charge(provider Provider, model string, usage Usage) bool {
 		float64(usage.Output)*price.Output +
 		float64(usage.CacheWrite)*price.CacheWrite +
 		float64(usage.CacheRead)*price.CacheRead) / tokensPerMillion
+	return t.chargeCost(provider, model, cost)
+}
 
+// ChargeUSD charges a cost already reported by the provider, such as
+// OpenRouter's usage.cost. It shares the same session and daily limits.
+func (t *Tracker) ChargeUSD(provider Provider, model string, costUSD float64) bool {
+	if costUSD <= 0 || math.IsNaN(costUSD) || math.IsInf(costUSD, 0) {
+		return t.Tripped()
+	}
+	return t.chargeCost(provider, model, costUSD)
+}
+
+func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.tripped {
@@ -98,24 +179,101 @@ func (t *Tracker) Charge(provider Provider, model string, usage Usage) bool {
 		// accounting past the hard limit after the stop decision is made.
 		return true
 	}
+
+	dailyTrip := false
+	stateError := false
+	if t.dailyMeter != nil {
+		spent, err := t.dailyMeter.AddSpend(cost)
+		if err != nil {
+			// A daily cap that cannot be persisted cannot be enforced. Fail
+			// closed only when the user asked for that cap; otherwise keep
+			// serving and leave the meter's own warning as the audit trail.
+			if t.dailyLimitUSD > 0 {
+				dailyTrip = true
+				stateError = true
+			}
+		} else if t.dailyLimitUSD > 0 && spent+1e-12 >= t.dailyLimitUSD {
+			dailyTrip = true
+		}
+	}
+
 	t.spentUSD += cost
 	t.chargedEvents++
+	t.lastProvider = provider
+	t.lastModel = model
+	t.lastCostUSD = cost
+
+	reason := ""
 	if t.spentUSD+1e-12 >= t.limitUSD {
+		reason = "session_budget"
+	}
+	if dailyTrip {
+		if stateError {
+			reason = "state_error"
+		} else {
+			reason = "daily_budget"
+		}
+	}
+	if reason != "" {
 		t.tripped = true
+		if t.tripReason == "" {
+			t.tripReason = reason
+		}
 	}
 	return t.tripped
+}
+
+// ChargeJSONResponse prices usage reported in a complete, non-streaming
+// provider response body and returns the post-charge breaker state. Bodies
+// without a usable usage object, including error payloads, are ignored.
+func (t *Tracker) ChargeJSONResponse(provider Provider, body []byte) bool {
+	return t.ChargeJSONResponseWithModel(provider, "", body)
+}
+
+// ChargeJSONResponseWithModel is ChargeJSONResponse with a model identifier
+// learned from the request path (for example Gemini's /models/<id> URL).
+func (t *Tracker) ChargeJSONResponseWithModel(provider Provider, modelHint string, body []byte) bool {
+	usage, model, cost, ok := parseJSONUsage(provider, body)
+	if !ok {
+		return t.Tripped()
+	}
+	if model == "" {
+		model = modelHint
+	}
+	if model == "" {
+		model = "unknown"
+	}
+	if cost != nil {
+		return t.ChargeUSD(provider, model, *cost)
+	}
+	return t.Charge(provider, model, usage)
 }
 
 // Snapshot returns the current breaker/counter state.
 func (t *Tracker) Snapshot() Snapshot {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return Snapshot{
+	snapshot := Snapshot{
 		LimitUSD:      t.limitUSD,
 		SpentUSD:      t.spentUSD,
 		Tripped:       t.tripped,
 		ChargedEvents: t.chargedEvents,
+		DailyLimitUSD: t.dailyLimitUSD,
+		TripReason:    t.tripReason,
+		LastProvider:  t.lastProvider,
+		LastModel:     t.lastModel,
+		LastCostUSD:   t.lastCostUSD,
 	}
+	meter := t.dailyMeter
+	t.mu.Unlock()
+
+	if meter != nil {
+		if spent, err := meter.DailySpent(); err != nil {
+			snapshot.DailyError = err.Error()
+		} else {
+			snapshot.DailySpentUSD = spent
+		}
+	}
+	return snapshot
 }
 
 // StreamParser incrementally parses Claude and OpenAI SSE chunks. It keeps only
@@ -129,11 +287,21 @@ type StreamParser struct {
 	lineBuf  []byte
 	discard  bool
 	tripped  bool
+	// reportedCostHigh tracks cumulative usage.cost from gateways such as
+	// OpenRouter so repeated usage events are charged only once.
+	reportedCostHigh float64
+	sawReportedCost  bool
 }
 
 // NewStreamParser returns a parser for one upstream response stream.
 func NewStreamParser(provider Provider, tracker *Tracker) *StreamParser {
-	return &StreamParser{provider: provider, tracker: tracker}
+	return NewStreamParserWithModel(provider, tracker, "")
+}
+
+// NewStreamParserWithModel seeds the model from the request path so pricing is
+// accurate before the first usage event reveals it.
+func NewStreamParserWithModel(provider Provider, tracker *Tracker, model string) *StreamParser {
+	return &StreamParser{provider: provider, tracker: tracker, model: model}
 }
 
 // Model returns the most recently observed model identifier.
@@ -198,9 +366,11 @@ func (p *StreamParser) processLine(line []byte) bool {
 	// chunk arrives.
 	needsModel := p.model == ""
 	if !bytes.Contains(data, []byte(`"usage"`)) &&
+		!bytes.Contains(data, []byte(`"usageMetadata"`)) &&
 		!bytes.Contains(data, []byte(`"message_start"`)) &&
 		!bytes.Contains(data, []byte(`"response.completed"`)) &&
-		!(needsModel && bytes.Contains(data, []byte(`"model"`))) {
+		!(needsModel && (bytes.Contains(data, []byte(`"model"`)) ||
+			bytes.Contains(data, []byte(`"modelVersion"`)))) {
 		return false
 	}
 
@@ -223,9 +393,26 @@ func (p *StreamParser) processLine(line []byte) bool {
 		if event.Usage != nil {
 			usage = event.Usage
 		}
-	case ProviderOpenAI:
+		if event.UsageMetadata != nil {
+			usage = event.UsageMetadata
+		}
+	case ProviderGemini:
+		if event.ModelVersion != "" {
+			p.model = event.ModelVersion
+		}
 		if event.Model != "" {
 			p.model = event.Model
+		}
+		usage = event.UsageMetadata
+		if usage == nil {
+			usage = event.Usage
+		}
+	case ProviderOpenAI, ProviderOpenRouter:
+		if event.Model != "" {
+			p.model = event.Model
+		}
+		if event.ModelVersion != "" {
+			p.model = event.ModelVersion
 		}
 		if event.Response != nil {
 			if event.Response.Model != "" {
@@ -236,12 +423,69 @@ func (p *StreamParser) processLine(line []byte) bool {
 		if event.Usage != nil {
 			usage = event.Usage
 		}
+		if event.UsageMetadata != nil {
+			usage = event.UsageMetadata
+		}
+	case ProviderCustom:
+		// Auto-detect Anthropic, OpenAI, Gemini, and OpenRouter event shapes.
+		if event.Model != "" {
+			p.model = event.Model
+		}
+		if event.ModelVersion != "" {
+			p.model = event.ModelVersion
+		}
+		if event.Message != nil {
+			if event.Message.Model != "" {
+				p.model = event.Message.Model
+			}
+			if event.Message.Usage != nil {
+				usage = event.Message.Usage
+			}
+		}
+		if event.Response != nil {
+			if event.Response.Model != "" {
+				p.model = event.Response.Model
+			}
+			if event.Response.Usage != nil {
+				usage = event.Response.Usage
+			}
+		}
+		if event.Usage != nil {
+			usage = event.Usage
+		}
+		if event.UsageMetadata != nil {
+			usage = event.UsageMetadata
+		}
 	default:
 		return false
 	}
 
 	if usage == nil {
 		return false
+	}
+	if reportedCost, ok := usage.reportedCost(); ok &&
+		(p.provider == ProviderOpenRouter || p.provider == ProviderCustom) {
+		p.sawReportedCost = true
+		delta := reportedCost - p.reportedCostHigh
+		if delta < 0 {
+			delta = 0
+		}
+		if reportedCost > p.reportedCostHigh {
+			p.reportedCostHigh = reportedCost
+		}
+		if delta == 0 {
+			return p.tracker.Tripped()
+		}
+		model := p.model
+		if model == "" {
+			model = "unknown"
+		}
+		return p.tracker.ChargeUSD(p.provider, model, delta)
+	}
+	if p.sawReportedCost {
+		// Once a gateway reports authoritative USD cost, never also charge
+		// token estimates for the same stream.
+		return p.tracker.Tripped()
 	}
 	normalized, ok := normalizeUsage(p.provider, usage)
 	if !ok {
@@ -261,11 +505,13 @@ func (p *StreamParser) processLine(line []byte) bool {
 }
 
 type sseEvent struct {
-	Type     string       `json:"type"`
-	Model    string       `json:"model"`
-	Usage    *usageFields `json:"usage"`
-	Message  *sseMessage  `json:"message"`
-	Response *sseResponse `json:"response"`
+	Type          string       `json:"type"`
+	Model         string       `json:"model"`
+	ModelVersion  string       `json:"modelVersion"`
+	Usage         *usageFields `json:"usage"`
+	UsageMetadata *usageFields `json:"usageMetadata"`
+	Message       *sseMessage  `json:"message"`
+	Response      *sseResponse `json:"response"`
 }
 
 type sseMessage struct {
@@ -294,23 +540,80 @@ type usageFields struct {
 	InputTokensDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
+
+	// Google Gemini usageMetadata.
+	PromptTokenCount        int64 `json:"promptTokenCount"`
+	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+	ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+
+	// OpenRouter reports authoritative USD cost in usage.cost.
+	Cost *float64 `json:"cost"`
+}
+
+// reportedCost returns a valid provider-reported USD cost.
+func (u *usageFields) reportedCost() (float64, bool) {
+	if u == nil || u.Cost == nil {
+		return 0, false
+	}
+	cost := *u.Cost
+	if cost < 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return 0, false
+	}
+	return cost, true
 }
 
 func normalizeUsage(provider Provider, u *usageFields) (Usage, bool) {
 	if u == nil {
 		return Usage{}, false
 	}
-
-	if provider == ProviderAnthropic {
-		usage := Usage{
-			Input:      u.InputTokens,
-			CacheWrite: u.CacheCreationInputTokens,
-			CacheRead:  u.CacheReadInputTokens,
-			Output:     u.OutputTokens,
+	switch provider {
+	case ProviderAnthropic:
+		return normalizeAnthropicUsage(u)
+	case ProviderGemini:
+		return normalizeGeminiUsage(u)
+	case ProviderOpenRouter, ProviderOpenAI:
+		return normalizeOpenAIUsage(u)
+	case ProviderCustom:
+		// Custom gateways may proxy any supported API shape.
+		if u.PromptTokenCount != 0 || u.CandidatesTokenCount != 0 ||
+			u.CachedContentTokenCount != 0 || u.ThoughtsTokenCount != 0 {
+			return normalizeGeminiUsage(u)
 		}
-		return usage, !usage.isZero()
+		if u.CacheCreationInputTokens != 0 || u.CacheReadInputTokens != 0 {
+			return normalizeAnthropicUsage(u)
+		}
+		return normalizeOpenAIUsage(u)
+	default:
+		return normalizeOpenAIUsage(u)
 	}
+}
 
+func normalizeAnthropicUsage(u *usageFields) (Usage, bool) {
+	usage := Usage{
+		Input:      u.InputTokens,
+		CacheWrite: u.CacheCreationInputTokens,
+		CacheRead:  u.CacheReadInputTokens,
+		Output:     u.OutputTokens,
+	}
+	return usage, !usage.isZero()
+}
+
+func normalizeGeminiUsage(u *usageFields) (Usage, bool) {
+	cached := u.CachedContentTokenCount
+	if cached > u.PromptTokenCount {
+		cached = u.PromptTokenCount
+	}
+	usage := Usage{
+		Input:     u.PromptTokenCount - cached,
+		CacheRead: cached,
+		// Thinking tokens are billed at the output rate.
+		Output: u.CandidatesTokenCount + u.ThoughtsTokenCount,
+	}
+	return usage, !usage.isZero()
+}
+
+func normalizeOpenAIUsage(u *usageFields) (Usage, bool) {
 	cached := int64(0)
 	if u.PromptTokensDetails != nil {
 		cached = u.PromptTokensDetails.CachedTokens
@@ -336,6 +639,44 @@ func normalizeUsage(provider Provider, u *usageFields) (Usage, bool) {
 		Output:    output,
 	}
 	return usage, !usage.isZero()
+}
+
+// parseJSONUsage extracts normalized billable usage and the model identifier
+// from a non-streaming provider response. Anthropic Messages and both OpenAI
+// response shapes report usage at the top level.
+func parseJSONUsage(provider Provider, body []byte) (Usage, string, *float64, bool) {
+	var payload struct {
+		Model         string       `json:"model"`
+		ModelVersion  string       `json:"modelVersion"`
+		Usage         *usageFields `json:"usage"`
+		UsageMetadata *usageFields `json:"usageMetadata"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return Usage{}, "", nil, false
+	}
+	model := payload.Model
+	if model == "" {
+		model = payload.ModelVersion
+	}
+	raw := payload.Usage
+	if provider == ProviderGemini || raw == nil {
+		if payload.UsageMetadata != nil {
+			raw = payload.UsageMetadata
+		}
+	}
+	if raw == nil {
+		return Usage{}, "", nil, false
+	}
+	if provider == ProviderOpenRouter || provider == ProviderCustom {
+		if cost, ok := raw.reportedCost(); ok {
+			return Usage{}, model, &cost, true
+		}
+	}
+	normalized, ok := normalizeUsage(provider, raw)
+	if !ok {
+		return Usage{}, "", nil, false
+	}
+	return normalized, model, nil, true
 }
 
 func nonNegativeDelta(current, previous Usage) Usage {

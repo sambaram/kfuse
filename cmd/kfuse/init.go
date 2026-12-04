@@ -15,9 +15,9 @@ import (
 const initUsage = `Usage:
   kfuse init
 
-Creates ~/.kfuse/config.yaml (budget: 5.00, mode: redact, port: 8787) if it
-does not already exist, then prints setup snippets for Claude Code, Cline, and
-Cursor.
+Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
+port: 8787) if it does not already exist, then prints setup snippets for
+Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 
 Flags:
   -h, --help   show this help
@@ -109,8 +109,20 @@ func writeDefaultConfig(path string) (bool, error) {
 	content := fmt.Sprintf(`# kfuse configuration
 # Created by "kfuse init". Command-line flags override these values.
 budget: %s
+daily_budget: 0.00
 mode: redact
 port: %d
+
+# Upstream origins (defaults shown). Override for a proxy, a regional
+# endpoint, or a local gateway. They must be http(s) origins without a path.
+# anthropic_upstream: https://api.anthropic.com
+# openai_upstream: https://api.openai.com
+# gemini_upstream: https://generativelanguage.googleapis.com
+# openrouter_upstream: https://openrouter.ai
+
+# Additional routes: /custom/<name>/... -> origin.
+# custom_upstreams:
+#   litellm: http://127.0.0.1:4000
 
 # Credential-shaped values that are safe to send upstream. Each entry is a
 # substring, or a regular expression when prefixed with "re:". Repeat the key
@@ -157,4 +169,9 @@ func printSetupSnippets(w io.Writer, port int, goos string) {
 	fmt.Fprintf(w, "  %s\n", openaiV1)
 	fmt.Fprintln(w, "  Enter your normal provider API key; kfuse forwards auth headers unchanged.")
 	fmt.Fprintln(w, "  Cursor does not expose an Anthropic base URL override.")
+
+	fmt.Fprintln(w, "\nGemini / OpenRouter / custom upstreams")
+	fmt.Fprintf(w, "  Gemini     : %s/gemini\n", base)
+	fmt.Fprintf(w, "  OpenRouter : %s/openrouter\n", base)
+	fmt.Fprintf(w, "  Custom     : %s/custom/<name>  (configure custom_upstreams)\n", base)
 }

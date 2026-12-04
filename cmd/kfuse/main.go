@@ -17,22 +17,26 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.1.0"
+var version = "0.2.0"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
 Usage:
-  kfuse run [--budget USD] [--mode redact|block] -- <command> [args...]
-  kfuse serve [--port PORT] [--budget USD] [--mode redact|block]
+  kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block] -- <command> [args...]
+  kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block]
   kfuse init
+  kfuse status
+  kfuse watch
+  kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
   kfuse version
   kfuse help
 
 Examples:
   kfuse run --budget 2.00 -- claude
-  kfuse serve --port 8787
-  kfuse init
-  kfuse run --budget 1.50 --mode block -- cline
+  kfuse serve --port 8787 --daily-budget 10.00
+  kfuse status
+  kfuse watch
+  kfuse audit --since 2026-12-01 --summary
 
 Environment injected into a run child:
   ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/anthropic
@@ -41,22 +45,34 @@ Environment injected into a run child:
 Endpoints for serve (default port 8787):
   http://127.0.0.1:8787/anthropic
   http://127.0.0.1:8787/openai
+  http://127.0.0.1:8787/gemini
+  http://127.0.0.1:8787/openrouter
+  http://127.0.0.1:8787/custom/<name>
 
 Optional config (~/.kfuse/config.yaml):
   budget: 2.00
+  daily_budget: 0.00               # 0 disables the persistent daily cap
   mode: redact
   port: 8787
+  gemini_upstream: https://generativelanguage.googleapis.com
+  openrouter_upstream: https://openrouter.ai
+  custom_upstreams:                # /custom/<name>/... routes
+    litellm: http://127.0.0.1:4000
   allowlist: AKIAIOSFODNN7EXAMPLE   # substring, or "re:<pattern>"; repeatable
 
-Session log:
-  ~/.kfuse/latest.log  (sanitized live alerts; summary prints after exit)
+Local state and audit:
+  ~/.kfuse/latest.log   sanitized live alerts
+  ~/.kfuse/state.json   daily/session spend and finding counts
+  ~/.kfuse/audit.jsonl  sanitized JSONL audit trail
 `
 
 const runUsage = `Usage:
-  kfuse run [--budget USD] [--mode redact|block] -- <command> [args...]
+  kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block] -- <command> [args...]
 
 Flags:
   --budget USD        hard session spend limit (config default: 2.00)
+  --daily-budget USD  hard local-day spend limit across kfuse processes
+                      (0 disables; config default: 0)
   --mode redact       replace secrets and allow the request (default)
   --mode block        refuse requests containing secrets with HTTP 403
 
@@ -64,16 +80,21 @@ Everything after -- is executed as the child agent command.
 `
 
 const serveUsage = `Usage:
-  kfuse serve [--port PORT] [--budget USD] [--mode redact|block]
+  kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block]
 
 Starts the loopback proxy for IDE extensions such as Cline, Roo Code, and
 Cursor. Point their custom base URL at:
   http://127.0.0.1:<port>/anthropic
   http://127.0.0.1:<port>/openai
+  http://127.0.0.1:<port>/gemini
+  http://127.0.0.1:<port>/openrouter
+  http://127.0.0.1:<port>/custom/<name>
 
 Flags:
   --port PORT         loopback port (config default: 8787)
   --budget USD        hard session spend limit (config default: 2.00)
+  --daily-budget USD  hard local-day spend limit across kfuse processes
+                      (0 disables; config default: 0)
   --mode redact       replace secrets and allow the request (default)
   --mode block        refuse requests containing secrets with HTTP 403
 
@@ -103,6 +124,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return serveCommand(args[1:], stdout, stderr)
 	case "init":
 		return initCommand(args[1:], stdout, stderr)
+	case "status":
+		return statusCommand(args[1:], stdout, stderr)
+	case "watch":
+		return watchCommand(args[1:], stdout, stderr)
+	case "audit":
+		return auditCommand(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "kfuse: unknown command %q\n\n", args[0])
 		fmt.Fprint(stderr, topUsage)
@@ -134,6 +161,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, runUsage)
 	}
 	budget := fs.Float64("budget", cfg.BudgetUSD, "hard session spend limit in USD")
+	dailyBudget := fs.Float64("daily-budget", cfg.DailyBudgetUSD, "hard daily spend limit in USD; 0 disables")
 	modeText := fs.String("mode", cfg.Mode, "secret handling mode: redact or block")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -144,6 +172,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 
 	if *budget <= 0 || math.IsNaN(*budget) || math.IsInf(*budget, 0) {
 		fmt.Fprintln(stderr, "kfuse: --budget must be a positive finite USD amount")
+		return 2
+	}
+	if *dailyBudget < 0 || math.IsNaN(*dailyBudget) || math.IsInf(*dailyBudget, 0) {
+		fmt.Fprintln(stderr, "kfuse: --daily-budget must be a non-negative finite USD amount (0 disables)")
 		return 2
 	}
 	mode, err := scanner.ParseMode(*modeText)
@@ -159,16 +191,20 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	runner := cli.NewRunner(cli.Options{
-		BudgetUSD:         *budget,
-		Mode:              mode,
-		Command:           command,
-		Stdin:             os.Stdin,
-		Stdout:            stdout,
-		Stderr:            stderr,
-		Env:               os.Environ(),
-		AnthropicUpstream: cfg.AnthropicUpstream,
-		OpenAIUpstream:    cfg.OpenAIUpstream,
-		Allowlist:         cfg.Allowlist,
+		BudgetUSD:          *budget,
+		DailyBudgetUSD:     *dailyBudget,
+		Mode:               mode,
+		Command:            command,
+		Stdin:              os.Stdin,
+		Stdout:             stdout,
+		Stderr:             stderr,
+		Env:                os.Environ(),
+		AnthropicUpstream:  cfg.AnthropicUpstream,
+		OpenAIUpstream:     cfg.OpenAIUpstream,
+		GeminiUpstream:     cfg.GeminiUpstream,
+		OpenRouterUpstream: cfg.OpenRouterUpstream,
+		CustomUpstreams:    cfg.CustomUpstreams,
+		Allowlist:          cfg.Allowlist,
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -203,6 +239,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	port := fs.Int("port", cfg.Port, "loopback port to listen on")
 	budget := fs.Float64("budget", cfg.BudgetUSD, "hard session spend limit in USD")
+	dailyBudget := fs.Float64("daily-budget", cfg.DailyBudgetUSD, "hard daily spend limit in USD; 0 disables")
 	modeText := fs.String("mode", cfg.Mode, "secret handling mode: redact or block")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -219,6 +256,10 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kfuse: --budget must be a positive finite USD amount")
 		return 2
 	}
+	if *dailyBudget < 0 || math.IsNaN(*dailyBudget) || math.IsInf(*dailyBudget, 0) {
+		fmt.Fprintln(stderr, "kfuse: --daily-budget must be a non-negative finite USD amount (0 disables)")
+		return 2
+	}
 	mode, err := scanner.ParseMode(*modeText)
 	if err != nil {
 		fmt.Fprintf(stderr, "kfuse: --%v\n", err)
@@ -233,13 +274,17 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	if _, err := cli.Serve(ctx, cli.ServeOptions{
-		BudgetUSD:         *budget,
-		Mode:              mode,
-		Port:              *port,
-		Stderr:            stderr,
-		AnthropicUpstream: cfg.AnthropicUpstream,
-		OpenAIUpstream:    cfg.OpenAIUpstream,
-		Allowlist:         cfg.Allowlist,
+		BudgetUSD:          *budget,
+		DailyBudgetUSD:     *dailyBudget,
+		Mode:               mode,
+		Port:               *port,
+		Stderr:             stderr,
+		AnthropicUpstream:  cfg.AnthropicUpstream,
+		OpenAIUpstream:     cfg.OpenAIUpstream,
+		GeminiUpstream:     cfg.GeminiUpstream,
+		OpenRouterUpstream: cfg.OpenRouterUpstream,
+		CustomUpstreams:    cfg.CustomUpstreams,
+		Allowlist:          cfg.Allowlist,
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1

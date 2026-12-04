@@ -3,21 +3,40 @@ package proxy
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/config"
 )
 
 const (
-	AnthropicPrefix = "/anthropic"
-	OpenAIPrefix    = "/openai"
+	AnthropicPrefix  = "/anthropic"
+	OpenAIPrefix     = "/openai"
+	GeminiPrefix     = "/gemini"
+	OpenRouterPrefix = "/openrouter"
+	CustomPrefix     = "/custom"
 )
 
 // Route maps a local prefix to one upstream API family.
 type Route struct {
 	Provider budget.Provider
 	Prefix   string
-	Target   *url.URL
+	// Name is a stable, human-readable identifier used in banners and audit
+	// events. Custom routes are named "custom/<name>".
+	Name   string
+	Target *url.URL
+}
+
+// RouterConfig describes every local route and its upstream origin. Empty
+// provider targets use the official API defaults.
+type RouterConfig struct {
+	AnthropicTarget  string
+	OpenAITarget     string
+	GeminiTarget     string
+	OpenRouterTarget string
+	// CustomUpstreams maps a route name to an http(s) origin.
+	CustomUpstreams map[string]string
 }
 
 // Router resolves local request paths to provider routes.
@@ -25,20 +44,74 @@ type Router struct {
 	routes []Route
 }
 
-// NewRouter validates upstream URLs and builds the local route table.
+// NewRouter validates the two original upstream URLs and builds the route
+// table with default Gemini/OpenRouter providers.
 func NewRouter(anthropicTarget, openAITarget string) (*Router, error) {
-	anthropicURL, err := parseTarget("anthropic", anthropicTarget)
+	return NewRouterWithConfig(RouterConfig{
+		AnthropicTarget: anthropicTarget,
+		OpenAITarget:    openAITarget,
+	})
+}
+
+// NewRouterWithConfig validates every upstream URL and builds the local route
+// table.
+func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
+	if cfg.AnthropicTarget == "" {
+		cfg.AnthropicTarget = config.DefaultAnthropic
+	}
+	if cfg.OpenAITarget == "" {
+		cfg.OpenAITarget = config.DefaultOpenAI
+	}
+	if cfg.GeminiTarget == "" {
+		cfg.GeminiTarget = config.DefaultGemini
+	}
+	if cfg.OpenRouterTarget == "" {
+		cfg.OpenRouterTarget = config.DefaultOpenRouter
+	}
+
+	anthropicURL, err := parseTarget("anthropic", cfg.AnthropicTarget)
 	if err != nil {
 		return nil, err
 	}
-	openAIURL, err := parseTarget("openai", openAITarget)
+	openAIURL, err := parseTarget("openai", cfg.OpenAITarget)
 	if err != nil {
 		return nil, err
 	}
-	return &Router{routes: []Route{
-		{Provider: budget.ProviderAnthropic, Prefix: AnthropicPrefix, Target: anthropicURL},
-		{Provider: budget.ProviderOpenAI, Prefix: OpenAIPrefix, Target: openAIURL},
-	}}, nil
+	geminiURL, err := parseTarget("gemini", cfg.GeminiTarget)
+	if err != nil {
+		return nil, err
+	}
+	openRouterURL, err := parseTarget("openrouter", cfg.OpenRouterTarget)
+	if err != nil {
+		return nil, err
+	}
+
+	routes := []Route{
+		{Provider: budget.ProviderAnthropic, Prefix: AnthropicPrefix, Name: "anthropic", Target: anthropicURL},
+		{Provider: budget.ProviderOpenAI, Prefix: OpenAIPrefix, Name: "openai", Target: openAIURL},
+		{Provider: budget.ProviderGemini, Prefix: GeminiPrefix, Name: "gemini", Target: geminiURL},
+		{Provider: budget.ProviderOpenRouter, Prefix: OpenRouterPrefix, Name: "openrouter", Target: openRouterURL},
+	}
+
+	names := make([]string, 0, len(cfg.CustomUpstreams))
+	for name := range cfg.CustomUpstreams {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		target, err := parseTarget("custom/"+name, cfg.CustomUpstreams[name])
+		if err != nil {
+			return nil, err
+		}
+		routes = append(routes, Route{
+			Provider: budget.ProviderCustom,
+			Prefix:   CustomPrefix + "/" + name,
+			Name:     "custom/" + name,
+			Target:   target,
+		})
+	}
+
+	return &Router{routes: routes}, nil
 }
 
 // Routes returns a copy of the route table.
@@ -49,23 +122,52 @@ func (r *Router) Routes() []Route {
 }
 
 // Match strips a local route prefix and returns the remaining upstream path.
-// OpenAI clients disagree about whether the base URL includes /v1, so both
-// /openai/v1/... and /openai/... are accepted; the latter gets /v1 prepended.
+// OpenAI and OpenRouter clients disagree about whether the base URL includes
+// /v1, so both versioned and unversioned forms are accepted. OpenRouter paths
+// are rooted at its /api prefix.
 func (r *Router) Match(path string) (Route, string, bool) {
 	for _, route := range r.routes {
 		suffix, ok := stripPrefix(path, route.Prefix)
 		if !ok {
 			continue
 		}
-		if route.Provider == budget.ProviderOpenAI {
-			suffix = normalizeOpenAIPath(suffix)
-		}
+		suffix = route.UpstreamPath(suffix)
 		if suffix == "" {
 			suffix = "/"
 		}
 		return route, suffix, true
 	}
 	return Route{}, "", false
+}
+
+// UpstreamPath maps a local suffix to the target path for this route.
+func (route Route) UpstreamPath(suffix string) string {
+	switch route.Provider {
+	case budget.ProviderOpenAI:
+		return normalizeOpenAIPath(suffix)
+	case budget.ProviderOpenRouter:
+		suffix = normalizeOpenAIPath(suffix)
+		if suffix == "/api" || strings.HasPrefix(suffix, "/api/") {
+			return suffix
+		}
+		return "/api" + suffix
+	default:
+		return suffix
+	}
+}
+
+// IsChatCompletionsPath reports whether an already-mapped upstream path is the
+// Chat Completions endpoint. Only that endpoint accepts stream_options.
+func (route Route) IsChatCompletionsPath(upstreamPath string) bool {
+	switch route.Provider {
+	case budget.ProviderOpenAI:
+		return strings.TrimSuffix(upstreamPath, "/") == "/v1/chat/completions"
+	case budget.ProviderOpenRouter:
+		path := strings.TrimPrefix(upstreamPath, "/api")
+		return strings.TrimSuffix(path, "/") == "/v1/chat/completions"
+	default:
+		return false
+	}
 }
 
 func stripPrefix(path, prefix string) (string, bool) {

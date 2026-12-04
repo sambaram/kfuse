@@ -20,19 +20,31 @@ const (
 	// DefaultBudgetUSD is the conservative session budget used when no config
 	// value or CLI flag is supplied.
 	DefaultBudgetUSD = 2.00
-	DefaultMode      = "redact"
-	DefaultPort      = 8787
-	DefaultAnthropic = "https://api.anthropic.com"
-	DefaultOpenAI    = "https://api.openai.com"
+	// DefaultDailyBudgetUSD disables the persistent daily cap by default.
+	DefaultDailyBudgetUSD = 0.00
+	DefaultMode           = "redact"
+	DefaultPort           = 8787
+	DefaultAnthropic      = "https://api.anthropic.com"
+	DefaultOpenAI         = "https://api.openai.com"
+	DefaultGemini         = "https://generativelanguage.googleapis.com"
+	DefaultOpenRouter     = "https://openrouter.ai"
 )
 
 // Config is the effective kfuse configuration before CLI overrides.
 type Config struct {
-	BudgetUSD         float64
-	Mode              string
-	Port              int
-	AnthropicUpstream string
-	OpenAIUpstream    string
+	BudgetUSD          float64
+	Mode               string
+	Port               int
+	AnthropicUpstream  string
+	OpenAIUpstream     string
+	GeminiUpstream     string
+	OpenRouterUpstream string
+	// DailyBudgetUSD is the persistent local-day cap. Zero disables the cap
+	// while daily spend is still recorded for `kfuse status`.
+	DailyBudgetUSD float64
+	// CustomUpstreams maps a route name to an http(s) origin. The local route
+	// is /custom/<name>/....
+	CustomUpstreams map[string]string
 	// Allowlist holds user-supplied substrings or "re:" regular expressions
 	// that suppress false-positive credential matches. The scanner always
 	// applies its built-in documentation-example allowlist in addition.
@@ -42,11 +54,14 @@ type Config struct {
 // Default returns the built-in configuration.
 func Default() Config {
 	return Config{
-		BudgetUSD:         DefaultBudgetUSD,
-		Mode:              DefaultMode,
-		Port:              DefaultPort,
-		AnthropicUpstream: DefaultAnthropic,
-		OpenAIUpstream:    DefaultOpenAI,
+		BudgetUSD:          DefaultBudgetUSD,
+		DailyBudgetUSD:     DefaultDailyBudgetUSD,
+		Mode:               DefaultMode,
+		Port:               DefaultPort,
+		AnthropicUpstream:  DefaultAnthropic,
+		OpenAIUpstream:     DefaultOpenAI,
+		GeminiUpstream:     DefaultGemini,
+		OpenRouterUpstream: DefaultOpenRouter,
 	}
 }
 
@@ -86,12 +101,41 @@ func LoadFile(path string) (Config, error) {
 	sc := bufio.NewScanner(f)
 	lineNo := 0
 	inAllowlist := false
+	inCustomUpstreams := false
 	for sc.Scan() {
 		lineNo++
-		line := strings.TrimSpace(sc.Text())
+		rawLine := sc.Text()
+		line := strings.TrimSpace(rawLine)
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
 		if line == "" || strings.HasPrefix(line, "#") || line == "---" {
 			continue
 		}
+
+		// Nested "name: origin" entries belong to the preceding
+		// custom_upstreams: block. A non-indented line ends the block.
+		if inCustomUpstreams && indent > 0 {
+			name, target, ok := strings.Cut(line, ":")
+			if !ok {
+				return cfg, fmt.Errorf("%s:%d: expected <name>: <http-or-https-origin>", path, lineNo)
+			}
+			name = strings.TrimSpace(name)
+			target, err = unquote(stripComment(strings.TrimSpace(target)))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			}
+			if err := validateCustomUpstream(name, target); err != nil {
+				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			}
+			if cfg.CustomUpstreams == nil {
+				cfg.CustomUpstreams = make(map[string]string)
+			}
+			if _, duplicate := cfg.CustomUpstreams[name]; duplicate {
+				return cfg, fmt.Errorf("%s:%d: duplicate custom route %q", path, lineNo, name)
+			}
+			cfg.CustomUpstreams[name] = target
+			continue
+		}
+		inCustomUpstreams = false
 
 		if strings.HasPrefix(line, "- ") || line == "-" {
 			if !inAllowlist {
@@ -150,6 +194,27 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: openai_upstream: %w", path, lineNo, err)
 			}
 			cfg.OpenAIUpstream = raw
+		case "gemini_upstream", "gemini_base_url":
+			if err := validateUpstream(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: gemini_upstream: %w", path, lineNo, err)
+			}
+			cfg.GeminiUpstream = raw
+		case "openrouter_upstream", "openrouter_base_url":
+			if err := validateUpstream(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: openrouter_upstream: %w", path, lineNo, err)
+			}
+			cfg.OpenRouterUpstream = raw
+		case "daily_budget", "daily_budget_usd":
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: daily_budget must be a non-negative number (0 disables)", path, lineNo)
+			}
+			cfg.DailyBudgetUSD = v
+		case "custom_upstreams":
+			if raw != "" {
+				return cfg, fmt.Errorf("%s:%d: custom_upstreams must be an indented mapping block", path, lineNo)
+			}
+			inCustomUpstreams = true
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.
@@ -169,6 +234,18 @@ func LoadFile(path string) (Config, error) {
 		return cfg, fmt.Errorf("read config %s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+var customRouteNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+func validateCustomUpstream(name, target string) error {
+	if !customRouteNamePattern.MatchString(name) {
+		return fmt.Errorf("custom route name must be 1-64 letters, digits, '-' or '_'")
+	}
+	if err := validateUpstream(target); err != nil {
+		return fmt.Errorf("custom route %q: %w", name, err)
+	}
+	return nil
 }
 
 func validateUpstream(raw string) error {

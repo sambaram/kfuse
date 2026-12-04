@@ -15,18 +15,29 @@ import (
 	"sync"
 
 	"github.com/sambaram/kfuse/internal/budget"
-	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
 
 const hardStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
 
+// Recorder receives sanitized proxy events for persistence and audit. The CLI
+// session implements it; a nil recorder disables persistence.
+type Recorder interface {
+	RecordSecrets(provider string, findings []scanner.Finding, blocked bool)
+	RecordBudgetTrip(snapshot budget.Snapshot)
+}
+
 // Config configures the loopback proxy.
 type Config struct {
-	AnthropicTarget string
-	OpenAITarget    string
+	AnthropicTarget  string
+	OpenAITarget     string
+	GeminiTarget     string
+	OpenRouterTarget string
+	// CustomUpstreams maps route names to http(s) origins.
+	CustomUpstreams map[string]string
 	Tracker         *budget.Tracker
 	Scanner         *scanner.Scanner
+	Recorder        Recorder
 	Stderr          io.Writer
 }
 
@@ -47,9 +58,10 @@ type Server struct {
 	tracker   *budget.Tracker
 	scanner   *scanner.Scanner
 	router    *Router
-	proxies   map[budget.Provider]*httputil.ReverseProxy
+	proxies   map[string]*httputil.ReverseProxy
 	transport http.RoundTripper
 	stderr    io.Writer
+	recorder  Recorder
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -66,17 +78,17 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Scanner == nil {
 		return nil, fmt.Errorf("proxy requires a secret scanner")
 	}
-	if cfg.AnthropicTarget == "" {
-		cfg.AnthropicTarget = config.DefaultAnthropic
-	}
-	if cfg.OpenAITarget == "" {
-		cfg.OpenAITarget = config.DefaultOpenAI
-	}
 	if cfg.Stderr == nil {
 		cfg.Stderr = io.Discard
 	}
 
-	router, err := NewRouter(cfg.AnthropicTarget, cfg.OpenAITarget)
+	router, err := NewRouterWithConfig(RouterConfig{
+		AnthropicTarget:  cfg.AnthropicTarget,
+		OpenAITarget:     cfg.OpenAITarget,
+		GeminiTarget:     cfg.GeminiTarget,
+		OpenRouterTarget: cfg.OpenRouterTarget,
+		CustomUpstreams:  cfg.CustomUpstreams,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -90,13 +102,14 @@ func New(cfg Config) (*Server, error) {
 		tracker:   cfg.Tracker,
 		scanner:   cfg.Scanner,
 		router:    router,
-		proxies:   make(map[budget.Provider]*httputil.ReverseProxy),
+		proxies:   make(map[string]*httputil.ReverseProxy),
 		transport: transport,
 		stderr:    cfg.Stderr,
+		recorder:  cfg.Recorder,
 	}
 	for _, route := range router.Routes() {
 		route := route
-		s.proxies[route.Provider] = s.newReverseProxy(route)
+		s.proxies[route.Name] = s.newReverseProxy(route)
 	}
 	return s, nil
 }
@@ -115,17 +128,28 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 		Transport:     s.transport,
 		ErrorLog:      log.New(s.stderr, "[kfuse proxy] ", 0),
 		ModifyResponse: func(resp *http.Response) error {
-			if resp.Body == nil || !isEventStream(resp.Header.Get("Content-Type")) {
+			if resp.Body == nil {
 				return nil
 			}
-			if enc := strings.TrimSpace(resp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-				return fmt.Errorf("compressed SSE response (%s) cannot be inspected safely", enc)
+			contentType := resp.Header.Get("Content-Type")
+			if isEventStream(contentType) {
+				if enc := strings.TrimSpace(resp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+					return fmt.Errorf("compressed SSE response (%s) cannot be inspected safely", enc)
+				}
+				modelHint := ""
+				if resp.Request != nil {
+					modelHint = modelHintFromPath(route, resp.Request.URL.Path)
+				}
+				resp.Body = &trackedSSEBody{
+					body:    resp.Body,
+					parser:  budget.NewStreamParserWithModel(route.Provider, s.tracker, modelHint),
+					tracker: s.tracker,
+					server:  s,
+				}
+				return nil
 			}
-			resp.Body = &trackedSSEBody{
-				body:    resp.Body,
-				parser:  budget.NewStreamParser(route.Provider, s.tracker),
-				tracker: s.tracker,
-				server:  s,
+			if resp.StatusCode == http.StatusOK && isJSONContentType(contentType) {
+				return s.trackJSONResponse(route, resp)
 			}
 			return nil
 		},
@@ -141,7 +165,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route, suffix, ok := s.router.Match(r.URL.Path)
 	if !ok {
 		writeError(w, http.StatusNotFound, "kfuse_route_not_found",
-			"unknown kfuse route; expected /anthropic or /openai", nil)
+			"unknown kfuse route; expected /anthropic, /openai, /gemini, /openrouter, or /custom/<name>", nil)
 		return
 	}
 
@@ -151,7 +175,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.filterRequest(w, r) {
+	if !s.filterRequest(w, r, route, suffix) {
 		return
 	}
 	// Scanning happens before forwarding and can overlap a concurrent stream
@@ -165,7 +189,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.URL.RawPath = ""
 	r.Header.Set("Accept-Encoding", "identity")
 
-	proxy := s.proxies[route.Provider]
+	proxy := s.proxies[route.Name]
 	if proxy == nil {
 		writeError(w, http.StatusBadGateway, "kfuse_upstream_error", "no upstream configured", nil)
 		return
@@ -173,23 +197,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
-func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request) bool {
-	var findings []scanner.Finding
-	if r.URL.RawQuery != "" {
-		queryResult := s.scanner.ScanText("?" + r.URL.Query().Encode())
-		findings = append(findings, queryResult.Findings...)
-		if queryResult.Modified {
-			redactedQuery := strings.TrimPrefix(string(queryResult.Body), "?")
-			values, err := url.ParseQuery(redactedQuery)
-			if err != nil {
-				s.incScannerError()
-				writeError(w, http.StatusInternalServerError, "kfuse_scanner_error",
-					"could not rewrite inspected request; refusing to forward it", nil)
-				return false
-			}
-			r.URL.RawQuery = values.Encode()
-		}
+func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Route, upstreamPath string) bool {
+	queryFindings, ok := s.filterQuery(w, r, route)
+	if !ok {
+		return false
 	}
+	findings := queryFindings
 
 	bodyToForward := []byte(nil)
 	if shouldScan(r) {
@@ -222,7 +235,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	if countFindings(findings) > 0 {
-		s.recordSecrets(findings, s.scanner.Mode() == scanner.ModeBlock)
+		s.recordSecrets(route.Name, findings, s.scanner.Mode() == scanner.ModeBlock)
 		if s.scanner.Mode() == scanner.ModeBlock {
 			types := findingTypes(findings)
 			writeError(w, http.StatusForbidden, "kfuse_secret_blocked",
@@ -236,6 +249,17 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request) bool {
 	if !shouldScan(r) {
 		return true
 	}
+
+	// Streaming Chat Completions responses only carry a usage chunk when the
+	// client asks for it. Inject the option after scanning so the upstream
+	// receives the redacted, rewritten body. OpenRouter's Chat Completions
+	// endpoint accepts the same option.
+	if route.IsChatCompletionsPath(upstreamPath) {
+		if rewritten, changed := ensureOpenAIStreamUsage(bodyToForward); changed {
+			bodyToForward = rewritten
+		}
+	}
+
 	r.Body = io.NopCloser(bytes.NewReader(bodyToForward))
 	r.ContentLength = int64(len(bodyToForward))
 	r.Header.Set("Content-Length", strconv.Itoa(len(bodyToForward)))
@@ -244,15 +268,20 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (s *Server) recordSecrets(findings []scanner.Finding, blocked bool) {
+func (s *Server) recordSecrets(provider string, findings []scanner.Finding, blocked bool) {
 	s.statsMu.Lock()
-	defer s.statsMu.Unlock()
 	s.stats.SecretRequests++
 	s.stats.SecretsCaught += int64(countFindings(findings))
 	if blocked {
 		s.stats.BlockedRequests++
 	} else {
 		s.stats.RedactedRequests++
+	}
+	recorder := s.recorder
+	s.statsMu.Unlock()
+
+	if recorder != nil {
+		recorder.RecordSecrets(provider, findings, blocked)
 	}
 }
 
@@ -287,21 +316,43 @@ func (s *Server) Stats() Stats {
 	return s.stats
 }
 
+// Routes returns the configured local route table for banners.
+func (s *Server) Routes() []Route {
+	return s.router.Routes()
+}
+
 func (s *Server) reportTrip() {
 	s.tripMu.Lock()
-	defer s.tripMu.Unlock()
 	if s.tripReported {
+		s.tripMu.Unlock()
 		return
 	}
 	s.tripReported = true
 	snapshot := s.tracker.Snapshot()
+	recorder := s.recorder
+	s.tripMu.Unlock()
+
+	reason := snapshot.TripReason
+	if reason == "" {
+		reason = "session_budget"
+	}
 	fmt.Fprintf(s.stderr,
 		"\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"+
-			"[KFUSE] SESSION BUDGET EXHAUSTED - HARD STOP\n"+
-			"  spent:  $%.6f / $%.2f\n"+
-			"  action: active stream terminated; future requests receive HTTP 429\n"+
-			"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n",
-		snapshot.SpentUSD, snapshot.LimitUSD)
+			"[KFUSE] BUDGET EXHAUSTED - HARD STOP\n"+
+			"  reason: %s\n"+
+			"  spent:  $%.6f / $%.2f\n",
+		reason, snapshot.SpentUSD, snapshot.LimitUSD)
+	if snapshot.DailyLimitUSD > 0 {
+		fmt.Fprintf(s.stderr, "  daily:  $%.6f / $%.2f\n",
+			snapshot.DailySpentUSD, snapshot.DailyLimitUSD)
+	}
+	fmt.Fprint(s.stderr,
+		"  action: future requests receive HTTP 429; active streams are terminated\n"+
+			"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n")
+
+	if recorder != nil {
+		recorder.RecordBudgetTrip(snapshot)
+	}
 }
 
 func countFindings(findings []scanner.Finding) int {
@@ -324,7 +375,10 @@ func shouldScan(r *http.Request) bool {
 	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return false
 	}
-	contentType := r.Header.Get("Content-Type")
+	return isJSONContentType(r.Header.Get("Content-Type"))
+}
+
+func isJSONContentType(contentType string) bool {
 	if i := strings.IndexByte(contentType, ';'); i >= 0 {
 		contentType = contentType[:i]
 	}
@@ -337,6 +391,153 @@ func isEventStream(contentType string) bool {
 		contentType = contentType[:i]
 	}
 	return strings.EqualFold(strings.TrimSpace(contentType), "text/event-stream")
+}
+
+// modelHintFromPath extracts a Gemini-style /models/<id> path segment so usage
+// can be priced before the response body names the model.
+func modelHintFromPath(route Route, path string) string {
+	if route.Provider != budget.ProviderGemini && route.Provider != budget.ProviderCustom {
+		return ""
+	}
+	const marker = "/models/"
+	index := strings.Index(path, marker)
+	if index < 0 {
+		return ""
+	}
+	model := path[index+len(marker):]
+	if end := strings.IndexAny(model, ":?/"); end >= 0 {
+		model = model[:end]
+	}
+	return model
+}
+
+// filterQuery scans query values and rewrites only when a credential was
+// found. Gemini authenticates with ?key=..., which is treated exactly like an
+// authentication header: the built-in Gemini route excludes it from scanning
+// and restores it untouched.
+func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route) ([]scanner.Finding, bool) {
+	if r.URL.RawQuery == "" {
+		return nil, true
+	}
+	values := r.URL.Query()
+	var authKeys []string
+	if route.Provider == budget.ProviderGemini {
+		authKeys = values["key"]
+		values.Del("key")
+	}
+	query := values.Encode()
+	if query == "" {
+		return nil, true
+	}
+	result := s.scanner.ScanText("?" + query)
+	if !result.Modified {
+		return result.Findings, true
+	}
+	redacted, err := url.ParseQuery(strings.TrimPrefix(string(result.Body), "?"))
+	if err != nil {
+		s.incScannerError()
+		writeError(w, http.StatusInternalServerError, "kfuse_scanner_error",
+			"could not rewrite inspected request; refusing to forward it", nil)
+		return nil, false
+	}
+	for _, key := range authKeys {
+		redacted.Add("key", key)
+	}
+	r.URL.RawQuery = redacted.Encode()
+	return result.Findings, true
+}
+
+// ensureOpenAIStreamUsage adds stream_options.include_usage=true to a
+// streaming Chat Completions request so the upstream emits a final usage
+// chunk. Existing stream_options fields are preserved. Bodies that are not
+// streaming JSON objects, or that already enable include_usage, are returned
+// unchanged.
+func ensureOpenAIStreamUsage(body []byte) ([]byte, bool) {
+	var payload map[string]json.RawMessage
+	if len(body) == 0 || json.Unmarshal(body, &payload) != nil || payload == nil {
+		return body, false
+	}
+
+	var stream bool
+	rawStream, ok := payload["stream"]
+	if !ok || json.Unmarshal(rawStream, &stream) != nil || !stream {
+		return body, false
+	}
+
+	options := map[string]json.RawMessage{}
+	if raw, ok := payload["stream_options"]; ok {
+		if err := json.Unmarshal(raw, &options); err != nil || options == nil {
+			options = map[string]json.RawMessage{}
+		}
+	}
+	if raw, ok := options["include_usage"]; ok {
+		var enabled bool
+		if json.Unmarshal(raw, &enabled) == nil && enabled {
+			return body, false
+		}
+	}
+
+	options["include_usage"] = json.RawMessage("true")
+	encodedOptions, err := json.Marshal(options)
+	if err != nil {
+		return body, false
+	}
+	payload["stream_options"] = encodedOptions
+	rewritten, err := json.Marshal(payload)
+	if err != nil {
+		return body, false
+	}
+	return rewritten, true
+}
+
+// maxInspectableJSONBytes bounds the non-streaming JSON response buffered for
+// usage accounting. Larger responses are forwarded without being charged.
+const maxInspectableJSONBytes = 32 << 20
+
+// trackJSONResponse buffers a complete, non-streaming JSON response so its
+// top-level usage object can be priced. The response body, status, and headers
+// are forwarded unchanged; encoded or oversized responses skip accounting.
+func (s *Server) trackJSONResponse(route Route, resp *http.Response) error {
+	if enc := strings.TrimSpace(resp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+		// Decompressing would change the bytes the client expects, so leave the
+		// encoded response untouched instead of inspecting it.
+		return nil
+	}
+
+	original := resp.Body
+	body, err := io.ReadAll(io.LimitReader(original, maxInspectableJSONBytes+1))
+	if err != nil {
+		_ = original.Close()
+		return fmt.Errorf("reading JSON response for usage accounting: %w", err)
+	}
+	if int64(len(body)) > maxInspectableJSONBytes {
+		resp.Body = &replacedBody{
+			Reader: io.MultiReader(bytes.NewReader(body), original),
+			closer: original,
+		}
+		return nil
+	}
+
+	resp.Body = &replacedBody{Reader: bytes.NewReader(body), closer: original}
+	modelHint := ""
+	if resp.Request != nil {
+		modelHint = modelHintFromPath(route, resp.Request.URL.Path)
+	}
+	if s.tracker.ChargeJSONResponseWithModel(route.Provider, modelHint, body) {
+		s.reportTrip()
+	}
+	return nil
+}
+
+// replacedBody serves replacement bytes while retaining the original upstream
+// body, so ReverseProxy's Close still releases the connection.
+type replacedBody struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b *replacedBody) Close() error {
+	return b.closer.Close()
 }
 
 type trackedSSEBody struct {

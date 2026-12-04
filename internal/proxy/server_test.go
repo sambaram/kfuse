@@ -45,6 +45,11 @@ type fixture struct {
 
 func newFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Handler) *fixture {
 	t.Helper()
+	return newRecorderFixture(t, mode, limit, upstream, nil)
+}
+
+func newRecorderFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Handler, recorder Recorder) *fixture {
+	t.Helper()
 	upstreamServer := httptest.NewServer(upstream)
 
 	tracker, err := budget.NewTracker(limit)
@@ -57,11 +62,15 @@ func newFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Ha
 		t.Fatal(err)
 	}
 	server, err := New(Config{
-		AnthropicTarget: upstreamServer.URL,
-		OpenAITarget:    upstreamServer.URL,
-		Tracker:         tracker,
-		Scanner:         scannerInstance,
-		Stderr:          warnings,
+		AnthropicTarget:  upstreamServer.URL,
+		OpenAITarget:     upstreamServer.URL,
+		GeminiTarget:     upstreamServer.URL,
+		OpenRouterTarget: upstreamServer.URL,
+		CustomUpstreams:  map[string]string{"litellm": upstreamServer.URL},
+		Tracker:          tracker,
+		Scanner:          scannerInstance,
+		Recorder:         recorder,
+		Stderr:           warnings,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -674,5 +683,766 @@ func TestConcurrentStreamsAtBudgetBoundaryDoNotOverspendOrDeadlock(t *testing.T)
 	}
 	if snapshot.ChargedEvents != 1 {
 		t.Fatalf("charged events = %d, want 1", snapshot.ChargedEvents)
+	}
+}
+
+type capturedUpstreamRequest struct {
+	body                string
+	contentLength       int64
+	contentLengthHeader string
+}
+
+func captureUpstreamBody(seen chan<- capturedUpstreamRequest) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- capturedUpstreamRequest{
+			body:                string(body),
+			contentLength:       r.ContentLength,
+			contentLengthHeader: r.Header.Get("Content-Length"),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}
+}
+
+func TestOpenAIStreamingChatCompletionsGetsIncludeUsage(t *testing.T) {
+	tests := []struct {
+		name          string
+		body          string
+		wantUnchanged bool
+		wantOptions   map[string]any
+	}{
+		{
+			name:        "adds option when absent",
+			body:        `{"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			wantOptions: map[string]any{"include_usage": true},
+		},
+		{
+			name:        "preserves existing stream options",
+			body:        `{"model":"gpt-5.4","stream":true,"stream_options":{"trace":"abc","include_usage":false}}`,
+			wantOptions: map[string]any{"trace": "abc", "include_usage": true},
+		},
+		{
+			name:        "replaces null stream options",
+			body:        `{"model":"gpt-5.4","stream":true,"stream_options":null}`,
+			wantOptions: map[string]any{"include_usage": true},
+		},
+		{
+			name:          "leaves already-enabled option byte-for-byte unchanged",
+			body:          `{"model":"gpt-5.4","stream":true,"stream_options":{"include_usage":true,"trace":"abc"}}`,
+			wantUnchanged: true,
+			wantOptions:   map[string]any{"include_usage": true, "trace": "abc"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			seen := make(chan capturedUpstreamRequest, 1)
+			f := newFixture(t, scanner.ModeRedact, 10, captureUpstreamBody(seen))
+
+			resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(test.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+
+			got := <-seen
+			if got.contentLength != int64(len(got.body)) {
+				t.Fatalf("ContentLength = %d, actual body = %d", got.contentLength, len(got.body))
+			}
+			if got.contentLengthHeader != fmt.Sprint(len(got.body)) {
+				t.Fatalf("Content-Length header = %q, actual body = %d", got.contentLengthHeader, len(got.body))
+			}
+			if test.wantUnchanged && got.body != test.body {
+				t.Fatalf("body changed:\n got %s\nwant %s", got.body, test.body)
+			}
+
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(got.body), &payload); err != nil {
+				t.Fatalf("upstream body is not JSON: %v (%s)", err, got.body)
+			}
+			if payload["model"] != "gpt-5.4" {
+				t.Fatalf("model = %v", payload["model"])
+			}
+			options, ok := payload["stream_options"].(map[string]any)
+			if !ok {
+				t.Fatalf("stream_options = %#v", payload["stream_options"])
+			}
+			for key, want := range test.wantOptions {
+				if options[key] != want {
+					t.Fatalf("stream_options[%q] = %#v, want %#v", key, options[key], want)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamUsageOptionIsNotInjectedForOtherRequests(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"anthropic streaming", "/anthropic/v1/messages", `{"model":"claude-opus-5-5","stream":true,"max_tokens":1}`},
+		{"openai responses streaming", "/openai/v1/responses", `{"model":"gpt-5.4","stream":true}`},
+		{"openai chat non-streaming", "/openai/v1/chat/completions", `{"model":"gpt-5.4","stream":false}`},
+		{"openai chat without stream", "/openai/v1/chat/completions", `{"model":"gpt-5.4"}`},
+		{"openai chat non-boolean stream", "/openai/v1/chat/completions", `{"model":"gpt-5.4","stream":"true"}`},
+		{"openai legacy completions streaming", "/openai/v1/completions", `{"model":"gpt-5.4","stream":true}`},
+		{"openrouter responses streaming", "/openrouter/v1/responses", `{"model":"gpt-5.4","stream":true}`},
+		{"custom chat streaming", "/custom/litellm/v1/chat/completions", `{"model":"gpt-5.4","stream":true}`},
+		{"malformed json", "/openai/v1/chat/completions", `{"model":"gpt-5.4","stream":true`},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			seen := make(chan capturedUpstreamRequest, 1)
+			f := newFixture(t, scanner.ModeRedact, 10, captureUpstreamBody(seen))
+
+			resp, err := f.client().Post(f.front.URL+test.path, "application/json", strings.NewReader(test.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+
+			got := <-seen
+			if got.body != test.body {
+				t.Fatalf("body changed:\n got %s\nwant %s", got.body, test.body)
+			}
+		})
+	}
+}
+
+func TestOpenAIStreamingRedactionRunsBeforeUsageInjection(t *testing.T) {
+	secret := "sk-proj-AbCdEf0123456789AbCdEf"
+	seen := make(chan capturedUpstreamRequest, 1)
+	f := newFixture(t, scanner.ModeRedact, 10, captureUpstreamBody(seen))
+	body := fmt.Sprintf(`{"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"OPENAI_API_KEY=%s"}]}`, secret)
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	got := <-seen
+	if strings.Contains(got.body, secret) {
+		t.Fatalf("secret reached upstream: %s", got.body)
+	}
+	if !strings.Contains(got.body, "[KFUSE_REDACTED:OPENAI_API_KEY]") {
+		t.Fatalf("redaction marker missing: %s", got.body)
+	}
+	var payload struct {
+		StreamOptions map[string]any `json:"stream_options"`
+	}
+	if err := json.Unmarshal([]byte(got.body), &payload); err != nil {
+		t.Fatalf("upstream body is not JSON: %v (%s)", err, got.body)
+	}
+	if payload.StreamOptions["include_usage"] != true {
+		t.Fatalf("stream_options = %#v, want include_usage=true", payload.StreamOptions)
+	}
+	if got.contentLength != int64(len(got.body)) || got.contentLengthHeader != fmt.Sprint(len(got.body)) {
+		t.Fatalf("content lengths = body %d, ContentLength %d, header %q", len(got.body), got.contentLength, got.contentLengthHeader)
+	}
+}
+
+func TestNonStreamingAnthropicJSONUsageIsCharged(t *testing.T) {
+	const responseBody = `{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1000,"cache_creation_input_tokens":2000,"cache_read_input_tokens":3000,"output_tokens":100}}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+
+	requestBody := `{"model":"claude-opus-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("response body changed:\n got %s\nwant %s", got, responseBody)
+	}
+	if resp.ContentLength != int64(len(responseBody)) {
+		t.Fatalf("ContentLength = %d, body = %d", resp.ContentLength, len(responseBody))
+	}
+
+	want := (1000*4.0 + 2000*5.0 + 3000*0.20 + 100*20.0) / 1e6
+	snapshot := f.tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-want) > 1e-12 {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+	if snapshot.ChargedEvents != 1 {
+		t.Fatalf("charged events = %d, want 1", snapshot.ChargedEvents)
+	}
+}
+
+func TestNonStreamingOpenAICachedTokensAreChargedOnce(t *testing.T) {
+	const responseBody = `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":400}}}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+
+	requestBody := `{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("response body changed:\n got %s\nwant %s", got, responseBody)
+	}
+
+	want := (600*2.50 + 400*0.25 + 100*15.0) / 1e6
+	snapshot := f.tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-want) > 1e-12 {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+	if snapshot.ChargedEvents != 1 {
+		t.Fatalf("charged events = %d, want 1", snapshot.ChargedEvents)
+	}
+}
+
+func TestNonStreamingJSONWithoutUsageDoesNotCharge(t *testing.T) {
+	const responseBody = `{"id":"resp_1","object":"response","model":"gpt-5.4","output":[]}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-5.4","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("response body changed:\n got %s\nwant %s", got, responseBody)
+	}
+	snapshot := f.tracker.Snapshot()
+	if snapshot.SpentUSD != 0 || snapshot.ChargedEvents != 0 {
+		t.Fatalf("spent = %v, events = %d; want no charge", snapshot.SpentUSD, snapshot.ChargedEvents)
+	}
+}
+
+func TestNonStreamingJSONUsageTripsBreakerAndRejectsNextRequest(t *testing.T) {
+	const responseBody = `{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":1}}`
+	var hits int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 0.001, upstream)
+	client := f.client()
+	requestBody := `{"model":"claude-opus-5-5","max_tokens":1,"messages":[]}`
+
+	resp, err := client.Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("paid response was not delivered intact:\n got %s\nwant %s", got, responseBody)
+	}
+	if !f.tracker.Tripped() {
+		t.Fatal("tracker did not trip after non-streaming usage crossed the limit")
+	}
+	if !strings.Contains(f.warnings.String(), "BUDGET EXHAUSTED") {
+		t.Fatalf("missing budget banner: %s", f.warnings.String())
+	}
+
+	resp2, err := client.Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	responseBody2, _ := io.ReadAll(resp2.Body)
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp2.StatusCode)
+	}
+	if strings.TrimSpace(string(responseBody2)) != hardStopJSON {
+		t.Fatalf("429 body = %q, want %q", responseBody2, hardStopJSON)
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("upstream hits = %d, want 1 (second request must be rejected locally)", hits)
+	}
+}
+
+func TestNonStreamingErrorJSONIsNotCharged(t *testing.T) {
+	const responseBody = `{"type":"error","error":{"type":"invalid_request_error","message":"bad request"},"usage":{"input_tokens":1000000,"output_tokens":1000}}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 0.001, upstream)
+
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(`{"model":"claude-opus-5-5","max_tokens":1,"messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("error response body changed:\n got %s\nwant %s", got, responseBody)
+	}
+	snapshot := f.tracker.Snapshot()
+	if snapshot.SpentUSD != 0 || snapshot.Tripped {
+		t.Fatalf("error response charged the budget: %+v", snapshot)
+	}
+}
+
+type captureRecorder struct {
+	mu       sync.Mutex
+	provider string
+	findings []scanner.Finding
+	blocked  bool
+	trips    []budget.Snapshot
+}
+
+func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Finding, blocked bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.provider = provider
+	r.findings = append([]scanner.Finding(nil), findings...)
+	r.blocked = blocked
+}
+
+func (r *captureRecorder) RecordBudgetTrip(snapshot budget.Snapshot) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.trips = append(r.trips, snapshot)
+}
+
+func (r *captureRecorder) secretsSnapshot() (string, []scanner.Finding, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.provider, append([]scanner.Finding(nil), r.findings...), r.blocked
+}
+
+func (r *captureRecorder) tripsSnapshot() []budget.Snapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]budget.Snapshot(nil), r.trips...)
+}
+
+type proxyDailyMeter struct {
+	mu    sync.Mutex
+	spent float64
+}
+
+func (m *proxyDailyMeter) AddSpend(cost float64) (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.spent += cost
+	return m.spent, nil
+}
+
+func (m *proxyDailyMeter) DailySpent() (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.spent, nil
+}
+
+func TestMultiProviderRouteMapping(t *testing.T) {
+	type captured struct {
+		path  string
+		query string
+	}
+	seen := make(chan captured, 8)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- captured{path: r.URL.Path, query: r.URL.RawQuery}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	client := f.client()
+
+	tests := []struct {
+		local         string
+		wantPath      string
+		wantQueryPart []string
+	}{
+		{
+			local:         "/gemini/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaFakeAuthKey1234567890&alt=sse",
+			wantPath:      "/v1beta/models/gemini-2.5-flash:generateContent",
+			wantQueryPart: []string{"key=AIzaFakeAuthKey1234567890", "alt=sse"},
+		},
+		{local: "/openrouter/v1/chat/completions", wantPath: "/api/v1/chat/completions"},
+		{local: "/openrouter/chat/completions", wantPath: "/api/v1/chat/completions"},
+		{local: "/openrouter/api/v1/models", wantPath: "/api/v1/models"},
+		{local: "/custom/litellm/v1/chat/completions", wantPath: "/v1/chat/completions"},
+		{local: "/custom/litellm/custom/path", wantPath: "/custom/path"},
+	}
+	for _, test := range tests {
+		t.Run(test.local, func(t *testing.T) {
+			resp, err := client.Get(f.front.URL + test.local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			got := <-seen
+			if got.path != test.wantPath {
+				t.Fatalf("upstream path = %q, want %q", got.path, test.wantPath)
+			}
+			for _, part := range test.wantQueryPart {
+				if !strings.Contains(got.query, part) {
+					t.Fatalf("query %q missing %q", got.query, part)
+				}
+			}
+			if strings.Contains(got.query, "KFUSE_REDACTED") {
+				t.Fatalf("Gemini auth query key was redacted: %s", got.query)
+			}
+		})
+	}
+	if stats := f.proxy.Stats(); stats.SecretsCaught != 0 {
+		t.Fatalf("query auth key counted as a secret: %+v", stats)
+	}
+}
+
+func TestGeminiAuthKeyPreservedWhileBodySecretRedacted(t *testing.T) {
+	type captured struct {
+		body  string
+		query string
+	}
+	seen := make(chan captured, 1)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- captured{body: string(body), query: r.URL.RawQuery}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	recorder := &captureRecorder{}
+	f := newRecorderFixture(t, scanner.ModeRedact, 10, upstream, recorder)
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := fmt.Sprintf(`{"contents":[{"parts":[{"text":"key=%s"}]}]}`, secret)
+
+	resp, err := f.client().Post(
+		f.front.URL+"/gemini/v1beta/models/gemini-2.5-flash:generateContent?key=AIzaFakeAuthKey1234567890",
+		"application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	got := <-seen
+	if strings.Contains(got.body, secret) || !strings.Contains(got.body, "[KFUSE_REDACTED:ANTHROPIC_API_KEY]") {
+		t.Fatalf("Gemini body was not redacted: %s", got.body)
+	}
+	if !strings.Contains(got.query, "key=AIzaFakeAuthKey1234567890") {
+		t.Fatalf("Gemini auth key was altered: %s", got.query)
+	}
+	if strings.Contains(got.query, "KFUSE_REDACTED") {
+		t.Fatalf("Gemini auth key was redacted: %s", got.query)
+	}
+	provider, findings, blocked := recorder.secretsSnapshot()
+	if provider != "gemini" || blocked || len(findings) != 1 || findings[0].Type != "ANTHROPIC_API_KEY" {
+		t.Fatalf("recorder = %q %+v %t", provider, findings, blocked)
+	}
+}
+
+func TestGeminiJSONUsageMetadataIsCharged(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		body     string
+		wantCost float64
+	}{
+		{
+			name: "modelVersion",
+			path: "/gemini/v1beta/models/gemini-2.5-flash:generateContent",
+			body: `{"modelVersion":"gemini-2.5-flash","candidates":[],"usageMetadata":{` +
+				`"promptTokenCount":1000,"cachedContentTokenCount":200,` +
+				`"candidatesTokenCount":100,"thoughtsTokenCount":10}}`,
+			wantCost: (800*0.30 + 200*0.03 + 110*2.50) / 1e6,
+		},
+		{
+			name:     "path hint without modelVersion",
+			path:     "/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+			body:     `{"candidates":[],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100}}`,
+			wantCost: (1000*1.25 + 100*10.0) / 1e6,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, test.body)
+			})
+			f := newFixture(t, scanner.ModeRedact, 10, upstream)
+			resp, err := f.client().Post(f.front.URL+test.path, "application/json", strings.NewReader(`{"contents":[]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != test.body {
+				t.Fatalf("Gemini response changed:\n got %s\nwant %s", got, test.body)
+			}
+			snapshot := f.tracker.Snapshot()
+			if math.Abs(snapshot.SpentUSD-test.wantCost) > 1e-12 {
+				t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, test.wantCost)
+			}
+		})
+	}
+}
+
+func TestGeminiSSEUsageMetadataIsChargedAndPassedThrough(t *testing.T) {
+	payload := "data: {\"modelVersion\":\"gemini-2.5-flash\",\"usageMetadata\":{" +
+		"\"promptTokenCount\":1000,\"cachedContentTokenCount\":100,\"candidatesTokenCount\":50}}\n\n"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, payload)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	resp, err := f.client().Get(f.front.URL + "/gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != payload {
+		t.Fatalf("Gemini SSE changed:\n got %q\nwant %q", got, payload)
+	}
+	want := (900*0.30 + 100*0.03 + 50*2.50) / 1e6
+	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-want) > 1e-12 {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+}
+
+func TestOpenRouterReportedCostIsCharged(t *testing.T) {
+	const responseBody = `{"model":"openai/gpt-5.4","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"cost":0.0042}}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	resp, err := f.client().Post(f.front.URL+"/openrouter/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"openai/gpt-5.4","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("OpenRouter response changed:\n got %s\nwant %s", got, responseBody)
+	}
+	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-0.0042) > 1e-12 {
+		t.Fatalf("spent = %.12f, want reported cost 0.0042", snapshot.SpentUSD)
+	}
+}
+
+func TestOpenRouterStreamingChatInjectsUsageAndChargesCost(t *testing.T) {
+	seen := make(chan string, 1)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- string(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"model\":\"openai/gpt-5.4\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"cost\":0.002}}\n\n")
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	resp, err := f.client().Post(f.front.URL+"/openrouter/chat/completions", "application/json",
+		strings.NewReader(`{"model":"openai/gpt-5.4","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	got := <-seen
+	var payload struct {
+		StreamOptions map[string]any `json:"stream_options"`
+	}
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("upstream body is not JSON: %v (%s)", err, got)
+	}
+	if payload.StreamOptions["include_usage"] != true {
+		t.Fatalf("stream_options = %#v", payload.StreamOptions)
+	}
+	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-0.002) > 1e-12 {
+		t.Fatalf("spent = %.12f, want reported cost 0.002", snapshot.SpentUSD)
+	}
+}
+
+func TestCustomRouteMetersOpenAIUsage(t *testing.T) {
+	const responseBody = `{"model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100}}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	resp, err := f.client().Post(f.front.URL+"/custom/litellm/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-5.4","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	want := (1000*2.50 + 100*15.0) / 1e6
+	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-want) > 1e-12 {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+}
+
+func TestDailyBudgetRejectsRequestBeforeUpstream(t *testing.T) {
+	meter := &proxyDailyMeter{spent: 1.0}
+	tracker, err := budget.NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	warnings := &lockedBuffer{}
+	scannerInstance, err := scanner.New(scanner.ModeRedact, warnings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := New(Config{
+		AnthropicTarget:  upstream.URL,
+		OpenAITarget:     upstream.URL,
+		GeminiTarget:     upstream.URL,
+		OpenRouterTarget: upstream.URL,
+		Tracker:          tracker,
+		Scanner:          scannerInstance,
+		Stderr:           warnings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := httptest.NewServer(server)
+	defer front.Close()
+
+	resp, err := front.Client().Get(front.URL + "/anthropic/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+	if strings.TrimSpace(string(body)) != hardStopJSON {
+		t.Fatalf("429 body = %q, want %q", body, hardStopJSON)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatal("daily-exhausted request reached upstream")
+	}
+	if !strings.Contains(warnings.String(), "daily_budget") {
+		t.Fatalf("missing daily trip banner: %s", warnings.String())
+	}
+	if stats := server.Stats(); stats.BudgetRejected != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestRecorderReceivesSanitizedSecretAndTripEvents(t *testing.T) {
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	recorder := &captureRecorder{}
+	f := newRecorderFixture(t, scanner.ModeRedact, 10, upstream, recorder)
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"content":%q}`, secret)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	provider, findings, blocked := recorder.secretsSnapshot()
+	if provider != "anthropic" || blocked || len(findings) != 1 || findings[0].Type != "ANTHROPIC_API_KEY" {
+		t.Fatalf("recorder secret event = %q %+v %t", provider, findings, blocked)
+	}
+
+	trippingUpstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":1}}}\n\n")
+	})
+	tripRecorder := &captureRecorder{}
+	tripFixture := newRecorderFixture(t, scanner.ModeRedact, 0.001, trippingUpstream, tripRecorder)
+	stream, err := tripFixture.client().Post(tripFixture.front.URL+"/anthropic/v1/messages", "application/json",
+		strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stream != nil {
+		_, _ = io.Copy(io.Discard, stream.Body)
+		stream.Body.Close()
+	}
+	trips := tripRecorder.tripsSnapshot()
+	if len(trips) != 1 {
+		t.Fatalf("trip events = %+v", trips)
+	}
+	if trips[0].TripReason != "session_budget" || trips[0].LastModel != "claude-opus-5-5" {
+		t.Fatalf("trip snapshot = %+v", trips[0])
 	}
 }

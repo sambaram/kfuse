@@ -4,8 +4,11 @@
 
 `kfuse` is a local, zero-dependency budget circuit breaker and secret redactor
 for AI coding agents. Run Claude Code behind it with `kfuse run`, or point
-Cline, Roo Code, or Cursor at `kfuse serve`. One static binary, no account, no
-telemetry — every inspected byte stays on `127.0.0.1`.
+Cline, Roo Code, Cursor, Gemini, OpenRouter, or an internal gateway at
+`kfuse serve`. It meters Anthropic, OpenAI, Google Gemini, and OpenRouter
+usage, enforces per-session and persistent daily USD caps, and keeps a
+sanitized audit trail. One static binary, no account, no telemetry — every
+inspected byte stays on `127.0.0.1`.
 
 [![Release](https://img.shields.io/github/v/release/sambaram/kfuse?sort=semver)](https://github.com/sambaram/kfuse/releases/latest)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
@@ -24,7 +27,8 @@ its $1.00 limit. Reproduce it with `make demo`; the VHS tape lives in
 [`demo.tape`](demo.tape).
 
 Works with Claude Code, Cline, Roo Code, Cursor, and anything else that honors
-`ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`.
+`ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`, plus native `/gemini/...`,
+`/openrouter/...`, and `/custom/<name>/...` clients.
 
 ---
 
@@ -45,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install
 Pin a specific release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install.sh | sh -s -- v0.1.0
+curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install.sh | sh -s -- v0.2.0
 ```
 
 The installer detects `darwin`/`linux` and `amd64`/`arm64`, downloads the exact
@@ -71,31 +75,36 @@ kfuse run -- claude
 ```
 
 That is the whole setup. `kfuse init` writes `~/.kfuse/config.yaml` once and
-prints copy-pasteable snippets for Claude Code, Cline, and Cursor. `kfuse run`
-starts a loopback proxy, injects `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`
-into Claude Code's environment, and then launches your agent normally.
+prints copy-pasteable snippets for Claude Code, Cline, Cursor, Gemini,
+OpenRouter, and custom upstreams. `kfuse run` starts a loopback proxy, injects
+`ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` into Claude Code's environment, and
+then launches your agent normally.
 
 Every outbound JSON body and sensitive query value now passes the scanner, and
-every streamed usage event is priced in real time. When Claude Code exits,
-`kfuse` prints the session summary to stderr.
+every streamed and non-streamed usage event is priced in real time. When Claude
+Code exits, `kfuse` prints the session summary to stderr.
 
 | Want | Run |
 | --- | --- |
-| A different hard limit | `kfuse run --budget 1.50 -- claude` |
+| A different session hard limit | `kfuse run --budget 1.50 -- claude` |
+| A persistent daily hard limit | `kfuse run --daily-budget 10.00 -- claude` |
 | Strict mode (block, never forward) | `kfuse run --mode block -- claude` |
 | A long-lived proxy for an IDE | `kfuse serve --port 8787` |
+| Today's spend and secret counts | `kfuse status` |
+| A live terminal monitor | `kfuse watch` |
+| A sanitized audit export | `kfuse audit --since 2026-12-01 --summary` |
 
-> **v0.1 is a safety net, not a sandbox.** It protects the HTTP egress path that
+> **v0.2 is a safety net, not a sandbox.** It protects the HTTP egress path that
 > goes through the proxy. It cannot stop an agent from writing a secret to a
 > local file, sending a non-JSON body, or using another network path. Keep
-> reading the [limitations](#v01-limitations).
+> reading the [limitations](#limitations).
 
 ## Why developers wrap their agents
 
 - **The bill arrives after the loop.** Agents retry, re-read large files, and
-  stream tokens long after you stopped watching. kfuse prices SSE usage as it
-  arrives and hard-stops streamed spend at a USD limit instead of after the
-  damage.
+  stream tokens long after you stopped watching. kfuse prices usage from SSE
+  chunks and JSON responses as it arrives and hard-stops spend at a session or
+  persistent daily USD limit instead of after the damage.
 - **Agents read `.env` files and paste them into prompts.** kfuse inspects every
   string in outbound JSON bodies plus sensitive URL query values, then redacts
   or blocks credentials before the request leaves localhost.
@@ -113,12 +122,14 @@ Claude Code / Cline / Cursor
 │ 127.0.0.1:<port>  kfuse                                 │
 │  1. scan outbound JSON strings + sensitive query values │
 │  2. redact them, or block the request entirely          │
-│  3. parse SSE usage and price it token by token         │
-│  4. abort the stream + return HTTP 429 at the limit     │
+│  3. price SSE and JSON usage as it arrives              │
+│  4. persist daily spend + sanitized audit events        │
+│  5. abort active streams + HTTP 429 at either limit     │
 └─────────────────────────────────────────────────────────┘
         │
         ▼
-api.anthropic.com / api.openai.com
+api.anthropic.com / api.openai.com /
+generativelanguage.googleapis.com / openrouter.ai / custom origins
 ```
 
 The child inherits stdin, stdout, stderr, and the rest of its environment.
@@ -135,17 +146,31 @@ as Claude Code are not corrupted. Request bodies are never written to disk.
 
 ### Routing
 
-| Local path | Upstream |
-| --- | --- |
-| `/anthropic/...` | `https://api.anthropic.com/...` |
-| `/openai/...` | `https://api.openai.com/...` |
+| Local path | Upstream | Config key |
+| --- | --- | --- |
+| `/anthropic/...` | `https://api.anthropic.com/...` | `anthropic_upstream` |
+| `/openai/...` | `https://api.openai.com/...` | `openai_upstream` |
+| `/gemini/...` | `https://generativelanguage.googleapis.com/...` | `gemini_upstream` |
+| `/openrouter/...` | `https://openrouter.ai/api/...` | `openrouter_upstream` |
+| `/custom/<name>/...` | configured origin, path preserved | `custom_upstreams` |
 
-The local prefix is stripped. Because OpenAI clients disagree about whether
-their base URL includes `/v1`, both `/openai/v1/chat/completions` and
-`/openai/chat/completions` are accepted; known unversioned OpenAI service paths
-are normalized to their `/v1/...` form. The proxy requests identity encoding
-and uses `FlushInterval: -1`, so SSE chunks reach the agent immediately. It
-never buffers a complete SSE response.
+The local prefix is stripped. Because OpenAI and OpenRouter clients disagree
+about whether their base URL includes `/v1`, both versioned and unversioned
+forms are accepted; known unversioned OpenAI service paths are normalized to
+their `/v1/...` form. OpenRouter routes are rooted at its `/api` prefix, so
+`/openrouter/v1/chat/completions`, `/openrouter/chat/completions`, and
+`/openrouter/api/v1/chat/completions` all reach
+`https://openrouter.ai/api/v1/chat/completions`. Custom routes preserve the
+path after `/custom/<name>`, which suits LiteLLM, Ollama, and internal
+gateways. The proxy requests identity encoding and uses `FlushInterval: -1`,
+so SSE chunks reach the agent immediately. It never buffers a complete SSE
+response.
+
+Gemini clients often authenticate with `?key=...`. For the built-in Gemini
+route that query value is treated exactly like an `Authorization` or
+`x-api-key` header: it is excluded from secret scanning and forwarded intact.
+Other sensitive query values and all outbound JSON strings are still scanned,
+redacted, or blocked normally.
 
 ## Secret detection
 
@@ -210,17 +235,41 @@ a broad substring weakens detection.
 
 ## Budget enforcement
 
-Anthropic and OpenAI SSE streams are parsed incrementally. The parser keeps at
-most one partial line in memory, never buffers a complete response, and does
-not delay chunks.
+Anthropic, OpenAI, Gemini, OpenRouter, and custom-gateway SSE streams are
+parsed incrementally. The parser keeps at most one partial line in memory,
+never buffers a complete response, and does not delay chunks.
 
 It understands:
 
 - Anthropic `message_start` and `message_delta` usage, including
   `cache_creation_input_tokens` and `cache_read_input_tokens`;
 - OpenAI Chat Completions usage chunks (`prompt_tokens`, `completion_tokens`,
-  and `prompt_tokens_details.cached_tokens`); and
-- OpenAI Responses API `response.completed` usage.
+  and `prompt_tokens_details.cached_tokens`);
+- OpenAI Responses API `response.completed` usage;
+- Gemini `usageMetadata` (`promptTokenCount`, `candidatesTokenCount`,
+  `cachedContentTokenCount`, and `thoughtsTokenCount`); and
+- OpenRouter's OpenAI-shaped usage plus its reported `usage.cost`.
+
+Non-streaming `application/json` responses are inspected too. On a successful
+(HTTP 200) response, the top-level `usage` object (or Gemini's
+`usageMetadata`) is priced with the same table and normalization, including
+Anthropic cache tokens, OpenAI cached prompt tokens, and Gemini cached-content
+tokens. The response body, status, and headers are forwarded to the client
+unchanged. Responses larger than 32 MiB or returned with a non-identity
+`Content-Encoding` are forwarded without accounting.
+
+OpenRouter responses normally include an authoritative `usage.cost` in USD.
+kfuse charges that value, and only falls back to the local token table when the
+field is absent. Repeated or cumulative cost events are charged once per
+stream.
+
+Streaming Chat Completions clients do not have to know about
+`stream_options.include_usage`. When an OpenAI or OpenRouter Chat Completions
+request sets `"stream": true`, kfuse adds
+`"stream_options": {"include_usage": true}` after scanning and redacting the
+body, preserves any `stream_options` fields the client already sent, and
+recalculates `Content-Length` before forwarding. Other endpoints, including
+the OpenAI Responses API and custom routes, are left untouched.
 
 Per-stream high-water marks mean repeated or cumulative usage events are
 charged only once. Anthropic input, cache-write, and cache-read tokens are
@@ -228,12 +277,14 @@ priced separately; OpenAI cached tokens are subtracted from `prompt_tokens`
 before input is charged.
 
 Prices live in [`internal/budget/pricing.go`](internal/budget/pricing.go) and
-are standard first-party USD/MTok rates verified on **2026-12-03**. Unknown
+are standard first-party USD/MTok rates verified on **2026-12-04**. Gemini
+rates come from Google's published Gemini API pricing. Unknown
 model IDs use a conservative fallback, so a new model name cannot silently
 bypass the fuse.
 
-When cumulative estimated spend reaches or exceeds `--budget`, the active SSE
-response is aborted immediately and every later request receives exactly:
+When cumulative estimated spend for the session reaches `--budget`, or
+persisted spend for the local day reaches `--daily-budget`, active SSE
+responses are aborted immediately and every later request receives exactly:
 
 ```http
 HTTP/1.1 429 Too Many Requests
@@ -242,22 +293,67 @@ Content-Type: application/json
 {"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}
 ```
 
+A non-streaming response that crosses the limit is delivered in full because it
+has already been billed; the breaker still trips, so the next request receives
+the same HTTP 429.
+
+### Persistent daily budget
+
+`--daily-budget` adds a cap that spans every kfuse process for the local
+calendar day:
+
+```sh
+kfuse run --budget 2.00 --daily-budget 10.00 -- claude
+kfuse serve --port 8787 --daily-budget 10.00
+```
+
+Set `daily_budget: 10.00` in `~/.kfuse/config.yaml` for a persistent default,
+or `0` to disable the cap while still recording daily spend. Whichever limit
+(`--budget` or `--daily-budget`) is reached first trips the same hard stop:
+active streams are terminated and later requests receive the exact HTTP 429
+body above. A daily cap exhausted by another kfuse instance is detected at the
+next request admission.
+
+Daily and active-session spend are stored in `~/.kfuse/state.json` (mode
+`0600` inside a `0700` directory). Updates use a portable lock file plus an
+atomic temp-file rename, so concurrent kfuse processes cannot corrupt the file
+or lose charges. The file also records sanitized redacted/blocked secret
+counts by type and budget-trip counts. It never contains request bodies,
+prompts, or secret values.
+
+Inspect the persisted state with:
+
+```sh
+kfuse status   # today's spend vs. daily_budget, active/recent sessions, counts
+kfuse watch    # 500ms full-screen monitor; Ctrl+C restores the cursor
+```
+
+`kfuse watch` shows a daily-budget progress bar, active sessions, configured
+endpoints, and the latest sanitized lines from `~/.kfuse/latest.log`.
+
 ### Cost-model limitations
 
 - Costs are estimates based on token counts delivered by the provider.
-- Non-streaming responses are not parsed for usage in v0.1, so a call that
-  returns ordinary JSON does not update the budget counter.
-- OpenAI Chat Completions only reports streaming usage when the client requests
-  it with `stream_options.include_usage=true`. The proxy does not rewrite
-  client requests to add that option.
+- Non-streaming responses larger than 32 MiB or returned with a non-identity
+  `Content-Encoding` are forwarded without usage accounting.
+- Only successful (HTTP 200) JSON responses are inspected for usage; error
+  responses are not charged.
 - Batch, fast-mode, data-residency, long-context, provider-specific cloud
   pricing, and 1-hour Anthropic cache writes are not modeled. Anthropic cache
   writes use the 5-minute rate.
+- Gemini thinking tokens are priced at the output rate. Gemini's cached
+  content is treated as a subset of the prompt, matching the API's
+  `usageMetadata`.
+- OpenRouter uses its reported `usage.cost` when present; otherwise it falls
+  back to the local table after stripping the vendor prefix from the model ID.
+- Custom `/custom/<name>` routes auto-detect Anthropic, OpenAI, Gemini, and
+  OpenRouter usage shapes. Models absent from the price table use the
+  conservative fallback.
 - If an unknown model is more expensive than the fallback, the estimate can be
   too low.
 
-Keep `--budget` conservative and treat kfuse as a safety net, not a billing
-system.
+Keep `--budget` and `--daily-budget` conservative and treat kfuse as a safety
+net, not a billing system.
 
 ## IDE setup (`kfuse serve`)
 
@@ -271,9 +367,11 @@ kfuse serve --port 8787 --budget 5.00 --mode redact
 The banner prints the endpoints:
 
 ```text
-Anthropic base URL : http://127.0.0.1:8787/anthropic
-OpenAI base URL    : http://127.0.0.1:8787/openai
-With /v1           : http://127.0.0.1:8787/openai/v1
+Anthropic   : http://127.0.0.1:8787/anthropic
+OpenAI      : http://127.0.0.1:8787/openai  (with /v1: http://127.0.0.1:8787/openai/v1)
+Gemini      : http://127.0.0.1:8787/gemini
+OpenRouter  : http://127.0.0.1:8787/openrouter
+Custom      : http://127.0.0.1:8787/custom/<name>
 ```
 
 | Agent | Where to put it |
@@ -282,6 +380,22 @@ With /v1           : http://127.0.0.1:8787/openai/v1
 | Cline / Roo Code (VS Code) | Anthropic provider → custom base URL `http://127.0.0.1:8787/anthropic` |
 | Cline / Roo Code (VS Code) | OpenAI Compatible → base URL `http://127.0.0.1:8787/openai/v1` |
 | Cursor | Settings → Models → Override OpenAI Base URL → `http://127.0.0.1:8787/openai/v1` |
+| Gemini API client | Set the API base/origin to `http://127.0.0.1:8787/gemini`; keep `?key=...` auth |
+| OpenRouter client | Base URL `http://127.0.0.1:8787/openrouter` or `.../openrouter/api/v1` |
+| LiteLLM / Ollama / internal gateway | Add a `custom_upstreams` entry and use `/custom/<name>` |
+
+Example custom routing for a local LiteLLM gateway:
+
+```yaml
+# ~/.kfuse/config.yaml
+custom_upstreams:
+  litellm: http://127.0.0.1:4000
+```
+
+Then point the client at `http://127.0.0.1:8787/custom/litellm/v1/...`. The
+path after `/custom/litellm` is forwarded to the configured origin unchanged.
+OpenRouter and Gemini origins can be overridden with `openrouter_upstream` and
+`gemini_upstream`; the OpenRouter `/api` path prefix is always applied.
 
 Cursor does not expose an Anthropic base URL override; use its OpenAI-compatible
 setting. Enter your normal provider API key in the agent. kfuse forwards
@@ -292,58 +406,113 @@ stop it; the summary prints after shutdown.
 
 ## Configuration
 
-`kfuse init` writes `~/.kfuse/config.yaml` with `budget: 5.00`, `mode: redact`,
-and `port: 8787`. It never overwrites an existing file. The built-in fallback
-when no config exists is a $2.00 budget.
+`kfuse init` writes `~/.kfuse/config.yaml` with `budget: 5.00`,
+`daily_budget: 0.00`, `mode: redact`, and `port: 8787`. It never overwrites an
+existing file. The built-in fallback when no config exists is a $2.00 session
+budget and no daily cap.
 
 ```yaml
 # ~/.kfuse/config.yaml
 budget: 2.00
+daily_budget: 0.00          # 0 disables the cap; spend is still recorded
 mode: redact
 port: 8787
+
 anthropic_upstream: https://api.anthropic.com
 openai_upstream: https://api.openai.com
+gemini_upstream: https://generativelanguage.googleapis.com
+openrouter_upstream: https://openrouter.ai
+
+custom_upstreams:           # /custom/<name>/... routes
+  litellm: http://127.0.0.1:4000
+
 allowlist: AKIAIOSFODNN7EXAMPLE
 allowlist: "re:^sk-ant-fixture-[0-9]+$"
 ```
 
 The parser is intentionally small: flat `key: value` lines, full-line `#`
-comments, and optional quotes. Unknown keys are ignored so newer config files
-remain usable with older binaries. Command-line flags override config values.
-Upstreams must be absolute `http`/`https` origin URLs without a path, query,
-fragment, or user info.
+comments, optional quotes, and one nested mapping block for
+`custom_upstreams`. Entries in that block must be indented; the next
+non-indented key ends the block. Unknown keys are ignored so newer config
+files remain usable with older binaries. Command-line flags override config
+values. Upstreams must be absolute `http`/`https` origin URLs without a path,
+query, fragment, or user info. Custom route names are 1-64 letters, digits,
+`-`, or `_`; duplicate names fail config loading.
 
-## Session log
+## Local files, status, and audit
 
-`~/.kfuse/latest.log` is truncated at each session start and receives every
-live alert: secret findings, budget trips, upstream failures, and HTTP server
-errors. Alerts contain only the credential type, count, and action; the log
-never contains request bodies or secret values. It is created with mode `0600`
-inside a `0700` directory.
+| Path | Purpose |
+| --- | --- |
+| `~/.kfuse/latest.log` | truncated at session start; sanitized live alerts |
+| `~/.kfuse/state.json` | daily/session spend, sanitized finding counts, trip counts |
+| `~/.kfuse/audit.jsonl` | append-only sanitized JSONL audit trail |
 
-If the log cannot be opened, kfuse disables live alerts rather than writing
-them to the child's terminal, and reports the reason in the final summary. The
-summary itself is always printed to stderr after the child exits or `serve`
-stops.
+All three are created mode `0600` inside a `0700` directory. None ever contains
+request bodies, prompts, or secret values.
 
-## v0.1 limitations
+`latest.log` receives every live alert: secret findings, budget trips, upstream
+failures, and HTTP server errors. Alerts contain only the credential type,
+count, and action. If the log cannot be opened, kfuse disables live alerts
+rather than writing them to the child's terminal, and reports the reason in the
+final summary. The summary itself is always printed to stderr after the child
+exits or `serve` stops.
+
+### Status and live monitor
+
+```sh
+kfuse status
+kfuse watch
+```
+
+`kfuse status` is read-only. It prints today's persisted spend against
+`daily_budget`, active and most recent session spend, sanitized
+redacted/blocked counts by credential type, and the number of budget hard
+stops. `kfuse watch` refreshes every 500 ms with a daily progress bar, active
+sessions, configured endpoints, and recent sanitized alerts. Ctrl+C restores
+the terminal cursor and exits.
+
+### Audit export
+
+`kfuse audit` reads the append-only audit log and writes either JSONL
+(default) or CSV:
+
+```sh
+kfuse audit                                   # JSONL to stdout
+kfuse audit --format csv --out audit.csv      # CSV to a 0600 file
+kfuse audit --since 2026-12-01                # local-date cutoff
+kfuse audit --since 2026-12-01 --summary      # aggregate report
+```
+
+Every audit record has exactly these fields: `timestamp` (RFC3339),
+`event_type`, `provider`, `model`, `estimated_cost_usd`, `secret_type`, and
+`action_taken`. Event types are `session_summary`, `budget_trip`,
+`secret_redacted`, and `secret_blocked`. Secret events are emitted once per
+detected credential occurrence, so summary counts match the number of secrets
+handled. The summary aggregates session spend, redaction/block counts by type,
+and budget-trip count without double counting cumulative session totals.
+
+## Limitations
 
 - **Not a sandbox.** kfuse protects one HTTP egress path. It cannot prevent
   disk writes, shell side effects, or non-HTTP exfiltration.
 - Only `application/json` and `+json` request bodies are inspected. Non-JSON
   bodies pass through unscanned; sensitive query values are inspected.
-- Authentication headers are deliberately not scanned.
-- Non-streaming responses do not update the budget counter.
-- OpenAI Chat Completions streaming usage requires
-  `stream_options.include_usage=true`; kfuse does not add it for you.
+- Authentication headers are deliberately not scanned. On the built-in Gemini
+  route, the `?key=` query parameter is treated the same way.
 - Batch, fast-mode, data-residency, long-context, cloud-specific, and 1-hour
   cache-write pricing are not modeled; unknown models use a conservative
-  fallback.
+  fallback. Gemini and custom-gateway rates follow the same table.
 - Compressed request bodies get HTTP 415, and compressed SSE responses are
   refused rather than forwarded uninspected.
 - Prebuilt binaries cover macOS Intel/Apple Silicon, Linux x86_64, and Windows
   x86_64. Linux arm64 users should build from source.
 - `kfuse run` and `kfuse serve` bind only `127.0.0.1`. This is intentional.
+- Daily state and audit are local to this machine. Deleting `state.json`
+  resets the daily counter; deleting `audit.jsonl` deletes audit history.
+  Neither file is synced or uploaded.
+- `kfuse status`/`watch` read `port` and `daily_budget` from the config. CLI
+  overrides such as `--port` and `--daily-budget` are process-local; save the
+  same values in the config for accurate endpoint and cap display.
 
 ## Build from source
 
@@ -383,7 +552,7 @@ See [CLAUDE.md](CLAUDE.md) for the architecture and invariants.
 
 ## Releases
 
-Pushing a tag such as `v0.1.0` triggers
+Pushing a tag such as `v0.2.0` triggers
 [`.github/workflows/release.yml`](.github/workflows/release.yml). The workflow
 runs `go vet`, `go test -race`, and the installer test, then GoReleaser builds
 `darwin/amd64`, `darwin/arm64`, `linux/amd64`, and `windows/amd64` binaries
