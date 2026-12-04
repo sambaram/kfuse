@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
@@ -31,14 +32,21 @@ type ServeOptions struct {
 	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
-	LoopThreshold      int
-	LoopWindowSec      int
-	ControlPlaneURL    string
-	TeamToken          string
-	SlackWebhookURL    string
-	LogPath            string
-	StatePath          string
-	AuditPath          string
+	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
+	ModelPricing map[string]budget.ModelPrice
+	// Pricing cache controls. Empty path/URL/client use production defaults.
+	PricingCachePath  string
+	PricingURL        string
+	PricingClient     *http.Client
+	AutoUpdatePricing bool
+	LoopThreshold     int
+	LoopWindowSec     int
+	ControlPlaneURL   string
+	TeamToken         string
+	SlackWebhookURL   string
+	LogPath           string
+	StatePath         string
+	AuditPath         string
 	// Ready, if non-nil, receives the bound address once the listener is up.
 	// Tests use it to connect before cancelling the context.
 	Ready func(addr net.Addr)
@@ -108,6 +116,11 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		GrokUpstream:       opts.GrokUpstream,
 		CustomUpstreams:    opts.CustomUpstreams,
 		Allowlist:          opts.Allowlist,
+		ModelPricing:       opts.ModelPricing,
+		PricingCachePath:   opts.PricingCachePath,
+		PricingURL:         opts.PricingURL,
+		PricingClient:      opts.PricingClient,
+		AutoUpdatePricing:  opts.AutoUpdatePricing,
 		LoopThreshold:      opts.LoopThreshold,
 		LoopWindowSec:      opts.LoopWindowSec,
 		ControlPlaneURL:    opts.ControlPlaneURL,

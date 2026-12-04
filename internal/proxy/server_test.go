@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1322,6 +1323,86 @@ func TestOpenRouterReportedCostIsCharged(t *testing.T) {
 	}
 }
 
+func TestReportedCostHeaderWinsOverTokenEstimate(t *testing.T) {
+	const responseBody = `{"model":"openai/gpt-5.4","choices":[],"usage":{"prompt_tokens":1000000,"completion_tokens":1000000}}`
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenRouter-Cost", "0.0042")
+		_, _ = io.WriteString(w, responseBody)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	resp, err := f.client().Post(f.front.URL+"/openrouter/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"openai/gpt-5.4","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != responseBody {
+		t.Fatalf("response changed: %s", got)
+	}
+	snapshot := f.tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-0.0042) > 1e-12 {
+		t.Fatalf("spent = %.12f, want header cost 0.0042", snapshot.SpentUSD)
+	}
+	if snapshot.Tripped {
+		t.Fatal("token estimate overrode the authoritative header cost")
+	}
+}
+
+func TestReportedCostHeaderWinsForStreamingResponse(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-OpenRouter-Cost", "0.002")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"model\":\"openai/gpt-5.4\",\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":1000000,\"cost\":0.9}}\n\n")
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	resp, err := f.client().Post(f.front.URL+"/openrouter/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"openai/gpt-5.4","messages":[],"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-0.002) > 1e-12 {
+		t.Fatalf("spent = %.12f, want header cost 0.002", snapshot.SpentUSD)
+	}
+}
+
+func TestPreflightRejectsBeforeUpstream(t *testing.T) {
+	var hits atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	f := newFixture(t, scanner.ModeRedact, 0.01, upstream)
+	body := fmt.Sprintf(`{"model":"unknown-model","messages":[{"role":"user","content":%q}]}`,
+		strings.Repeat("x", 4096))
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, payload)
+	}
+	if !bytes.Contains(payload, []byte("Run 'kfuse status' to inspect spend or restart with a higher --budget")) {
+		t.Fatalf("missing actionable budget message: %s", payload)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("upstream was contacted %d times", hits.Load())
+	}
+}
+
 func TestOpenRouterStreamingChatInjectsUsageAndChargesCost(t *testing.T) {
 	seen := make(chan string, 1)
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1672,8 +1753,13 @@ func TestBudgetPreStreamHeadersOnSSEResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := resp.Header.Get(budgetRemainingHeader); got != "1.000000" {
-		t.Fatalf("pre-stream header = %q, want 1.000000", got)
+	prestream := resp.Header.Get(budgetRemainingHeader)
+	remaining, err := strconv.ParseFloat(prestream, 64)
+	if err != nil {
+		t.Fatalf("pre-stream header %q: %v", prestream, err)
+	}
+	if remaining <= 0.99 || remaining > 1.0 {
+		t.Fatalf("pre-stream remaining = %f, want just below the $1 budget (includes preflight reservation)", remaining)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()

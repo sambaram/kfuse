@@ -1,0 +1,86 @@
+name: Bug report
+description: Report a reproducible kfuse problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug.
+
+        **Do not paste real API keys, tokens, prompts, request bodies, or other
+        secrets.** Sanitize logs and configuration first. Security issues
+        (scanner bypasses, loopback exposure, budget bypasses) must be reported
+        privately as described at
+        https://github.com/sambaram/kfuse/blob/main/SECURITY.md, not here.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: OS and architecture.
+      placeholder: macOS 15.2 (arm64) / Ubuntu 24.04 (amd64) / Windows 11
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: kfuse version
+      description: Output of `kfuse version`.
+      placeholder: kfuse 0.1.6
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent or client
+      description: Which agent, IDE extension, or API client was in use?
+      placeholder: Claude Code, Cline, Roo Code, Cursor, custom /grok client...
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Provider route
+      options:
+        - Anthropic (/anthropic)
+        - OpenAI (/openai)
+        - Gemini (/gemini)
+        - OpenRouter (/openrouter)
+        - Grok (/grok)
+        - Custom (/custom/<name>)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include a sanitized config excerpt or the exact commands you ran.
+      placeholder: |
+        1. Config (secrets removed): ...
+        2. Run: ...
+        3. Observe: ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Sanitized logs or error output only. Never include secret values.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed all API keys, tokens, prompts, request bodies, and secret values from this report.
+          required: true
+        - label: I confirmed this is not a security vulnerability that should be reported privately.
+          required: true

@@ -11,8 +11,10 @@ import (
 	"io"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 )
 
 // Mode controls what the proxy does after a secret is found.
@@ -63,7 +65,10 @@ var findingOrder = []string{
 	TypeEnvValue,
 }
 
-const maxBase64DecodeDepth = 2
+const (
+	maxBase64DecodeDepth   = 2
+	maxBase64CandidateSize = 64 << 10
+)
 
 // RuleSpec is an org-supplied credential regex. Type becomes the sanitized
 // finding label and must be a short, log-safe identifier.
@@ -235,6 +240,12 @@ func (s *Scanner) ScanJSON(body []byte) (Result, error) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return Result{Body: body, Mode: policy.mode}, nil
 	}
+	if len(body) > maxDecodedPayloadBytes {
+		// Very large payloads stay on a byte-oriented fast path. Full JSON
+		// decoding and recursive unescaping would create avoidable copies and
+		// exceed the hot-path memory budget.
+		return s.scanRawBytes(policy, body), nil
+	}
 
 	var document any
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -292,12 +303,15 @@ func (s *Scanner) walk(policy scanPolicy, value any, counts map[string]int) any 
 		}
 		return v
 	case map[string]any:
-		out := make(map[string]any, len(v))
 		for key, child := range v {
 			cleanKey, _ := s.redactValueWithCounts(policy, key, counts)
-			out[cleanKey] = s.walk(policy, child, counts)
+			cleanChild := s.walk(policy, child, counts)
+			if cleanKey != key {
+				delete(v, key)
+			}
+			v[cleanKey] = cleanChild
 		}
-		return out
+		return v
 	default:
 		return value
 	}
@@ -322,9 +336,37 @@ func (s *Scanner) redactValue(policy scanPolicy, value string) (string, map[stri
 }
 
 func (s *Scanner) redactValueWithCounts(policy scanPolicy, value string, counts map[string]int) (string, int) {
+	return s.redactValueWithCountsDepth(policy, value, counts, 0)
+}
+
+func (s *Scanner) redactValueWithCountsDepth(policy scanPolicy, value string, counts map[string]int, escapeDepth int) (string, int) {
 	value, encodedCount := s.redactBase64WithCounts(policy, value, counts, 0)
 	value, plainCount := s.redactPlainValueWithCounts(policy, value, counts)
-	return value, encodedCount + plainCount
+	escapedInput := value
+	if policy.mode == ModeBlock && plainCount > 0 {
+		// Block mode intentionally leaves the source untouched. Mask
+		// already-counted plain matches for the recursive pass so the same
+		// occurrence is not counted again after unescaping.
+		scratch := make(map[string]int)
+		escapedInput, _ = s.redactPlainValueWithCounts(policy, value, scratch)
+	}
+	value, escapedCount := s.redactEscapedWithCounts(policy, escapedInput, counts, escapeDepth)
+	return value, encodedCount + plainCount + escapedCount
+}
+
+func (s *Scanner) redactEscapedWithCounts(policy scanPolicy, value string, counts map[string]int, depth int) (string, int) {
+	if depth >= 3 || len(value) > maxDecodedPayloadBytes || strings.IndexByte(value, '\\') < 0 {
+		return value, 0
+	}
+	decoded, changed := decodeEscapedText(value)
+	if !changed || decoded == value {
+		return value, 0
+	}
+	nested, count := s.redactValueWithCountsDepth(policy, decoded, counts, depth+1)
+	if count == 0 || policy.mode != ModeRedact {
+		return value, count
+	}
+	return encodeEscapedText(nested), count
 }
 
 func (s *Scanner) redactPlainValueWithCounts(policy scanPolicy, value string, counts map[string]int) (string, int) {
@@ -356,6 +398,9 @@ func (s *Scanner) redactBase64WithCounts(policy scanPolicy, value string, counts
 	total := 0
 	for _, match := range matches {
 		start, end := match[0], match[1]
+		if end-start > maxBase64CandidateSize {
+			continue
+		}
 		candidate := value[start:end]
 		decoded, ok := decodeBase64Candidate(candidate)
 		if !ok || len(decoded) == 0 {
@@ -433,8 +478,15 @@ func (s *Scanner) applyRule(policy scanPolicy, value string, rule Rule, counts m
 			continue
 		}
 		if rule.MinEntropy > 0 {
-			if rule.Type == TypeEnvValue && !isHighEntropyValue(secret) {
-				continue
+			if rule.Type == TypeEnvValue {
+				assignment := ""
+				if match[0] >= 0 && match[1] <= len(value) {
+					assignment = value[match[0]:match[1]]
+				}
+				if !isHighEntropyValue(secret) ||
+					isEntropyFalsePositive(secret, envKeyFromAssignment(assignment)) {
+					continue
+				}
 			}
 			if rule.Type != TypeEnvValue && ShannonEntropy(secret) < rule.MinEntropy {
 				continue
@@ -454,6 +506,167 @@ func (s *Scanner) applyRule(policy scanPolicy, value string, rule Rule, counts m
 	out.WriteString(value[last:])
 	counts[rule.Type] += count
 	return out.String(), count
+}
+
+func (s *Scanner) scanRawBytes(policy scanPolicy, body []byte) Result {
+	redacted := body
+	counts := make(map[string]int)
+	for _, rule := range policy.rules {
+		redacted, _ = s.applyRuleBytes(policy, redacted, rule, counts)
+	}
+	redacted, _ = s.applyRuleBytes(policy, redacted, QueryAssignmentRule, counts)
+	redacted, _ = s.applyRuleBytes(policy, redacted, EnvAssignmentRule, counts)
+	findings := orderedFindings(counts)
+	result := Result{Body: body, Findings: findings, Mode: policy.mode}
+	if len(findings) > 0 && policy.mode == ModeRedact {
+		result.Body = redacted
+		result.Modified = !bytes.Equal(body, redacted)
+	}
+	s.emit(policy.mode, findings)
+	return result
+}
+
+func (s *Scanner) applyRuleBytes(policy scanPolicy, value []byte, rule Rule, counts map[string]int) ([]byte, int) {
+	matches := rule.Pattern.FindAllSubmatchIndex(value, -1)
+	if len(matches) == 0 {
+		return value, 0
+	}
+	var out bytes.Buffer
+	out.Grow(len(value))
+	last := 0
+	count := 0
+	for _, match := range matches {
+		start, end := match[0], match[1]
+		if rule.SecretGroup > 0 {
+			group := rule.SecretGroup * 2
+			if group+1 >= len(match) || match[group] < 0 {
+				continue
+			}
+			start, end = match[group], match[group+1]
+		}
+		secret := string(value[start:end])
+		if strings.Contains(secret, redactionPrefix) || isAllowlisted(policy.allow, secret) {
+			continue
+		}
+		if rule.MinEntropy > 0 {
+			if rule.Type == TypeEnvValue {
+				assignment := string(value[match[0]:match[1]])
+				if !isHighEntropyValue(secret) ||
+					isEntropyFalsePositive(secret, envKeyFromAssignment(assignment)) {
+					continue
+				}
+			}
+			if rule.Type != TypeEnvValue && ShannonEntropy(secret) < rule.MinEntropy {
+				continue
+			}
+		}
+		out.Write(value[last:start])
+		out.WriteString(redactionPrefix)
+		out.WriteString(rule.Type)
+		out.WriteByte(']')
+		last = end
+		count++
+	}
+	if count == 0 {
+		return value, 0
+	}
+	out.Write(value[last:])
+	counts[rule.Type] += count
+	return out.Bytes(), count
+}
+
+func envKeyFromAssignment(assignment string) string {
+	key, _, _ := strings.Cut(assignment, "=")
+	key = strings.TrimSpace(key)
+	key = strings.TrimPrefix(key, "export ")
+	key = strings.TrimSpace(key)
+	return key
+}
+
+func decodeEscapedText(value string) (string, bool) {
+	var out strings.Builder
+	out.Grow(len(value))
+	changed := false
+	for i := 0; i < len(value); {
+		if value[i] != '\\' || i+1 >= len(value) {
+			out.WriteByte(value[i])
+			i++
+			continue
+		}
+		switch value[i+1] {
+		case '"', '\\', '/':
+			out.WriteByte(value[i+1])
+			i += 2
+			changed = true
+		case 'b':
+			out.WriteByte('\b')
+			i += 2
+			changed = true
+		case 'f':
+			out.WriteByte('\f')
+			i += 2
+			changed = true
+		case 'n':
+			out.WriteByte('\n')
+			i += 2
+			changed = true
+		case 'r':
+			out.WriteByte('\r')
+			i += 2
+			changed = true
+		case 't':
+			out.WriteByte('\t')
+			i += 2
+			changed = true
+		case 'u':
+			r, consumed, ok := decodeUnicodeEscape(value[i:])
+			if !ok {
+				out.WriteString(value[i : i+2])
+				i += 2
+				continue
+			}
+			out.WriteRune(r)
+			i += consumed
+			changed = true
+		default:
+			out.WriteByte(value[i])
+			i++
+		}
+	}
+	if !changed {
+		return value, false
+	}
+	return out.String(), true
+}
+
+func decodeUnicodeEscape(value string) (rune, int, bool) {
+	if len(value) < 6 {
+		return 0, 0, false
+	}
+	first, err := strconv.ParseUint(value[2:6], 16, 16)
+	if err != nil {
+		return 0, 0, false
+	}
+	r := rune(first)
+	consumed := 6
+	if utf16.IsSurrogate(r) && len(value) >= 12 && value[6:8] == `\u` {
+		second, err := strconv.ParseUint(value[8:12], 16, 16)
+		if err == nil {
+			if decoded := utf16.DecodeRune(r, rune(second)); decoded != '\uFFFD' {
+				r = decoded
+				consumed = 12
+			}
+		}
+	}
+	return r, consumed, true
+}
+
+func encodeEscapedText(value string) string {
+	encoded, err := json.Marshal(value)
+	if err != nil || len(encoded) < 2 {
+		return value
+	}
+	return string(encoded[1 : len(encoded)-1])
 }
 
 // orderedFindings keeps the built-in labels in their stable order, then adds

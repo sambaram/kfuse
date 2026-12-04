@@ -1,12 +1,15 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -222,8 +225,8 @@ func TestConcurrentStoresDoNotLoseUpdates(t *testing.T) {
 	if len(snapshot.ActiveSessions) != stores {
 		t.Fatalf("active sessions = %d, want %d", len(snapshot.ActiveSessions), stores)
 	}
-	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
-		t.Fatalf("lock file was not removed: %v", err)
+	if _, err := os.Stat(path + ".lock"); err != nil {
+		t.Fatalf("advisory lock file missing: %v", err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -297,5 +300,89 @@ func TestResetRemovesFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("state file still exists: %v", err)
+	}
+}
+
+func TestConcurrentProcessesDoNotLoseUpdates(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns helper processes")
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	const (
+		children   = 4
+		iterations = 10
+	)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmds := make([]*exec.Cmd, 0, children)
+	outputs := make([]*bytes.Buffer, 0, children)
+	for i := 0; i < children; i++ {
+		cmd := exec.Command(exe, "-test.run=^TestStateLockHelperProcess$")
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+		cmd.Env = append(os.Environ(),
+			"KFUSE_STATE_LOCK_HELPER=1",
+			"KFUSE_STATE_LOCK_PATH="+path,
+			"KFUSE_STATE_LOCK_ITER="+strconv.Itoa(iterations),
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		cmds = append(cmds, cmd)
+		outputs = append(outputs, &output)
+	}
+	for i, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("helper %d: %v\n%s", i, err, outputs[i].String())
+		}
+	}
+
+	reader, err := New(Options{Path: path, SessionID: "reader"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reader.DailySpent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64(children*iterations) * 0.01
+	if math.Abs(got-want) > 1e-9 {
+		t.Fatalf("daily spend = %.12f, want %.12f", got, want)
+	}
+}
+
+// TestStateLockHelperProcess is the child side of the cross-process stress
+// test. It is a no-op unless the parent sets KFUSE_STATE_LOCK_HELPER=1.
+func TestStateLockHelperProcess(t *testing.T) {
+	if os.Getenv("KFUSE_STATE_LOCK_HELPER") != "1" {
+		return
+	}
+	path := os.Getenv("KFUSE_STATE_LOCK_PATH")
+	if path == "" {
+		t.Fatal("helper state path is missing")
+	}
+	iterations, err := strconv.Atoi(os.Getenv("KFUSE_STATE_LOCK_ITER"))
+	if err != nil || iterations <= 0 {
+		t.Fatalf("invalid helper iterations: %v", err)
+	}
+	store, err := New(Options{
+		Path:      path,
+		LimitUSD:  10,
+		SessionID: "helper-" + strconv.Itoa(os.Getpid()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < iterations; i++ {
+		if _, err := store.AddSpend(0.01); err != nil {
+			t.Fatalf("AddSpend: %v", err)
+		}
 	}
 }

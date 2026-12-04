@@ -8,20 +8,22 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/sambaram/kfuse/internal/config"
 )
 
 const initUsage = `Usage:
-  kfuse init
+  kfuse init [--shell [zsh|bash|fish|powershell]]
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
-port: 8787, loop_threshold: 3, loop_window_sec: 60) if it does not already
-exist, then prints setup snippets for
+port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60)
+if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 
 Flags:
-  -h, --help   show this help
+  --shell [SHELL]  append an automatic claude alias; auto-detects when omitted
+  -h, --help        show this help
 `
 
 const initDefaultBudget = "5.00"
@@ -45,12 +47,18 @@ func initCommand(args []string, stdout, stderr io.Writer) int {
 // initCommandAt is the testable core of initCommand. path is the config file to
 // create when it does not exist.
 func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
+	normalizedArgs, err := normalizeInitArgs(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "kfuse: %v\n", err)
+		return 2
+	}
 	fs := flag.NewFlagSet("kfuse init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprint(stderr, initUsage)
 	}
-	if err := fs.Parse(args); err != nil {
+	shell := fs.String("shell", "", "zsh, bash, fish, powershell, or auto")
+	if err := fs.Parse(normalizedArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -59,6 +67,15 @@ func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "kfuse: init takes no positional arguments")
 		return 2
+	}
+	selectedShell := ""
+	if *shell != "" {
+		var err error
+		selectedShell, err = resolveShell(*shell, runtime.GOOS, os.Getenv("SHELL"), os.Getenv("PSModulePath"))
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: %v\n", err)
+			return 2
+		}
 	}
 
 	created, err := writeDefaultConfig(path)
@@ -81,7 +98,148 @@ func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stdout, "\nStart the proxy in a separate terminal:\n  kfuse serve --port %d\n\n", port)
 	printSetupSnippets(stdout, port, runtime.GOOS)
+	if selectedShell != "" {
+		if err := installShellAlias(selectedShell, stdout); err != nil {
+			fmt.Fprintf(stderr, "kfuse: shell integration: %v\n", err)
+			return 1
+		}
+	}
 	return 0
+}
+
+func normalizeInitArgs(args []string) ([]string, error) {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg != "--shell" && arg != "-shell" {
+			out = append(out, arg)
+			continue
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			out = append(out, "--shell="+args[i+1])
+			i++
+			continue
+		}
+		out = append(out, "--shell=auto")
+	}
+	return out, nil
+}
+
+func resolveShell(requested, goos, shellEnv, psModulePath string) (string, error) {
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	if requested == "" || requested == "auto" {
+		if goos == "windows" {
+			return "powershell", nil
+		}
+		name := strings.ToLower(filepath.Base(shellEnv))
+		switch name {
+		case "zsh", "bash", "fish":
+			return name, nil
+		}
+		if psModulePath != "" {
+			return "powershell", nil
+		}
+		return "bash", nil
+	}
+	if requested == "pwsh" {
+		requested = "powershell"
+	}
+	switch requested {
+	case "zsh", "bash", "fish", "powershell":
+		return requested, nil
+	default:
+		return "", fmt.Errorf("unsupported shell %q; use zsh, bash, fish, or powershell", requested)
+	}
+}
+
+func installShellAlias(shell string, stdout io.Writer) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	profile, block := shellAlias(home, shell, runtime.GOOS, os.Getenv("PSModulePath"))
+	if profile == "" {
+		return fmt.Errorf("unsupported shell %q", shell)
+	}
+	appended, err := appendShellBlock(profile, block)
+	if err != nil {
+		return err
+	}
+	if appended {
+		fmt.Fprintf(stdout, "\nAdded automatic kfuse protection to %s\n", profile)
+	} else {
+		fmt.Fprintf(stdout, "\nAutomatic kfuse protection already exists in %s\n", profile)
+	}
+	fmt.Fprintf(stdout, "%s\n", block)
+	fmt.Fprintf(stdout, "Open a new %s session, then continue using `claude` normally.\n", shell)
+	return nil
+}
+
+func shellAlias(home, shell, goos, psModulePath string) (string, string) {
+	const (
+		startMarker = "# >>> kfuse automatic protection >>>"
+		endMarker   = "# <<< kfuse automatic protection <<<"
+	)
+	var profile, body string
+	switch shell {
+	case "zsh":
+		profile, body = filepath.Join(home, ".zshrc"),
+			"alias claude='kfuse run -- claude'"
+	case "bash":
+		profile, body = filepath.Join(home, ".bashrc"),
+			"alias claude='kfuse run -- claude'"
+	case "fish":
+		profile = filepath.Join(home, ".config", "fish", "config.fish")
+		body = "function claude\n    kfuse run -- (command -s claude) $argv\nend"
+	case "powershell":
+		if goos == "windows" {
+			profileDir := "PowerShell"
+			if strings.Contains(strings.ToLower(psModulePath), `\windowspowershell\`) &&
+				!strings.Contains(strings.ToLower(psModulePath), `\powershell\7\`) {
+				profileDir = "WindowsPowerShell"
+			}
+			profile = filepath.Join(home, "Documents", profileDir, "Microsoft.PowerShell_profile.ps1")
+		} else {
+			profile = filepath.Join(home, ".config", "powershell", "profile.ps1")
+		}
+		body = strings.Join([]string{
+			"$__kfuseClaude = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1",
+			"function global:claude {",
+			"    if (-not $__kfuseClaude) { throw 'Claude Code executable not found' }",
+			"    & kfuse run -- $__kfuseClaude.Source @args",
+			"}",
+		}, "\n")
+	default:
+		return "", ""
+	}
+	return profile, startMarker + "\n" + body + "\n" + endMarker + "\n"
+}
+
+func appendShellBlock(path, block string) (bool, error) {
+	existing, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if strings.Contains(string(existing), block) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
+		if _, err := io.WriteString(f, "\n"); err != nil {
+			return false, err
+		}
+	}
+	if _, err := io.WriteString(f, block); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // writeDefaultConfig creates path with mode 0600 if it does not exist. It
@@ -114,6 +272,10 @@ daily_budget: 0.00
 mode: redact
 port: %d
 
+# Refresh the provider pricing catalog in the background when it is missing
+# or older than 12 hours. Set false in strict air-gapped environments.
+auto_update_pricing: true
+
 # Semantic loop breaker: identical model + last user/tool_result payloads.
 # Set loop_threshold to 0 (or loop_window_sec to 0) to disable detection.
 loop_threshold: 3
@@ -135,6 +297,15 @@ loop_window_sec: 60
 # substring, or a regular expression when prefixed with "re:". Repeat the key
 # as needed.
 # allowlist: AKIAIOSFODNN7EXAMPLE
+
+# Per-model USD per million token overrides. Rates omitted from a model
+# default to zero.
+# model_pricing:
+#   gpt-5.4:
+#     input: 1.25
+#     output: 10.00
+#     cache_read: 0.125
+#     cache_write: 0
 
 # Optional enterprise policy sync and sanitized Slack/Discord alerts.
 # control_plane_url: https://kfuse.example.com

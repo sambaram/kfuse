@@ -63,6 +63,7 @@ compatible gateway.
 
 | Goal | Command |
 | --- | --- |
+| Protect `claude` automatically in your shell profile | `kfuse init --shell` |
 | Use a different session limit | `kfuse run --budget 1.50 -- claude` |
 | Add a persistent daily limit | `kfuse run --daily-budget 10.00 -- claude` |
 | Block instead of redact | `kfuse run --mode block -- claude` |
@@ -70,6 +71,7 @@ compatible gateway.
 | Show today's spend and incidents | `kfuse status` |
 | Open the live monitor | `kfuse watch` |
 | Export a sanitized audit summary | `kfuse audit --since 2026-12-01 --summary` |
+| Refresh provider pricing immediately | `kfuse update-pricing` |
 
 <details>
 <summary><strong>Windows troubleshooting</strong></summary>
@@ -133,11 +135,16 @@ upstream. Detection includes:
 
 - Anthropic, OpenAI, AWS, GitHub, Stripe, and bearer tokens;
 - high-entropy uppercase, lowercase, or mixed-case `.env` assignments;
+- recursively escaped `.env` content inside serialized tool arguments;
 - sensitive URL query values;
 - known credentials wrapped in narrowly decoded base64.
 
 Authentication headers are deliberately not scanned. Gemini's `?key=` value is
 treated as authentication and forwarded unchanged.
+
+Normal 40-character Git commit SHAs and UUIDs are not treated as generic
+high-entropy secrets unless their variable name is credential-like, such as
+`API_KEY`.
 
 ### Budgets and loops
 
@@ -147,6 +154,13 @@ session or daily budget aborts active streams and returns:
 ```json
 {"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}
 ```
+
+Before egress, kfuse also reserves an estimated input cost. If that estimate
+would cross the configured cap, the request is rejected locally with an
+actionable HTTP 429 message instead of contacting the provider.
+
+Provider-reported costs from JSON `cost` / `usage.cost` or
+`X-OpenRouter-Cost` override local token estimates.
 
 Repeated model + last user/tool-result payloads trigger:
 
@@ -189,6 +203,7 @@ budget: 5.00
 daily_budget: 10.00          # 0 disables the cap; spend is still recorded
 mode: redact                 # redact or block
 port: 8787
+auto_update_pricing: true    # false disables the background price refresh
 
 loop_threshold: 3            # 0 disables loop detection
 loop_window_sec: 60
@@ -206,19 +221,41 @@ allowlist:
   - AKIAIOSFODNN7EXAMPLE
   - "re:^sk-ant-fixture-[0-9]+$"
 
+# Optional USD per 1M token overrides or additions. Omitted rates are zero.
+model_pricing:
+  gpt-5.4:
+    input: 1.25
+    output: 10.00
+    cache_read: 0.125
+    cache_write: 0
+
 # Optional enterprise client settings
 # control_plane_url: https://kfuse.example.com
 # team_token: replace-with-team-token
 # slack_webhook_url: https://hooks.slack.com/services/...
 ```
 
+Provider prices are refreshed from the repository's OpenRouter-derived
+`pricing.json` catalog. With `auto_update_pricing: true`, a missing cache or one
+older than 12 hours triggers a detached background fetch (2-second timeout,
+ETag-aware, no telemetry headers) while kfuse continues starting or serving.
+`kfuse update-pricing` performs the refresh immediately. Pricing precedence is
+`model_pricing` in config > downloaded catalog > built-in table > conservative
+fallback. Set `auto_update_pricing: false` for strict air-gapped environments;
+the existing cache and built-in table still work.
+
 The parser supports flat `key: value` lines, full-line `#` comments, optional
-quotes, one indented `custom_upstreams` block, and an indented `allowlist` list.
-Precedence is CLI flags > environment > config file > defaults. Environment
+quotes, one indented `custom_upstreams` block, an indented `allowlist` list, and
+a two-level `model_pricing` block. Precedence is CLI flags > environment > config
+file > defaults. Environment
 overrides are `KFUSE_BUDGET`, `KFUSE_DAILY_BUDGET`, `KFUSE_MODE`, and
 `KFUSE_PORT`; invalid values fail at startup with a clear error.
 
 </details>
+
+Run `kfuse init --shell` to detect `zsh`, `bash`, `fish`, or PowerShell and
+append an idempotent `claude` alias to the corresponding shell profile. You can
+also select it explicitly with `kfuse init --shell zsh`.
 
 ## Team and enterprise
 
@@ -234,9 +271,14 @@ See [docs/enterprise.md](docs/enterprise.md) for setup, policy, API, and reporti
 | `~/.kfuse/latest.log` | Sanitized live alerts |
 | `~/.kfuse/state.json` | Daily/session spend and incident counts |
 | `~/.kfuse/audit.jsonl` | Append-only sanitized audit trail |
+| `~/.kfuse/pricing.json` | Validated provider pricing catalog (mode `0600`) |
+| `~/.kfuse/pricing.json.etag` | ETag validator for conditional refresh |
 
-`kfuse status` and `kfuse watch` are read-only. Audit records use these event
-types: `session_summary`, `budget_trip`, `loop_trip`, `secret_redacted`, and
+`state.json` read-modify-write cycles are serialized across processes with an
+OS advisory lock (`flock` on Unix/macOS, `LockFileEx` on Windows) on
+`state.json.lock`, then published by atomic rename. `kfuse status` and
+`kfuse watch` are read-only. Audit records use these event types:
+`session_summary`, `budget_trip`, `loop_trip`, `secret_redacted`, and
 `secret_blocked`.
 
 ## Limitations
@@ -246,6 +288,8 @@ types: `session_summary`, `budget_trip`, `loop_trip`, `secret_redacted`, and
 - Authentication headers and Gemini's `?key=` are not scanned.
 - Compressed requests are rejected; compressed SSE responses are not inspected.
 - Pricing is an estimate and can undercount unsupported billing modes.
+- Pricing refreshes are best-effort and never block the proxy; a stale cache or
+  the built-in table is used when the network is unavailable.
 - Remote policy and webhooks are best-effort; local enforcement continues when
   they are unavailable.
 

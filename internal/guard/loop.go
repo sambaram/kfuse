@@ -7,6 +7,7 @@ package guard
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,21 @@ const (
 	DefaultThreshold = 3
 	// DefaultWindow is the sliding window over which repeats are counted.
 	DefaultWindow = 60 * time.Second
+	// maxObservations bounds memory even when a broken agent sends requests
+	// continuously inside the configured window.
+	maxObservations = 4096
+)
+
+var (
+	isoTimestampPattern = regexp.MustCompile(
+		`\b\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b`,
+	)
+	uuidPattern = regexp.MustCompile(
+		`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`,
+	)
+	attemptCounterPattern = regexp.MustCompile(
+		`(?i)\b((?:attempt|retry)(?:_?(?:count|number|num))?|tries|turn|iteration|loop)([ \t]*[:=#-]?[ \t]*)\d+\b`,
+	)
 )
 
 // Config configures a Detector. Threshold or Window <= 0 disables detection.
@@ -45,6 +61,8 @@ type Detector struct {
 
 	mu     sync.Mutex
 	events []observation
+	head   int
+	size   int
 	counts map[[32]byte]int
 }
 
@@ -59,10 +77,22 @@ func New(cfg Config) *Detector {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	threshold := cfg.Threshold
+	if threshold > maxObservations {
+		threshold = maxObservations
+	}
+	capacity := threshold*2 + 1
+	if capacity < 64 {
+		capacity = 64
+	}
+	if capacity > maxObservations {
+		capacity = maxObservations
+	}
 	return &Detector{
-		threshold: cfg.Threshold,
+		threshold: threshold,
 		window:    cfg.Window,
 		now:       cfg.Now,
+		events:    make([]observation, capacity),
 		counts:    make(map[[32]byte]int),
 	}
 }
@@ -83,24 +113,48 @@ func (d *Detector) Observe(body []byte) (Signal, bool) {
 	if !ok {
 		return Signal{}, false
 	}
+	content = normalizeVolatileContent(content)
 	sum := sha256.Sum256([]byte(model + "\x00" + content))
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.now()
-	for len(d.events) > 0 && now.Sub(d.events[0].at) > d.window {
-		old := d.events[0]
-		d.events = d.events[1:]
-		d.counts[old.hash]--
-		if d.counts[old.hash] <= 0 {
-			delete(d.counts, old.hash)
-		}
+	for d.size > 0 && now.Sub(d.events[d.head].at) > d.window {
+		d.expireOldest()
+	}
+	if d.size == len(d.events) {
+		d.expireOldest()
 	}
 
 	d.counts[sum]++
-	d.events = append(d.events, observation{hash: sum, at: now})
+	index := (d.head + d.size) % len(d.events)
+	d.events[index] = observation{hash: sum, at: now}
+	d.size++
 	count := d.counts[sum]
 	return Signal{Model: model, Count: count, First: count == d.threshold}, count >= d.threshold
+}
+
+func (d *Detector) expireOldest() {
+	if d.size == 0 {
+		return
+	}
+	old := d.events[d.head]
+	d.events[d.head] = observation{}
+	d.head = (d.head + 1) % len(d.events)
+	d.size--
+	d.counts[old.hash]--
+	if d.counts[old.hash] <= 0 {
+		delete(d.counts, old.hash)
+	}
+}
+
+// normalizeVolatileContent removes retry-specific noise while preserving the
+// conversational content that distinguishes genuinely different requests.
+func normalizeVolatileContent(content string) string {
+	content = isoTimestampPattern.ReplaceAllString(content, "<timestamp>")
+	content = uuidPattern.ReplaceAllString(content, "<uuid>")
+	content = attemptCounterPattern.ReplaceAllString(content, "$1$2<count>")
+	return content
 }
 
 // fingerprint extracts the model and the last user or tool-result content from

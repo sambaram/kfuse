@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 )
@@ -450,6 +451,120 @@ func TestJSONEscapedBearerAndMultilineEnvDumpAreDetected(t *testing.T) {
 	}
 	if len(result.Findings) != 2 {
 		t.Fatalf("findings = %+v, want bearer and env findings", result.Findings)
+	}
+}
+
+func TestRecursiveEscapedToolArgumentsAreDetected(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "vT7qL2mN9xR4cB8kP6wZ1sH5"
+	nestedEnv := "tool output:\nAPP_SECRET=" + secret + "\nstatus=retry"
+	serializedTool, err := json.Marshal(map[string]any{
+		"type": "tool_use",
+		"input": map[string]any{
+			"env": nestedEnv,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": "claude-sonnet",
+		"messages": []any{
+			map[string]any{"role": "user", "content": string(serializedTool)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || !json.Valid(result.Body) {
+		t.Fatalf("redacted nested payload is invalid: %s", result.Body)
+	}
+	if bytes.Contains(result.Body, []byte(secret)) {
+		t.Fatal("secret survived recursive escaped scanning")
+	}
+	if !bytes.Contains(result.Body, []byte("HIGH_ENTROPY_ENV")) {
+		t.Fatalf("missing env marker: %s", result.Body)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvValue {
+		t.Fatalf("findings = %+v", result.Findings)
+	}
+
+	block, err := New(ModeBlock, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockResult, err := block.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockResult.Modified || len(blockResult.Findings) != 1 || blockResult.Findings[0].Type != TypeEnvValue {
+		t.Fatalf("block result = %+v", blockResult)
+	}
+}
+
+func TestHighEntropyGitSHAAndUUIDDoNotTriggerUnlessKeyIsSensitive(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 40)
+	uuid := "123e4567-e89b-12d3-a456-426614174000"
+	content := "GIT_COMMIT_SHA=" + sha + "\n" +
+		"TRACE_ID=" + uuid + "\n" +
+		"API_KEY=" + uuid
+	body := fmt.Appendf(nil, `{"content":%q}`, content)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified {
+		t.Fatal("secret-like API_KEY UUID should be detected")
+	}
+	if !bytes.Contains(result.Body, []byte("GIT_COMMIT_SHA="+sha)) {
+		t.Fatalf("Git SHA was redacted: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("TRACE_ID="+uuid)) {
+		t.Fatalf("UUID trace ID was redacted: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("API_KEY=[KFUSE_REDACTED:"+TypeEnvValue+"]")) {
+		t.Fatalf("secret-like key was not redacted: %s", result.Body)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Count != 1 {
+		t.Fatalf("findings = %+v", result.Findings)
+	}
+}
+
+func TestOversizedPayloadUsesRawByteScanner(t *testing.T) {
+	var warning bytes.Buffer
+	s, err := New(ModeRedact, &warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := append([]byte(`{"content":"`+secret+` `), bytes.Repeat([]byte("a"), maxDecodedPayloadBytes+16)...)
+	body = append(body, []byte(`"}`)...)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) <= maxDecodedPayloadBytes {
+		t.Fatal("test payload did not cross the raw-scan threshold")
+	}
+	if !result.Modified || bytes.Contains(result.Body, []byte(secret)) {
+		t.Fatal("oversized payload secret survived raw scanning")
+	}
+	if !json.Valid(result.Body) {
+		t.Fatal("raw byte redaction produced invalid JSON")
 	}
 }
 

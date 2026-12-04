@@ -3,13 +3,16 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,12 +23,18 @@ import (
 )
 
 const (
-	hardStopJSON     = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
-	loopHardStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
+	hardStopJSON      = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
+	loopHardStopJSON  = `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
+	preflightStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Estimated input cost would exceed the budget. Run 'kfuse status' to inspect spend or restart with a higher --budget"}}`
 
 	budgetRemainingHeader = "X-Kfuse-Budget-Remaining"
 	dailyRemainingHeader  = "X-Kfuse-Daily-Remaining"
+	openRouterCostHeader  = "X-OpenRouter-Cost"
 )
+
+type requestModelKey struct{}
+
+var requestModelPattern = regexp.MustCompile(`"model"[ \t]*:[ \t]*"([^"\\\x00-\x1f]{1,256})"`)
 
 // Recorder receives sanitized proxy events for persistence and audit. The CLI
 // session implements it; a nil recorder disables persistence.
@@ -144,6 +153,17 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 		Transport:     s.transport,
 		ErrorLog:      log.New(s.stderr, "[kfuse proxy] ", 0),
 		ModifyResponse: func(resp *http.Response) error {
+			reportedCost, hasReportedCost := costFromHeader(resp.Header)
+			model := requestModelFromContext(resp.Request)
+			if model == "" && resp.Request != nil {
+				model = modelHintFromPath(route, resp.Request.URL.Path)
+			}
+			if hasReportedCost {
+				if reportedCost > 0 && s.tracker.ChargeUSD(route.Provider, model, reportedCost) {
+					s.reportTrip()
+				}
+				s.reportSoftWarnings()
+			}
 			// Set pre-response values before any streaming body is forwarded.
 			// Non-streaming JSON accounting refreshes them after charging.
 			s.setBudgetHeaders(resp.Header)
@@ -155,19 +175,19 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 				if enc := strings.TrimSpace(resp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
 					return fmt.Errorf("compressed SSE response (%s) cannot be inspected safely", enc)
 				}
-				modelHint := ""
-				if resp.Request != nil {
-					modelHint = modelHintFromPath(route, resp.Request.URL.Path)
+				var parser *budget.StreamParser
+				if !hasReportedCost {
+					parser = budget.NewStreamParserWithModel(route.Provider, s.tracker, model)
 				}
 				resp.Body = &trackedSSEBody{
 					body:    resp.Body,
-					parser:  budget.NewStreamParserWithModel(route.Provider, s.tracker, modelHint),
+					parser:  parser,
 					tracker: s.tracker,
 					server:  s,
 				}
 				return nil
 			}
-			if resp.StatusCode == http.StatusOK && isJSONContentType(contentType) {
+			if resp.StatusCode == http.StatusOK && isJSONContentType(contentType) && !hasReportedCost {
 				return s.trackJSONResponse(route, resp)
 			}
 			return nil
@@ -196,8 +216,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.filterRequest(w, r, route, suffix) {
+	reservation, ok := s.filterRequest(w, r, route, suffix)
+	if !ok {
 		return
+	}
+	if reservation > 0 {
+		defer s.tracker.ReleasePreflight(reservation)
 	}
 	// Scanning happens before forwarding and can overlap a concurrent stream
 	// that trips the breaker. Re-check to keep the admission decision honest.
@@ -220,19 +244,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
-func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Route, upstreamPath string) bool {
+func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Route, upstreamPath string) (float64, bool) {
 	queryFindings, scanMode, ok := s.filterQuery(w, r, route)
 	if !ok {
-		return false
+		return 0, false
 	}
 	findings := queryFindings
 
+	scanBody := shouldScan(r)
 	bodyToForward := []byte(nil)
-	if shouldScan(r) {
+	if scanBody {
 		if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
 			writeError(w, http.StatusUnsupportedMediaType, "kfuse_unsupported_encoding",
 				"compressed request bodies cannot be inspected safely", nil)
-			return false
+			return 0, false
 		}
 
 		originalBody := r.Body
@@ -240,7 +265,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		_ = originalBody.Close()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "kfuse_invalid_request", "could not read request body", nil)
-			return false
+			return 0, false
 		}
 
 		// Semantic loop detection runs before scanning and forwarding. It
@@ -254,7 +279,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 				}
 				s.setBudgetHeaders(w.Header())
 				writeLoopHardStop(w)
-				return false
+				return 0, false
 			}
 		}
 
@@ -263,7 +288,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 			s.incScannerError()
 			writeError(w, http.StatusInternalServerError, "kfuse_scanner_error",
 				"could not inspect outbound request; refusing to forward it", nil)
-			return false
+			return 0, false
 		}
 		scanMode = result.Mode
 		findings = append(findings, result.Findings...)
@@ -282,12 +307,12 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 				"outbound request blocked: detected "+strings.Join(types, ", ")+
 					"; remove the credential or use --mode redact",
 				types)
-			return false
+			return 0, false
 		}
 	}
 
-	if !shouldScan(r) {
-		return true
+	if !scanBody {
+		return 0, true
 	}
 
 	// Streaming Chat Completions responses only carry a usage chunk when the
@@ -305,7 +330,24 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	r.Header.Set("Content-Length", strconv.Itoa(len(bodyToForward)))
 	r.Header.Del("Transfer-Encoding")
 	r.TransferEncoding = nil
-	return true
+
+	model := modelFromRequestBody(bodyToForward)
+	if model == "" {
+		model = modelHintFromPath(route, upstreamPath)
+	}
+	reservation, allowed := s.tracker.PreflightPrice(route.Provider, model, estimateInputTokens(bodyToForward))
+	if !allowed {
+		s.incBudgetRejected()
+		s.reportTrip()
+		s.reportSoftWarnings()
+		s.setBudgetHeaders(w.Header())
+		writePreflightHardStop(w)
+		return 0, false
+	}
+	if model != "" {
+		*r = *r.WithContext(context.WithValue(r.Context(), requestModelKey{}, model))
+	}
+	return reservation, true
 }
 
 func (s *Server) recordSecrets(provider string, findings []scanner.Finding, blocked bool) {
@@ -348,7 +390,7 @@ func (s *Server) reportSoftWarnings() {
 func (s *Server) setBudgetHeaders(header http.Header) {
 	status := s.tracker.BudgetStatus()
 	if status.LimitUSD > 0 {
-		header.Set(budgetRemainingHeader, formatUSD(budget.RemainingUSD(status.LimitUSD, status.SpentUSD)))
+		header.Set(budgetRemainingHeader, formatUSD(budget.RemainingUSD(status.LimitUSD, status.SpentUSD+status.ReservedUSD)))
 	} else {
 		header.Del(budgetRemainingHeader)
 	}
@@ -510,6 +552,43 @@ func modelHintFromPath(route Route, path string) string {
 	return model
 }
 
+func requestModelFromContext(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	model, _ := r.Context().Value(requestModelKey{}).(string)
+	return model
+}
+
+func modelFromRequestBody(body []byte) string {
+	match := requestModelPattern.FindSubmatchIndex(body)
+	if len(match) < 4 || match[2] < 0 || match[3] < 0 {
+		return ""
+	}
+	return string(body[match[2]:match[3]])
+}
+
+func estimateInputTokens(body []byte) int64 {
+	if len(body) == 0 {
+		return 0
+	}
+	// Four bytes per token is the standard approximation used by model APIs.
+	// Round up so tiny requests still reserve a positive input cost.
+	return int64((len(body) + 3) / 4)
+}
+
+func costFromHeader(header http.Header) (float64, bool) {
+	raw := strings.TrimSpace(header.Get(openRouterCostHeader))
+	if raw == "" {
+		return 0, false
+	}
+	cost, err := strconv.ParseFloat(raw, 64)
+	if err != nil || cost < 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return 0, false
+	}
+	return cost, true
+}
+
 // filterQuery scans query values and rewrites only when a credential was
 // found. Gemini authenticates with ?key=..., which is treated exactly like an
 // authentication header: the built-in Gemini route excludes it from scanning
@@ -664,7 +743,10 @@ func (b *trackedSSEBody) Read(p []byte) (int, error) {
 
 	n, err := b.body.Read(p)
 	if n > 0 {
-		tripped := b.parser.Feed(p[:n])
+		tripped := b.tracker.Tripped()
+		if b.parser != nil {
+			tripped = b.parser.Feed(p[:n])
+		}
 		b.server.reportSoftWarnings()
 		if tripped {
 			b.done = true
@@ -715,4 +797,10 @@ func writeLoopHardStop(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = io.WriteString(w, loopHardStopJSON)
+}
+
+func writePreflightHardStop(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, preflightStopJSON)
 }

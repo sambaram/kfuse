@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 )
 
@@ -88,17 +89,21 @@ type DailyMeter interface {
 
 // Tracker is a concurrency-safe cumulative USD counter and circuit breaker.
 type Tracker struct {
-	mu            sync.Mutex
-	limitUSD      float64
-	spentUSD      float64
-	tripped       bool
-	chargedEvents int64
-	dailyMeter    DailyMeter
-	dailyLimitUSD float64
-	tripReason    string
-	lastProvider  Provider
-	lastModel     string
-	lastCostUSD   float64
+	mu             sync.Mutex
+	limitUSD       float64
+	spentUSD       float64
+	reservedUSD    float64
+	tripped        bool
+	chargedEvents  int64
+	dailyMeter     DailyMeter
+	dailyLimitUSD  float64
+	tripReason     string
+	lastProvider   Provider
+	lastModel      string
+	lastCostUSD    float64
+	customPrices   map[string]ModelPrice
+	cachedPrices   map[Provider]map[string]ModelPrice
+	cachedFallback map[Provider]ModelPrice
 
 	sessionWarned bool
 	dailyWarned   bool
@@ -124,6 +129,172 @@ func NewTrackerWithDaily(limitUSD float64, meter DailyMeter, dailyLimitUSD float
 		return nil, fmt.Errorf("daily budget requires persistent daily state")
 	}
 	return &Tracker{limitUSD: limitUSD, dailyMeter: meter, dailyLimitUSD: dailyLimitUSD}, nil
+}
+
+// SetPricingOverrides replaces custom per-model rates loaded from config.
+// Keys are matched case-insensitively against the provider-normalized model ID
+// and the raw model ID. An empty map clears all overrides.
+func (t *Tracker) SetPricingOverrides(overrides map[string]ModelPrice) error {
+	custom := make(map[string]ModelPrice, len(overrides))
+	for model, price := range overrides {
+		key := strings.ToLower(strings.TrimSpace(model))
+		if key == "" {
+			return fmt.Errorf("pricing override model must not be empty")
+		}
+		if _, duplicate := custom[key]; duplicate {
+			return fmt.Errorf("duplicate pricing override %q", key)
+		}
+		if err := validateModelPrice(price); err != nil {
+			return fmt.Errorf("pricing override %q: %w", key, err)
+		}
+		custom[key] = price
+	}
+	t.mu.Lock()
+	t.customPrices = custom
+	t.mu.Unlock()
+	return nil
+}
+
+func validateModelPrice(price ModelPrice) error {
+	for _, value := range []float64{price.Input, price.Output, price.CacheRead, price.CacheWrite} {
+		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("rates must be non-negative finite numbers")
+		}
+	}
+	return nil
+}
+
+// SetPricingCache replaces the downloaded catalog rates. Config
+// model_pricing overrides still win because priceFor consults them first.
+// Empty maps clear the cached catalog and fallbacks.
+func (t *Tracker) SetPricingCache(prices map[Provider]map[string]ModelPrice, fallbacks map[Provider]ModelPrice) error {
+	cached := make(map[Provider]map[string]ModelPrice, len(prices))
+	for provider, models := range prices {
+		if strings.TrimSpace(string(provider)) == "" {
+			return fmt.Errorf("pricing cache provider must not be empty")
+		}
+		clean := make(map[string]ModelPrice, len(models))
+		for model, price := range models {
+			key := strings.ToLower(strings.TrimSpace(model))
+			if key == "" {
+				return fmt.Errorf("pricing cache model under %q must not be empty", provider)
+			}
+			if _, duplicate := clean[key]; duplicate {
+				return fmt.Errorf("duplicate pricing cache model %q under %q", key, provider)
+			}
+			if err := validateModelPrice(price); err != nil {
+				return fmt.Errorf("pricing cache %s/%s: %w", provider, key, err)
+			}
+			clean[key] = price
+		}
+		if len(clean) > 0 {
+			cached[provider] = clean
+		}
+	}
+	cachedFallback := make(map[Provider]ModelPrice, len(fallbacks))
+	for provider, price := range fallbacks {
+		if strings.TrimSpace(string(provider)) == "" {
+			return fmt.Errorf("pricing cache fallback provider must not be empty")
+		}
+		if err := validateModelPrice(price); err != nil {
+			return fmt.Errorf("pricing cache fallback %s: %w", provider, err)
+		}
+		cachedFallback[provider] = price
+	}
+
+	t.mu.Lock()
+	t.cachedPrices = cached
+	t.cachedFallback = cachedFallback
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
+	normalized := normalizeModel(provider, model)
+	raw := strings.ToLower(strings.TrimSpace(model))
+
+	t.mu.Lock()
+	custom := t.customPrices
+	cached := t.cachedPrices
+	cachedFallback := t.cachedFallback
+	t.mu.Unlock()
+
+	if price, ok := lookupPricing(custom, normalized, raw); ok {
+		return price, true
+	}
+	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {
+		return price, true
+	}
+	builtin, exact := PriceFor(provider, model)
+	if exact {
+		return builtin, true
+	}
+	if price, ok := cachedFallback[provider]; ok {
+		return price, false
+	}
+	return builtin, false
+}
+
+func lookupCachedPricing(prices map[Provider]map[string]ModelPrice, provider Provider, normalized, raw string) (ModelPrice, bool) {
+	if len(prices) == 0 {
+		return ModelPrice{}, false
+	}
+	if price, ok := lookupPricing(prices[provider], normalized, raw); ok {
+		return price, true
+	}
+	// OpenRouter and custom gateways may proxy any supported vendor. Their
+	// model IDs are vendor-stripped during normalization, so search the
+	// provider catalogs as a fallback.
+	if provider == ProviderOpenRouter || provider == ProviderCustom {
+		for _, candidate := range []Provider{
+			ProviderAnthropic, ProviderOpenAI, ProviderGemini, ProviderGrok,
+		} {
+			if candidate == provider {
+				continue
+			}
+			if price, ok := lookupPricing(prices[candidate], normalized, raw); ok {
+				return price, true
+			}
+		}
+	}
+	return ModelPrice{}, false
+}
+
+func lookupPricing(prices map[string]ModelPrice, keys ...string) (ModelPrice, bool) {
+	if len(prices) == 0 {
+		return ModelPrice{}, false
+	}
+	seen := make(map[string]struct{}, len(keys)*2)
+	for _, key := range keys {
+		for _, candidate := range pricingKeyVariants(key) {
+			if candidate == "" {
+				continue
+			}
+			if _, duplicate := seen[candidate]; duplicate {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			if price, ok := prices[candidate]; ok {
+				return price, true
+			}
+		}
+	}
+	return ModelPrice{}, false
+}
+
+func pricingKeyVariants(key string) []string {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		return nil
+	}
+	variants := []string{key}
+	if strings.Contains(key, ".") {
+		variants = append(variants, strings.ReplaceAll(key, ".", "-"))
+	}
+	if strings.Contains(key, "-") {
+		variants = append(variants, strings.ReplaceAll(key, "-", "."))
+	}
+	return variants
 }
 
 // SetDailyLimit replaces the persistent daily cap at runtime, as directed by
@@ -170,6 +341,84 @@ func (t *Tracker) AllowRequest() bool {
 		return false
 	}
 	return true
+}
+
+// PreflightPrice estimates the input-only cost for a request and reserves it
+// against the active session cap. The reservation is included in concurrent
+// admission checks and is reduced as actual response cost is charged. Callers
+// must call ReleasePreflight with the returned amount once the request ends.
+//
+// A daily cap is also checked against persisted state. The returned false
+// value means the request must not be sent upstream.
+func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens int64) (float64, bool) {
+	if inputTokens <= 0 {
+		return 0, !t.Tripped()
+	}
+	price, _ := t.priceFor(provider, model)
+	cost := float64(inputTokens) * price.Input / tokensPerMillion
+	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return 0, !t.Tripped()
+	}
+
+	t.mu.Lock()
+	if t.tripped {
+		t.mu.Unlock()
+		return 0, false
+	}
+	projected := t.spentUSD + t.reservedUSD + cost
+	if projected > t.limitUSD+1e-12 {
+		t.tripped = true
+		if t.tripReason == "" {
+			t.tripReason = "session_budget"
+		}
+		t.mu.Unlock()
+		return 0, false
+	}
+	meter, dailyLimit := t.dailyMeter, t.dailyLimitUSD
+	t.mu.Unlock()
+
+	if meter != nil && dailyLimit > 0 {
+		spent, err := meter.DailySpent()
+		if err != nil {
+			t.trip("state_error")
+			return 0, false
+		}
+		t.observeDailySpend(spent)
+		if spent+cost > dailyLimit+1e-12 {
+			t.trip("daily_budget")
+			return 0, false
+		}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tripped {
+		return 0, false
+	}
+	if t.spentUSD+t.reservedUSD+cost > t.limitUSD+1e-12 {
+		t.tripped = true
+		if t.tripReason == "" {
+			t.tripReason = "session_budget"
+		}
+		return 0, false
+	}
+	t.reservedUSD += cost
+	return cost, true
+}
+
+// ReleasePreflight returns an unused input-cost reservation. Some or all of
+// it may already have been consumed by actual response charges.
+func (t *Tracker) ReleasePreflight(reservedCost float64) {
+	if reservedCost <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if reservedCost >= t.reservedUSD {
+		t.reservedUSD = 0
+		return
+	}
+	t.reservedUSD -= reservedCost
 }
 
 // observeDailySpend records or re-arms the daily 80% warning. Re-arming when
@@ -253,7 +502,7 @@ func (t *Tracker) Charge(provider Provider, model string, usage Usage) bool {
 		return t.Tripped()
 	}
 
-	price, _ := PriceFor(provider, model)
+	price, _ := t.priceFor(provider, model)
 	cost := (float64(usage.Input)*price.Input +
 		float64(usage.Output)*price.Output +
 		float64(usage.CacheWrite)*price.CacheWrite +
@@ -301,6 +550,13 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	}
 
 	t.spentUSD += cost
+	if t.reservedUSD > 0 {
+		consumed := cost
+		if consumed > t.reservedUSD {
+			consumed = t.reservedUSD
+		}
+		t.reservedUSD -= consumed
+	}
 	t.chargedEvents++
 	t.lastProvider = provider
 	t.lastModel = model
@@ -358,6 +614,7 @@ func (t *Tracker) ChargeJSONResponseWithModel(provider Provider, modelHint strin
 type BudgetStatus struct {
 	LimitUSD      float64
 	SpentUSD      float64
+	ReservedUSD   float64
 	DailyLimitUSD float64
 	DailySpentUSD float64
 	DailyError    string
@@ -370,6 +627,7 @@ func (t *Tracker) BudgetStatus() BudgetStatus {
 	status := BudgetStatus{
 		LimitUSD:      t.limitUSD,
 		SpentUSD:      t.spentUSD,
+		ReservedUSD:   t.reservedUSD,
 		DailyLimitUSD: t.dailyLimitUSD,
 	}
 	meter := t.dailyMeter
@@ -504,6 +762,7 @@ func (p *StreamParser) processLine(line []byte) bool {
 	needsModel := p.model == ""
 	if !bytes.Contains(data, []byte(`"usage"`)) &&
 		!bytes.Contains(data, []byte(`"usageMetadata"`)) &&
+		!bytes.Contains(data, []byte(`"cost"`)) &&
 		!bytes.Contains(data, []byte(`"message_start"`)) &&
 		!bytes.Contains(data, []byte(`"response.completed"`)) &&
 		!(needsModel && (bytes.Contains(data, []byte(`"model"`)) ||
@@ -597,11 +856,13 @@ func (p *StreamParser) processLine(line []byte) bool {
 		return false
 	}
 
-	if usage == nil {
-		return false
+	reportedCost, hasReportedCost := validReportedCost(event.Cost)
+	if usage != nil {
+		if nestedCost, ok := usage.reportedCost(); ok {
+			reportedCost, hasReportedCost = nestedCost, true
+		}
 	}
-	if reportedCost, ok := usage.reportedCost(); ok &&
-		(p.provider == ProviderOpenRouter || p.provider == ProviderCustom) {
+	if hasReportedCost {
 		p.sawReportedCost = true
 		delta := reportedCost - p.reportedCostHigh
 		if delta < 0 {
@@ -624,6 +885,9 @@ func (p *StreamParser) processLine(line []byte) bool {
 		// token estimates for the same stream.
 		return p.tracker.Tripped()
 	}
+	if usage == nil {
+		return false
+	}
 	normalized, ok := normalizeUsage(p.provider, usage)
 	if !ok {
 		return false
@@ -645,6 +909,7 @@ type sseEvent struct {
 	Type          string       `json:"type"`
 	Model         string       `json:"model"`
 	ModelVersion  string       `json:"modelVersion"`
+	Cost          *float64     `json:"cost"`
 	Usage         *usageFields `json:"usage"`
 	UsageMetadata *usageFields `json:"usageMetadata"`
 	Message       *sseMessage  `json:"message"`
@@ -693,7 +958,14 @@ func (u *usageFields) reportedCost() (float64, bool) {
 	if u == nil || u.Cost == nil {
 		return 0, false
 	}
-	cost := *u.Cost
+	return validReportedCost(u.Cost)
+}
+
+func validReportedCost(raw *float64) (float64, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	cost := *raw
 	if cost < 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
 		return 0, false
 	}
@@ -785,6 +1057,7 @@ func parseJSONUsage(provider Provider, body []byte) (Usage, string, *float64, bo
 	var payload struct {
 		Model         string       `json:"model"`
 		ModelVersion  string       `json:"modelVersion"`
+		Cost          *float64     `json:"cost"`
 		Usage         *usageFields `json:"usage"`
 		UsageMetadata *usageFields `json:"usageMetadata"`
 	}
@@ -795,6 +1068,9 @@ func parseJSONUsage(provider Provider, body []byte) (Usage, string, *float64, bo
 	if model == "" {
 		model = payload.ModelVersion
 	}
+	if cost, ok := validReportedCost(payload.Cost); ok {
+		return Usage{}, model, &cost, true
+	}
 	raw := payload.Usage
 	if provider == ProviderGemini || raw == nil {
 		if payload.UsageMetadata != nil {
@@ -804,10 +1080,8 @@ func parseJSONUsage(provider Provider, body []byte) (Usage, string, *float64, bo
 	if raw == nil {
 		return Usage{}, "", nil, false
 	}
-	if provider == ProviderOpenRouter || provider == ProviderCustom {
-		if cost, ok := raw.reportedCost(); ok {
-			return Usage{}, model, &cost, true
-		}
+	if cost, ok := raw.reportedCost(); ok {
+		return Usage{}, model, &cost, true
 	}
 	normalized, ok := normalizeUsage(provider, raw)
 	if !ok {

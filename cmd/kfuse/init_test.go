@@ -24,6 +24,9 @@ func TestInitCreatesConfigWithDefaults(t *testing.T) {
 	if cfg.BudgetUSD != 5.00 || cfg.Mode != "redact" || cfg.Port != 8787 {
 		t.Fatalf("cfg = %+v, want budget 5.00 / mode redact / port 8787", cfg)
 	}
+	if !cfg.AutoUpdatePricing {
+		t.Fatal("created config must enable auto_update_pricing")
+	}
 
 	out := stdout.String()
 	for _, want := range []string{
@@ -113,5 +116,90 @@ func TestInitRejectsArguments(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("config was created despite invalid arguments")
+	}
+}
+
+func TestResolveAndRenderShellAliases(t *testing.T) {
+	tests := []struct {
+		shell    string
+		goos     string
+		shellEnv string
+		psPath   string
+		want     string
+	}{
+		{"auto", "linux", "/bin/zsh", "", "zsh"},
+		{"auto", "linux", "/bin/bash", "", "bash"},
+		{"auto", "linux", "/usr/bin/fish", "", "fish"},
+		{"auto", "windows", "", "", "powershell"},
+		{"pwsh", "linux", "/bin/bash", "", "powershell"},
+	}
+	for _, test := range tests {
+		got, err := resolveShell(test.shell, test.goos, test.shellEnv, test.psPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != test.want {
+			t.Fatalf("resolveShell(%q) = %q, want %q", test.shell, got, test.want)
+		}
+	}
+	if _, err := resolveShell("tcsh", "linux", "", ""); err == nil {
+		t.Fatal("unsupported shell was accepted")
+	}
+
+	home := t.TempDir()
+	for _, shell := range []string{"zsh", "bash", "fish", "powershell"} {
+		profile, block := shellAlias(home, shell, "linux", "")
+		if profile == "" || !strings.Contains(block, "kfuse run --") {
+			t.Fatalf("%s alias = %q / %q", shell, profile, block)
+		}
+		if shell == "fish" && !strings.Contains(block, "command -s claude") {
+			t.Fatalf("fish alias does not bypass its own function: %s", block)
+		}
+		if shell == "powershell" && !strings.Contains(block, "function global:claude") {
+			t.Fatalf("PowerShell alias is not a function: %s", block)
+		}
+	}
+}
+
+func TestInitShellAppendsAliasIdempotently(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("SHELL", "/bin/zsh")
+	configPath := filepath.Join(home, ".kfuse", "config.yaml")
+
+	for i := 0; i < 2; i++ {
+		var stdout, stderr bytes.Buffer
+		if code := initCommandAt(configPath, []string{"--shell", "zsh"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init shell = %d: %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "alias claude='kfuse run -- claude'") {
+			t.Fatalf("init shell did not print the alias:\n%s", stdout.String())
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".zshrc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := "alias claude='kfuse run -- claude'"
+	if strings.Count(string(data), alias) != 1 {
+		t.Fatalf("alias was not appended exactly once:\n%s", data)
+	}
+}
+
+func TestNormalizeInitShellArguments(t *testing.T) {
+	got, err := normalizeInitArgs([]string{"--shell", "fish"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "--shell=fish" {
+		t.Fatalf("normalized args = %v", got)
+	}
+	got, err = normalizeInitArgs([]string{"--shell"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "--shell=auto" {
+		t.Fatalf("normalized auto args = %v", got)
 	}
 }

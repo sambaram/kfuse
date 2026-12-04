@@ -2,14 +2,67 @@ package cli
 
 import (
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/audit"
+	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/pricing"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
 )
+
+func TestConfigurePricingDisabledSkipsBackgroundFetch(t *testing.T) {
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{live: io.Discard, tracker: tracker}
+	sess.configurePricing(sessionConfig{
+		PricingCachePath:  filepath.Join(t.TempDir(), "pricing.json"),
+		PricingURL:        server.URL,
+		PricingClient:     server.Client(),
+		AutoUpdatePricing: false,
+	})
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("auto_update_pricing=false still made %d request(s)", got)
+	}
+}
+
+func TestApplyPricingCatalogSetsTrackerRates(t *testing.T) {
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{tracker: tracker}
+	if err := sess.applyPricingCatalog(pricing.Catalog{
+		Version: pricing.Version,
+		Providers: map[string]map[string]pricing.Rate{
+			"openai": {"gpt-test": {Input: 2, Output: 4}},
+		},
+		Fallbacks: map[string]pricing.Rate{
+			"gemini": {Input: 3, Output: 6},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tracker.Charge(budget.ProviderOpenAI, "gpt-test", budget.Usage{Input: 1_000_000})
+	tracker.Charge(budget.ProviderGemini, "unknown-model", budget.Usage{Input: 1_000_000})
+	if got := tracker.Snapshot().SpentUSD; got != 5 {
+		t.Fatalf("converted catalog spend = %v, want 5", got)
+	}
+}
 
 func TestRecordSecretsCountsOccurrencesInStateAndAudit(t *testing.T) {
 	dir := t.TempDir()

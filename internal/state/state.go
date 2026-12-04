@@ -1,8 +1,8 @@
 // Package state persists kfuse's per-day spend and sanitized finding counters
-// in ~/.kfuse/state.json. Writes are guarded by a portable lock file and
-// published with an atomic temp-file rename so concurrent kfuse processes
-// cannot corrupt the file or lose updates. Request bodies and secret values
-// never enter this package.
+// in ~/.kfuse/state.json. Writes are guarded by an OS advisory lock on
+// state.json.lock and published with an atomic temp-file rename so concurrent
+// kfuse processes cannot corrupt the file or lose updates. Request bodies and
+// secret values never enter this package.
 package state
 
 import (
@@ -30,8 +30,6 @@ const (
 	maxSessionAge = 24 * time.Hour
 	// lockWait bounds contention between kfuse processes.
 	lockWait = 2 * time.Second
-	// lockStale recovers a lock left behind by a killed process.
-	lockStale = 30 * time.Second
 
 	dirPerm  = 0o700
 	filePerm = 0o600
@@ -460,27 +458,16 @@ func (s *Store) withFileLock(fn func() error) error {
 	}
 	_ = os.Chmod(dir, dirPerm)
 	lockPath := s.path + ".lock"
-	deadline := time.Now().Add(lockWait)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, filePerm)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d %s\n", os.Getpid(), s.id)
-			_ = f.Close()
-			defer func() { _ = os.Remove(lockPath) }()
-			return fn()
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("acquire state lock %s: %w", lockPath, err)
-		}
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > lockStale {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for state lock %s", lockPath)
-		}
-		time.Sleep(2 * time.Millisecond)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, filePerm)
+	if err != nil {
+		return fmt.Errorf("open state lock %s: %w", lockPath, err)
 	}
+	defer f.Close()
+	if err := lockFile(f, time.Now().Add(lockWait)); err != nil {
+		return fmt.Errorf("acquire state lock %s: %w", lockPath, err)
+	}
+	defer func() { _ = unlockFile(f) }()
+	return fn()
 }
 
 // Reset removes the state file and lock file. It is intended for tests and

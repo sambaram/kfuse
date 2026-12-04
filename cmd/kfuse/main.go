@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cli"
 	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/scanner"
@@ -24,15 +25,17 @@ const topUsage = `kfuse - a local safety fuse for AI coding agents
 Usage:
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block]
-  kfuse init
+  kfuse init [--shell [zsh|bash|fish|powershell]]
   kfuse status
   kfuse watch
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
+  kfuse update-pricing
   kfuse version
   kfuse help
 
 Examples:
   kfuse run --budget 2.00 -- claude
+  kfuse init --shell
   kfuse serve --port 8787 --daily-budget 10.00
   kfuse status
   kfuse watch
@@ -55,6 +58,7 @@ Optional config (~/.kfuse/config.yaml):
   daily_budget: 0.00               # 0 disables the persistent daily cap
   mode: redact
   port: 8787
+  auto_update_pricing: true        # background refresh every 12h; false=offline
   loop_threshold: 3                # identical payloads before a loop hard stop
   loop_window_sec: 60              # sliding window; 0 disables loop detection
   gemini_upstream: https://generativelanguage.googleapis.com
@@ -74,6 +78,7 @@ Local state and audit:
   ~/.kfuse/latest.log   sanitized live alerts
   ~/.kfuse/state.json   daily/session spend and finding counts
   ~/.kfuse/audit.jsonl  sanitized JSONL audit trail
+  ~/.kfuse/pricing.json provider pricing cache (auto-updated every 12h)
 `
 
 const runUsage = `Usage:
@@ -141,6 +146,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return watchCommand(args[1:], stdout, stderr)
 	case "audit":
 		return auditCommand(args[1:], stdout, stderr)
+	case "update-pricing":
+		return updatePricingCommand(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "kfuse: unknown command %q\n\n", args[0])
 		fmt.Fprint(stderr, topUsage)
@@ -217,6 +224,8 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		GrokUpstream:       cfg.GrokUpstream,
 		CustomUpstreams:    cfg.CustomUpstreams,
 		Allowlist:          cfg.Allowlist,
+		ModelPricing:       budgetPricingOverrides(cfg.ModelPricing),
+		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
 		ControlPlaneURL:    cfg.ControlPlaneURL,
@@ -232,6 +241,24 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return summary.ExitCode
+}
+
+// budgetPricingOverrides converts config rates into the budget package's
+// per-model price shape.
+func budgetPricingOverrides(src map[string]config.ModelPricing) map[string]budget.ModelPrice {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]budget.ModelPrice, len(src))
+	for model, price := range src {
+		out[model] = budget.ModelPrice{
+			Input:      price.Input,
+			Output:     price.Output,
+			CacheRead:  price.CacheRead,
+			CacheWrite: price.CacheWrite,
+		}
+	}
+	return out
 }
 
 func serveCommand(args []string, stdout, stderr io.Writer) int {
@@ -303,6 +330,8 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		GrokUpstream:       cfg.GrokUpstream,
 		CustomUpstreams:    cfg.CustomUpstreams,
 		Allowlist:          cfg.Allowlist,
+		ModelPricing:       budgetPricingOverrides(cfg.ModelPricing),
+		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
 		ControlPlaneURL:    cfg.ControlPlaneURL,

@@ -75,6 +75,20 @@ type Config struct {
 	// that suppress false-positive credential matches. The scanner always
 	// applies its built-in documentation-example allowlist in addition.
 	Allowlist []string
+	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
+	ModelPricing map[string]ModelPricing
+	// AutoUpdatePricing enables a best-effort background refresh of the local
+	// pricing catalog when it is missing or older than 12 hours. Set false in
+	// air-gapped environments; the existing cache is still used.
+	AutoUpdatePricing bool
+}
+
+// ModelPricing is a user-supplied USD per million token rate set.
+type ModelPricing struct {
+	Input      float64
+	Output     float64
+	CacheRead  float64
+	CacheWrite float64
 }
 
 // Default returns the built-in configuration.
@@ -91,6 +105,7 @@ func Default() Config {
 		GrokUpstream:       DefaultGrok,
 		LoopThreshold:      DefaultLoopThreshold,
 		LoopWindowSec:      DefaultLoopWindowSec,
+		AutoUpdatePricing:  true,
 	}
 }
 
@@ -184,12 +199,119 @@ func LoadFile(path string) (Config, error) {
 	lineNo := 0
 	inAllowlist := false
 	inCustomUpstreams := false
+	inModelPricing := false
+	pricingModel := ""
+	pricingModelIndent := 0
+	pricingRates := ModelPricing{}
+	pricingRatesSeen := 0
+	pricingSeenRates := make(map[string]bool)
+	pricingModels := make(map[string]struct{})
+
+	// finishPricingModel stores the model currently being parsed. The block
+	// itself stays open so another model can follow at the same indentation.
+	finishPricingModel := func() error {
+		if pricingModel == "" {
+			return nil
+		}
+		if pricingRatesSeen == 0 {
+			return fmt.Errorf("model_pricing model %q must define input, output, cache_read, or cache_write", pricingModel)
+		}
+		if cfg.ModelPricing == nil {
+			cfg.ModelPricing = make(map[string]ModelPricing)
+		}
+		cfg.ModelPricing[pricingModel] = pricingRates
+		pricingModel = ""
+		pricingRates = ModelPricing{}
+		pricingRatesSeen = 0
+		pricingSeenRates = make(map[string]bool)
+		return nil
+	}
+	closePricingBlock := func() error {
+		if !inModelPricing {
+			return nil
+		}
+		if err := finishPricingModel(); err != nil {
+			return err
+		}
+		inModelPricing = false
+		return nil
+	}
+
 	for sc.Scan() {
 		lineNo++
 		rawLine := sc.Text()
 		line := strings.TrimSpace(rawLine)
 		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
 		if line == "" || strings.HasPrefix(line, "#") || line == "---" {
+			continue
+		}
+
+		// A non-indented line ends the model_pricing block.
+		if inModelPricing && indent == 0 {
+			if err := closePricingBlock(); err != nil {
+				return cfg, fmt.Errorf("%s: %w", path, err)
+			}
+		}
+
+		// model_pricing uses two levels: an indented model ID ending in ":"
+		// followed by more-indented rate lines.
+		if inModelPricing {
+			if pricingModel == "" || indent <= pricingModelIndent {
+				if err := finishPricingModel(); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				header := stripComment(line)
+				if !strings.HasSuffix(header, ":") {
+					return cfg, fmt.Errorf("%s:%d: model_pricing entries must end with ':'", path, lineNo)
+				}
+				name, err := unquote(strings.TrimSpace(strings.TrimSuffix(header, ":")))
+				if err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				if name == "" {
+					return cfg, fmt.Errorf("%s:%d: model_pricing model ID must not be empty", path, lineNo)
+				}
+				if _, duplicate := pricingModels[name]; duplicate {
+					return cfg, fmt.Errorf("%s:%d: duplicate model_pricing model %q", path, lineNo, name)
+				}
+				pricingModels[name] = struct{}{}
+				pricingModel = name
+				pricingModelIndent = indent
+				continue
+			}
+
+			rateKey, rawRate, ok := strings.Cut(line, ":")
+			if !ok {
+				return cfg, fmt.Errorf("%s:%d: expected <rate>: <number> under model %q", path, lineNo, pricingModel)
+			}
+			rateKey = strings.ToLower(strings.TrimSpace(rateKey))
+			if !isPricingRate(rateKey) {
+				// Unknown rate keys are ignored for forward compatibility.
+				continue
+			}
+			if pricingSeenRates[rateKey] {
+				return cfg, fmt.Errorf("%s:%d: duplicate %s rate under model %q", path, lineNo, rateKey, pricingModel)
+			}
+			rawRate, err := unquote(stripComment(strings.TrimSpace(rawRate)))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			}
+			value, err := strconv.ParseFloat(rawRate, 64)
+			if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+				return cfg, fmt.Errorf("%s:%d: model_pricing %s rate must be a non-negative number", path, lineNo, rateKey)
+			}
+			switch rateKey {
+			case "input":
+				pricingRates.Input = value
+			case "output":
+				pricingRates.Output = value
+			case "cache_read":
+				pricingRates.CacheRead = value
+			case "cache_write":
+				pricingRates.CacheWrite = value
+			}
+			pricingSeenRates[rateKey] = true
+			pricingRatesSeen++
 			continue
 		}
 
@@ -329,6 +451,22 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: custom_upstreams must be an indented mapping block", path, lineNo)
 			}
 			inCustomUpstreams = true
+		case "model_pricing":
+			if raw != "" {
+				return cfg, fmt.Errorf("%s:%d: model_pricing must be an indented mapping block", path, lineNo)
+			}
+			inModelPricing = true
+			pricingModel = ""
+			pricingModelIndent = 0
+			pricingRates = ModelPricing{}
+			pricingRatesSeen = 0
+			pricingSeenRates = make(map[string]bool)
+		case "auto_update_pricing":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: auto_update_pricing must be true or false", path, lineNo)
+			}
+			cfg.AutoUpdatePricing = value
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.
@@ -347,10 +485,22 @@ func LoadFile(path string) (Config, error) {
 	if err := sc.Err(); err != nil {
 		return cfg, fmt.Errorf("read config %s: %w", path, err)
 	}
+	if err := closePricingBlock(); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
 	if (cfg.ControlPlaneURL == "") != (cfg.TeamToken == "") {
 		return cfg, fmt.Errorf("%s: control_plane_url and team_token must be set together", path)
 	}
 	return cfg, nil
+}
+
+func isPricingRate(key string) bool {
+	switch key {
+	case "input", "output", "cache_read", "cache_write":
+		return true
+	default:
+		return false
+	}
 }
 
 var customRouteNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)

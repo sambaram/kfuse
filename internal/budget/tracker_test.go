@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -552,6 +553,35 @@ func TestOpenRouterJSONReportedCost(t *testing.T) {
 	}
 }
 
+func TestTopLevelReportedCostWinsForAnyProvider(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"model":"gpt-5.4","cost":0.0075,"usage":{"prompt_tokens":1000000,"completion_tokens":1000000}}`)
+	if tracker.ChargeJSONResponse(ProviderOpenAI, body) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-0.0075) > epsilon {
+		t.Fatalf("spent = %v, want reported cost 0.0075", got)
+	}
+}
+
+func TestStreamTopLevelReportedCostSkipsTokenEstimate(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser := NewStreamParser(ProviderOpenAI, tracker)
+	stream := `data: {"model":"gpt-5.4","cost":0.01}` + "\n\n"
+	if parser.Feed([]byte(stream)) {
+		t.Fatal("reported cost stream tripped on fallback token pricing")
+	}
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-0.01) > epsilon {
+		t.Fatalf("spent = %v, want 0.01", got)
+	}
+}
+
 func TestCustomProviderAutoDetectsUsageShapes(t *testing.T) {
 	tests := []struct {
 		name string
@@ -687,6 +717,326 @@ func TestDailySoftWarningFromAdmission(t *testing.T) {
 	}
 	if math.Abs(warnings[0].RemainingUSD-0.15) > epsilon {
 		t.Fatalf("remaining = %v", warnings[0].RemainingUSD)
+	}
+}
+
+func TestCustomPricingOverridesKnownAndUnknownModels(t *testing.T) {
+	tracker, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"my-model": {Input: 1, Output: 2, CacheRead: 0.5, CacheWrite: 3},
+		"gpt-4o":   {Input: 2, Output: 4},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown model with a full custom rate set.
+	tracker.Charge(ProviderOpenAI, "my-model", Usage{
+		Input: 1_000_000, Output: 1_000_000, CacheRead: 1_000_000, CacheWrite: 1_000_000,
+	})
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-6.5) > epsilon {
+		t.Fatalf("custom model spend = %v, want 6.5", got)
+	}
+
+	// Override of a built-in model.
+	known, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := known.SetPricingOverrides(map[string]ModelPrice{"gpt-4o": {Input: 2, Output: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	known.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 1_000_000})
+	if got := known.Snapshot().SpentUSD; math.Abs(got-2) > epsilon {
+		t.Fatalf("overridden model spend = %v, want 2", got)
+	}
+
+	// A bare override key matches an OpenRouter vendor-prefixed model ID.
+	routed, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := routed.SetPricingOverrides(map[string]ModelPrice{"gpt-4o": {Input: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	routed.Charge(ProviderOpenRouter, "openai/gpt-4o", Usage{Input: 1_000_000})
+	if got := routed.Snapshot().SpentUSD; math.Abs(got-7) > epsilon {
+		t.Fatalf("vendor-prefixed override spend = %v, want 7", got)
+	}
+}
+
+func TestCachedPricingOverridesBuiltInsAndRespectsConfig(t *testing.T) {
+	tracker, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingCache(map[Provider]map[string]ModelPrice{
+		ProviderAnthropic: {
+			"claude-opus-5-5": {Input: 1, Output: 2, CacheRead: 0.5, CacheWrite: 3},
+		},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tracker.Charge(ProviderAnthropic, "claude-opus-5-5", Usage{
+		Input: 1_000_000, Output: 1_000_000, CacheRead: 1_000_000, CacheWrite: 1_000_000,
+	})
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-6.5) > epsilon {
+		t.Fatalf("cached catalog spend = %v, want 6.5", got)
+	}
+
+	overridden, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := overridden.SetPricingCache(map[Provider]map[string]ModelPrice{
+		ProviderAnthropic: {"claude-opus-5-5": {Input: 1}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := overridden.SetPricingOverrides(map[string]ModelPrice{
+		"claude-opus-5-5": {Input: 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	overridden.Charge(ProviderAnthropic, "claude-opus-5-5", Usage{Input: 1_000_000})
+	if got := overridden.Snapshot().SpentUSD; math.Abs(got-10) > epsilon {
+		t.Fatalf("config override did not win: spend = %v, want 10", got)
+	}
+}
+
+func TestCachedPricingSupportsVariantsFallbacksAndValidation(t *testing.T) {
+	crossProvider, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := crossProvider.SetPricingCache(map[Provider]map[string]ModelPrice{
+		ProviderOpenAI: {"gpt-4o": {Input: 1}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// OpenRouter/custom routes may proxy a vendor model; use the provider maps.
+	crossProvider.Charge(ProviderOpenRouter, "openai/gpt-4o", Usage{Input: 1_000_000})
+	if got := crossProvider.Snapshot().SpentUSD; math.Abs(got-1) > epsilon {
+		t.Fatalf("cross-provider catalog spend = %v, want 1", got)
+	}
+
+	anthropic, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := anthropic.SetPricingCache(map[Provider]map[string]ModelPrice{
+		ProviderAnthropic: {"claude-3-5-sonnet": {Input: 9}},
+	}, map[Provider]ModelPrice{
+		ProviderAnthropic: {Input: 7, Output: 8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Direct Anthropic IDs use dots in some compatibility paths.
+	anthropic.Charge(ProviderAnthropic, "claude-3.5-sonnet", Usage{Input: 1_000_000})
+	if got := anthropic.Snapshot().SpentUSD; math.Abs(got-9) > epsilon {
+		t.Fatalf("dotted model lookup = %v, want 9", got)
+	}
+	anthropic.Charge(ProviderAnthropic, "brand-new-model", Usage{Input: 1_000_000})
+	if got := anthropic.Snapshot().SpentUSD; math.Abs(got-16) > epsilon {
+		t.Fatalf("custom fallback spend = %v, want 16", got)
+	}
+
+	before := anthropic.Snapshot().SpentUSD
+	if err := anthropic.SetPricingCache(map[Provider]map[string]ModelPrice{
+		ProviderAnthropic: {"bad": {Input: -1}},
+	}, nil); err == nil {
+		t.Fatal("invalid cached pricing was accepted")
+	}
+	if got := anthropic.Snapshot().SpentUSD; got != before {
+		t.Fatal("invalid cached pricing mutated the tracker")
+	}
+	if err := anthropic.SetPricingCache(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	anthropic.Charge(ProviderAnthropic, "claude-opus-5-5", Usage{Input: 1_000_000})
+	if got := anthropic.Snapshot().SpentUSD; math.Abs(got-(before+4)) > epsilon {
+		t.Fatalf("cleared cache did not restore built-in pricing: %v", got)
+	}
+}
+
+func TestCustomPricingAppliesToStreamsAndJSON(t *testing.T) {
+	tracker, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{"my-model": {Input: 3, Output: 30}}); err != nil {
+		t.Fatal(err)
+	}
+	parser := NewStreamParser(ProviderOpenAI, tracker)
+	parser.Feed([]byte(`data: {"model":"my-model","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":10}}` + "\n\n"))
+	wantStream := (1000*3.0 + 10*30.0) / 1e6
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-wantStream) > epsilon {
+		t.Fatalf("stream spend = %v, want %v", got, wantStream)
+	}
+
+	jsonTracker, err := NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jsonTracker.SetPricingOverrides(map[string]ModelPrice{"my-model": {Input: 3, Output: 30}}); err != nil {
+		t.Fatal(err)
+	}
+	jsonTracker.ChargeJSONResponse(ProviderOpenAI, []byte(`{"model":"my-model","usage":{"prompt_tokens":1000,"completion_tokens":10}}`))
+	if got := jsonTracker.Snapshot().SpentUSD; math.Abs(got-wantStream) > epsilon {
+		t.Fatalf("JSON spend = %v, want %v", got, wantStream)
+	}
+}
+
+func TestSetPricingOverridesRejectsInvalidAndClears(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{"good": {Input: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{"bad": {Input: -1}}); err == nil {
+		t.Fatal("negative override was accepted")
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{"bad": {Output: math.NaN()}}); err == nil {
+		t.Fatal("NaN override was accepted")
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{"": {Input: 1}}); err == nil {
+		t.Fatal("empty model override was accepted")
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"Case-Model": {Input: 1},
+		"case-model": {Input: 2},
+	}); err == nil {
+		t.Fatal("case-insensitive duplicate override was accepted")
+	}
+	// The earlier valid override is still active.
+	tracker.Charge(ProviderOpenAI, "good", Usage{Input: 1_000_000})
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-1) > epsilon {
+		t.Fatalf("valid override lost: spend = %v", got)
+	}
+
+	if err := tracker.SetPricingOverrides(nil); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleared.SetPricingOverrides(nil); err != nil {
+		t.Fatal(err)
+	}
+	cleared.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 1_000_000})
+	if got := cleared.Snapshot().SpentUSD; math.Abs(got-2.5) > epsilon {
+		t.Fatalf("cleared override spend = %v, want default 2.5", got)
+	}
+}
+
+func TestPreflightReservationsPreventConcurrentOverspend(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"preflight-model": {Input: 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reservation, allowed := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1)
+	if !allowed || math.Abs(reservation-0.6) > epsilon {
+		t.Fatalf("first preflight = %v/%t", reservation, allowed)
+	}
+	status := tracker.BudgetStatus()
+	if math.Abs(status.SpentUSD+status.ReservedUSD-0.6) > epsilon {
+		t.Fatalf("projected spend = %v", status.SpentUSD+status.ReservedUSD)
+	}
+	if _, allowed := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1); allowed {
+		t.Fatal("second request consumed the same pending reservation")
+	}
+	if !tracker.Tripped() || tracker.Snapshot().TripReason != "session_budget" {
+		t.Fatalf("breaker = %+v", tracker.Snapshot())
+	}
+}
+
+func TestConcurrentPreflightAllowsOnlyOneReservationAcrossBoundary(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"preflight-model": {Input: 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 32
+	var wg sync.WaitGroup
+	var allowed int32
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if reservation, ok := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1); ok {
+				if reservation > 0 {
+					atomic.AddInt32(&allowed, 1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if allowed != 1 {
+		t.Fatalf("allowed reservations = %d, want exactly 1", allowed)
+	}
+	if !tracker.Tripped() {
+		t.Fatal("overlapping preflight did not trip the breaker")
+	}
+}
+
+func TestPreflightReservationReconcilesWithActualCharge(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"preflight-model": {Input: 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reservation, allowed := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1)
+	if !allowed {
+		t.Fatal("preflight rejected unexpectedly")
+	}
+	tracker.ChargeUSD(ProviderOpenAI, "preflight-model", 0.4)
+	status := tracker.BudgetStatus()
+	if math.Abs(status.SpentUSD-0.4) > epsilon ||
+		math.Abs(status.ReservedUSD-0.2) > epsilon {
+		t.Fatalf("reconciled status = %+v", status)
+	}
+	tracker.ReleasePreflight(reservation)
+	status = tracker.BudgetStatus()
+	if status.ReservedUSD != 0 {
+		t.Fatalf("reservation survived release: %+v", status)
+	}
+}
+
+func TestPreflightChecksPersistedDailyCap(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	meter.setSpent(0.9)
+	tracker, err := NewTrackerWithDaily(10, meter, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"preflight-model": {Input: 200_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, allowed := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1); allowed {
+		t.Fatal("daily cap did not reject preflight estimate")
+	}
+	if !tracker.Tripped() || tracker.Snapshot().TripReason != "daily_budget" {
+		t.Fatalf("breaker = %+v", tracker.Snapshot())
 	}
 }
 

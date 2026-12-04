@@ -38,6 +38,31 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.ControlPlaneURL != "" || cfg.TeamToken != "" || cfg.SlackWebhookURL != "" {
 		t.Fatalf("default enterprise config = %+v", cfg)
 	}
+	if !cfg.AutoUpdatePricing {
+		t.Fatal("auto_update_pricing must default to true")
+	}
+}
+
+func TestAutoUpdatePricingCanBeDisabled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("auto_update_pricing: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoUpdatePricing {
+		t.Fatal("auto_update_pricing: false was not honored")
+	}
+
+	invalid := filepath.Join(t.TempDir(), "invalid.yaml")
+	if err := os.WriteFile(invalid, []byte("auto_update_pricing: sometimes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(invalid); err == nil {
+		t.Fatal("invalid auto_update_pricing value was accepted")
+	}
 }
 
 func TestDefaultPathEndsWithKfuseConfig(t *testing.T) {
@@ -218,6 +243,84 @@ func TestInvalidConfigValuesFailClosed(t *testing.T) {
 			}
 			if _, err := LoadFile(path); err == nil {
 				t.Fatal("expected config error")
+			}
+		})
+	}
+}
+
+func TestLoadModelPricingBlock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := `budget: 1.00
+model_pricing:
+  gpt-5.4:
+    input: 1.25
+    output: 10
+    cache_read: 0.125
+    cache_write: 0
+  custom/model:
+    input: "2.5"
+    output: 4.5
+    ignored_future_rate: 99
+    # comment inside the block
+  us.anthropic.claude-v1:0:
+    input: 3
+budget: 2.00
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 2.00 {
+		t.Fatalf("budget after model_pricing block = %v", cfg.BudgetUSD)
+	}
+	if len(cfg.ModelPricing) != 3 {
+		t.Fatalf("model pricing = %+v", cfg.ModelPricing)
+	}
+	gpt := cfg.ModelPricing["gpt-5.4"]
+	if gpt.Input != 1.25 || gpt.Output != 10 || gpt.CacheRead != 0.125 || gpt.CacheWrite != 0 {
+		t.Fatalf("gpt-5.4 pricing = %+v", gpt)
+	}
+	custom := cfg.ModelPricing["custom/model"]
+	if custom.Input != 2.5 || custom.Output != 4.5 {
+		t.Fatalf("custom model pricing = %+v", custom)
+	}
+	bedrock := cfg.ModelPricing["us.anthropic.claude-v1:0"]
+	if bedrock.Input != 3 {
+		t.Fatalf("colon model ID pricing = %+v", bedrock)
+	}
+}
+
+func TestModelPricingValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"inline block", "model_pricing: gpt-5.4\n"},
+		{"rate before model", "model_pricing:\n  input: 2.0\n"},
+		{"model without rates", "model_pricing:\n  gpt-5.4:\n"},
+		{"model header with value", "model_pricing:\n  gpt-5.4: 1.0\n"},
+		{"empty model ID", "model_pricing:\n  :\n    input: 1\n"},
+		{"negative rate", "model_pricing:\n  gpt-5.4:\n    input: -1\n"},
+		{"non-numeric rate", "model_pricing:\n  gpt-5.4:\n    input: cheap\n"},
+		{"duplicate rate", "model_pricing:\n  gpt-5.4:\n    input: 1\n    input: 2\n"},
+		{"unknown-only rates", "model_pricing:\n  gpt-5.4:\n    future_rate: 1\n"},
+		{"duplicate model", "model_pricing:\n  gpt-5.4:\n    input: 1\n  gpt-5.4:\n    input: 2\n"},
+		{
+			"duplicate model across blocks",
+			"model_pricing:\n  m:\n    input: 1\nmodel_pricing:\n  m:\n    input: 2\n",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(test.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadFile(path); err == nil {
+				t.Fatal("expected model_pricing error")
 			}
 		})
 	}

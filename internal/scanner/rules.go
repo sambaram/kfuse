@@ -20,6 +20,8 @@ const (
 
 const redactionPrefix = "[KFUSE_REDACTED:"
 
+const maxDecodedPayloadBytes = 2 << 20
+
 // Rule is a regex rule for a known credential family. SecretGroup selects the
 // capture group containing the credential (0 means the whole match). When
 // MinEntropy is greater than zero, only candidates at or above that Shannon
@@ -86,6 +88,14 @@ var QueryAssignmentRule = Rule{
 // encoded text is left byte-for-byte unchanged.
 var base64CandidatePattern = regexp.MustCompile(`[A-Za-z0-9+/_-]{16,}={0,2}`)
 
+var (
+	gitSHAValuePattern      = regexp.MustCompile(`(?i)^[0-9a-f]{40}$`)
+	uuidValuePattern        = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	secretLikeEnvKeyPattern = regexp.MustCompile(
+		`(?i)(?:^|[_-])(?:secret|token|key|pass(?:word|wd)?|credential|auth|private|access|api)(?:$|[_-])`,
+	)
+)
+
 // ShannonEntropy returns character-level Shannon entropy in bits per byte.
 func ShannonEntropy(s string) float64 {
 	if s == "" {
@@ -119,4 +129,12 @@ func isHighEntropyValue(secret string) bool {
 		return false
 	}
 	return ShannonEntropy(value) >= EnvAssignmentRule.MinEntropy
+}
+
+func isEntropyFalsePositive(secret, envKey string) bool {
+	if secretLikeEnvKeyPattern.MatchString(envKey) {
+		return false
+	}
+	value := strings.Trim(secret, `"'`)
+	return gitSHAValuePattern.MatchString(value) || uuidValuePattern.MatchString(value)
 }

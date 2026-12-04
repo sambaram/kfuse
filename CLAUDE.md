@@ -9,7 +9,9 @@ agent retry payloads before forwarding, and writes sanitized state and audit
 records. Optional enterprise policy sync and Slack/Discord alerts emit only
 sanitized metadata. `kfuse run` launches a child process behind the proxy;
 `kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse status`,
-`kfuse watch`, and `kfuse audit` inspect local accounting.
+`kfuse watch`, and `kfuse audit` inspect local accounting. A published
+OpenRouter-derived pricing catalog refreshes in the background so budget
+estimates stay current without blocking startup or proxy traffic.
 
 ## Layout
 
@@ -19,7 +21,12 @@ cmd/kfuse/init.go       kfuse init config creation + OS-tailored snippets
 cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
 cmd/kfuse/watch.go      kfuse watch config/state/log wiring
 cmd/kfuse/audit.go      kfuse audit JSONL/CSV export + summary
+cmd/kfuse/update_pricing.go  kfuse update-pricing manual refresh
+cmd/sync-pricing/main.go     OpenRouter -> pricing.json generator for CI
 internal/cli/session.go    Shared tracker/scanner/proxy/log/state/audit wiring
+internal/pricing/pricing.go  pricing.json schema, validation, atomic writes
+internal/pricing/openrouter.go  OpenRouter extraction + model normalization
+internal/pricing/sync.go     ETag-aware non-blocking cache refresh
 internal/cli/runner.go  Listener, HTTP server, child process, env, signals, summary
 internal/cli/serve.go   Fixed-port foreground proxy for IDE extensions
 internal/cli/watch.go   ANSI terminal monitor (progress bar, endpoints, alerts)
@@ -27,6 +34,8 @@ internal/cli/sessionlog.go  ~/.kfuse/latest.log live-alert writer
 internal/cli/signals_*  Platform-specific signal notification/forwarding
 .goreleaser.yaml        Cross-platform build/archive config
 .github/workflows/release.yml  Tag-driven release pipeline
+.github/workflows/sync-pricing.yml  12-hour pricing.json refresh + commit
+pricing.json            Published provider catalog (USD/MTok + fallbacks)
 internal/proxy/router.go  Multi-provider route matching + provider path mapping
 internal/proxy/server.go  ReverseProxy, loop + scan + stream_options injection,
                           SSE/JSON usage taps, recorder events, 403/429
@@ -37,7 +46,8 @@ internal/scanner/allowlist.go Substring/regex allowlist + built-in doc examples
 internal/scanner/redactor.go  JSON walker, markers, session-log banners, block/redact result
 internal/budget/pricing.go    Model → USD/MTok table (Anthropic/OpenAI/Gemini)
 internal/budget/tracker.go    Mutex-protected session/daily spend, SSE/JSON parsers
-internal/state/state.go       Atomic locked ~/.kfuse/state.json daily accounting
+internal/state/state.go       OS-advisory-locked ~/.kfuse/state.json accounting
+internal/state/lock_*         flock (Unix) / LockFileEx (Windows) lock helpers
 internal/audit/audit.go       Sanitized JSONL audit writer/reader/export helpers
 internal/config/config.go     Defaults + flat-YAML loader (incl. custom_upstreams)
 scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
@@ -53,12 +63,15 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    Precedence is CLI flags > environment > config file > defaults. `run` and
    `serve` apply explicit `--budget`, `--daily-budget`, `--mode`, and (serve)
    `--port` overrides; `init` creates the config file; `status`, `watch`, and
-   `audit` read local state/audit without starting the proxy.
-2. The shared session builds the persistent daily meter, `budget.Tracker`,
-   `scanner.Scanner`, `guard.Detector`, sanitized `audit.Logger`, and
-   `proxy.Server` with the live-alert log. Optional enterprise policy sync
-   starts in the background. Runner then binds `127.0.0.1:0` and starts
-   `http.Server`.
+   `audit` read local state/audit without starting the proxy; `update-pricing`
+   performs a synchronous catalog refresh and exits.
+2. The shared session loads and validates `~/.kfuse/pricing.json` before
+   building the persistent daily meter, `budget.Tracker`, `scanner.Scanner`,
+   `guard.Detector`, sanitized `audit.Logger`, and `proxy.Server` with the
+   live-alert log. When `auto_update_pricing` is true, a missing, corrupt, or
+   12-hour-old cache starts a detached ETag-aware refresh; the proxy never
+   waits for it. Optional enterprise policy sync starts in the background.
+   Runner then binds `127.0.0.1:0` and starts `http.Server`.
 3. Runner merges `os.Environ()` with overrides for:
    - `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/anthropic`
    - `OPENAI_BASE_URL=http://127.0.0.1:<port>/openai`
@@ -110,7 +123,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    endpoints, and never launches a child process.
 9. `kfuse status` and `kfuse watch` read `state.json`; `watch` also tails
    `latest.log`. `kfuse audit` reads `audit.jsonl` and exports JSONL/CSV or an
-   aggregate summary. These commands are read-only.
+   aggregate summary. These commands are read-only. `kfuse update-pricing`
+   validates a downloaded catalog before atomically replacing
+   `~/.kfuse/pricing.json` and prints only the path and model count.
 
 ## Invariants — do not break these
 
@@ -183,7 +198,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     Fall back to `pricing.go` only when the field is absent.
 21. **Daily state is atomic and secret-free.** `~/.kfuse/state.json` is mode
     `0600` inside a `0700` directory, keyed by local `YYYY-MM-DD`, and written
-    with a portable lock file plus temp-file rename. With `daily_budget > 0`,
+    under an OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) on
+    `state.json.lock` plus temp-file rename. Locks are released via defer and
+    by the OS on process exit. With `daily_budget > 0`,
     an unreadable or unwritable state file must fail closed (refuse startup or
     trip the breaker); never silently disable the cap.
 22. **Audit is sanitized JSONL.** `~/.kfuse/audit.jsonl` records exactly
@@ -215,12 +232,50 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     cap is active, `X-Kfuse-Daily-Remaining` (remaining USD, six decimals);
     SSE gets pre-stream values. These headers never carry model, prompt, or
     secret data.
+29. **Pre-flight estimates are reserved before egress.** Atomically reserve
+    estimated input cost against the session cap so parallel requests cannot
+    all pass the same check. Release unused reservation after the request;
+    actual response charges consume the reservation first. A pre-flight
+    rejection must not contact upstream and uses the actionable estimate 429.
+30. **Provider-reported USD cost is authoritative.** A valid
+    `X-OpenRouter-Cost` header, top-level JSON `cost`, or `usage.cost` replaces
+    token-estimated cost for that response. Never charge token estimates and
+    reported cost for the same response.
+31. **Large scans and loop history are bounded.** Payloads over 2 MiB use the
+    byte-oriented raw scanner instead of recursive JSON decoding. Loop
+    observations use a fixed-capacity ring with at most 4096 entries.
+32. **Pricing refresh is non-blocking, validated, and override-respecting.**
+    The proxy request path never fetches prices. A stale/missing/corrupt cache
+    triggers a detached refresh with a 2-second timeout, `If-None-Match` ETag
+    support, and no telemetry headers. Downloaded JSON is bounded, schema/rate
+    validated, then atomically renamed at mode `0600`; failures leave the
+    previous cache active. `model_pricing` config wins over the cache, the cache
+    wins over built-in exact rates, and zero-priced entries are rejected.
+    `auto_update_pricing: false` disables all background network activity but
+    does not disable reading an existing cache.
+33. **The published catalog is deterministic.** `cmd/sync-pricing` accepts only
+    Anthropic, OpenAI, Gemini/Google, and xAI/Grok entries, excludes variant and
+    free models, preserves manually curated `fallbacks`, and retains
+    `generated_at` when rates are unchanged so CI commits only real changes.
 
 ## Pricing and rules
 
 - Update `internal/budget/pricing.go` when provider rates change. Include the
   verification date and source in the comment. `PriceFor` deliberately returns a
-  conservative fallback for unknown models.
+  conservative fallback for unknown models. The cached OpenRouter catalog is
+  consulted before built-in exact rates so published updates take effect
+  without a binary release.
+- `model_pricing` config entries are the highest-precedence rates and override
+  or add USD/MTok values. They are per-tracker in-memory maps matched against
+  the provider-normalized model ID and the raw model ID; they are not baked
+  into the global pricing table.
+- `pricing.json` is normalized USD/MTok with `providers` keyed by
+  `anthropic`, `openai`, `gemini`, and `grok`. OpenRouter vendor prefixes,
+  Anthropic dot-versions, and dated OpenAI snapshots are normalized before
+  generation. Per-provider `fallbacks` are preserved by the sync command.
+  `pricing.json` and its `.etag` sidecar are local copies under `~/.kfuse/`
+  owned by the client; the repository copy is generated by
+  `.github/workflows/sync-pricing.yml`.
 - OpenAI cached tokens are a subset of prompt tokens. Normalize to
   `Input = prompt - cached`, `CacheRead = cached`; do not charge cached tokens
   twice.
@@ -244,6 +299,8 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 - Non-streaming JSON usage goes through
   `Tracker.ChargeJSONResponseWithModel`, which shares `normalizeUsage` and
   `PriceFor` with the SSE parser. Do not add a second pricing path.
+- `model_pricing` overrides are USD per million tokens and may override known
+  models or define custom models. Omitted rates are zero.
 - Charges always record daily spend when a meter exists. `AllowRequest`
   consults persisted daily spend only when `daily_budget > 0`; a state error
   trips then, but is non-fatal when the daily cap is disabled.
@@ -256,6 +313,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
   against the candidate credential before counting. Keep built-in defaults to
   documentation examples only; never allowlist a value that could be a live
   credential.
+- Generic entropy detection recursively decodes bounded escaped-string layers.
+  A full 40-character Git SHA or UUID is ignored unless the key is
+  credential-like.
 
 ## Testing
 
@@ -272,25 +332,29 @@ Current coverage is package-level:
   daily-cap tripping/fail-closed behavior, exact boundary, fallback pricing,
   concurrency.
 - state: lifecycle/snapshots, daily rollover with history retention, concurrent
-  stores without lost updates, missing/corrupt-file fail-closed behavior,
-  atomic file modes, reset.
+  stores and concurrent child processes without lost updates, advisory lock
+  release, missing/corrupt-file fail-closed behavior, atomic file modes, reset.
 - audit: append/read JSONL, partial trailing line handling, corrupt-line
   rejection, `--since` filtering, summaries, concurrent writes, CSV/JSONL
   export, sanitized field set.
-- scanner: every family, entropy, env values, JSON-escaped multiline values,
-  base64 wrapping, URL query values, common source-code false positives,
-  block/redact, placeholder dedupe, malformed JSON fallback, warning redaction,
-  allowlist defaults/substring/regex/fail-closed validation.
-- guard: threshold tripping, sliding-window expiry, content/model separation,
+- scanner: every family, entropy, recursive escaped tool payloads,
+  large-payload raw fallback, Git SHA/UUID exclusions, base64 wrapping, URL
+  query values, source-code false positives, block/redact, placeholder dedupe,
+  malformed JSON fallback, warning redaction, allowlist validation.
+- guard: threshold tripping, timestamp/UUID/counter normalization, bounded
+  observation ring, sliding-window expiry, content/model separation,
   tool_result and Responses input fingerprints, disabled mode.
 - enterprise: sanitized webhook payload keys, Discord `content`, Bearer event
   upload, policy fetch/validation, fail-open unreachable policy, async
   non-blocking notifications.
-- budget: 80% session/daily soft warnings fire once and re-arm after rollover.
+- budget: concurrent pre-flight reservations, 80% session/daily soft warnings,
+  custom pricing overrides, provider-reported cost precedence, and warning
+  re-arming after rollover.
 - proxy: prefix stripping, OpenAI/Grok `/v1` normalization, OpenRouter `/api`
   mapping, Gemini query-auth exemption, custom route mapping, loop 429 with
-  exact body and no upstream contact, 80% warning logs, remaining-USD headers
-  on non-streaming and pre-stream SSE responses, content length,
+  exact body and no upstream contact, pre-flight 429 before upstream,
+  reported-cost headers/JSON, 80% warning logs, remaining-USD headers on
+  non-streaming and pre-stream SSE responses, content length,
   `stream_options.include_usage` injection/preservation for OpenAI/OpenRouter,
   Gemini/OpenRouter/custom JSON and SSE metering, daily 429 before upstream,
   recorder event sanitization, real-time flush, block before upstream, stream
@@ -299,13 +363,19 @@ Current coverage is package-level:
   session log instead of stderr, state/audit persistence, `serve` loopback
   lifecycle/banner/summary (including Gemini/OpenRouter endpoints), serve daily
   cap, watch frame/alert rendering and cursor restore, invalid ports.
+- pricing: catalog schema validation/canonicalization, OpenRouter provider
+  filtering and rate normalization, stable `generated_at`, fallback
+  preservation, ETag 304, atomic replacement, invalid-download rollback,
+  non-blocking offline refresh, and fresh/stale boundaries.
 - config: defaults, missing file, flat YAML, allowlist list/repeated-key forms,
   daily budget, Gemini/OpenRouter/Grok upstreams, custom_upstreams
-  mapping/merge, loop/enterprise fields, env override precedence and strict
+  mapping/merge, model_pricing two-level blocks/validation, `auto_update_pricing`
+  true/false/invalid, loop/enterprise fields, env override precedence and strict
   validation, port defaults/validation, invalid values.
-- cmd: command routing/help, `init` config creation/idempotence, OS-tailored
-  snippets, status snapshot rendering, audit export/summary/filtering, watch
-  endpoint discovery, invalid `run`/`serve` flags without binding.
+- cmd: command routing/help, `init` config creation/idempotence, idempotent
+  shell-profile aliases, OS-tailored snippets, status snapshot rendering, audit
+  export/summary/filtering, watch endpoint discovery, `update-pricing`
+  refresh/304 output, sync-pricing generation/unchanged detection, invalid flags.
 - scripts: installer dry-run OS/arch matrix, local checksum-verified install,
   and tampered-checksum rejection (`make install-script`).
 
@@ -320,8 +390,9 @@ call real provider APIs in tests.
 - Keep user-visible alerts ASCII and free of secret material. `kfuse watch` is
   the only ANSI surface (clear/home, cursor hide/show); it must restore the
   cursor on every exit and must not add color.
-- `state.Store` and `audit.Logger` are the only persistence layers. Do not write
-  request bodies, prompts, or candidate secret values anywhere.
+- `state.Store`, `audit.Logger`, and the `internal/pricing` cache are the only
+  persistence layers. Do not write request bodies, prompts, or candidate secret
+  values anywhere.
 - `main.version` stays a `var` so GoReleaser can inject the tag via ldflags.
   Release builds are CGO-free for darwin/amd64, darwin/arm64, linux/amd64, and
   windows/amd64; the tag workflow gates on `go vet` and `go test -race`.

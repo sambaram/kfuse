@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
@@ -40,6 +41,13 @@ type Options struct {
 	CustomUpstreams    map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
+	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
+	ModelPricing map[string]budget.ModelPrice
+	// Pricing cache controls. Empty path/URL/client use production defaults.
+	PricingCachePath  string
+	PricingURL        string
+	PricingClient     *http.Client
+	AutoUpdatePricing bool
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
@@ -137,6 +145,11 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		GrokUpstream:       opts.GrokUpstream,
 		CustomUpstreams:    opts.CustomUpstreams,
 		Allowlist:          opts.Allowlist,
+		ModelPricing:       opts.ModelPricing,
+		PricingCachePath:   opts.PricingCachePath,
+		PricingURL:         opts.PricingURL,
+		PricingClient:      opts.PricingClient,
+		AutoUpdatePricing:  opts.AutoUpdatePricing,
 		LoopThreshold:      opts.LoopThreshold,
 		LoopWindowSec:      opts.LoopWindowSec,
 		ControlPlaneURL:    opts.ControlPlaneURL,

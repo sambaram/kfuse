@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/config"
 )
 
 func TestHelpAndVersion(t *testing.T) {
@@ -21,6 +24,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"status", "--help"}, "kfuse status"},
 		{[]string{"watch", "--help"}, "kfuse watch"},
 		{[]string{"audit", "--help"}, "kfuse audit"},
+		{[]string{"update-pricing", "--help"}, "kfuse update-pricing"},
 		{[]string{"version"}, "kfuse 0.1.6"},
 	}
 	for _, test := range tests {
@@ -31,6 +35,24 @@ func TestHelpAndVersion(t *testing.T) {
 		if !strings.Contains(stdout.String(), test.want) {
 			t.Fatalf("run(%v) output = %q, want %q", test.args, stdout.String(), test.want)
 		}
+	}
+}
+
+func TestBudgetPricingOverridesPreserveConfiguredRates(t *testing.T) {
+	got := budgetPricingOverrides(map[string]config.ModelPricing{
+		"custom-model": {
+			Input:      1.25,
+			Output:     7.5,
+			CacheRead:  0.25,
+			CacheWrite: 2,
+		},
+	})
+	want := budget.ModelPrice{Input: 1.25, Output: 7.5, CacheRead: 0.25, CacheWrite: 2}
+	if got["custom-model"] != want {
+		t.Fatalf("pricing override = %+v, want %+v", got["custom-model"], want)
+	}
+	if budgetPricingOverrides(nil) != nil {
+		t.Fatal("empty config should not allocate pricing overrides")
 	}
 }
 

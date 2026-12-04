@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/enterprise"
 	"github.com/sambaram/kfuse/internal/guard"
+	"github.com/sambaram/kfuse/internal/pricing"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
@@ -29,6 +33,14 @@ type sessionConfig struct {
 	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
+	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
+	ModelPricing map[string]budget.ModelPrice
+	// PricingCachePath defaults to ~/.kfuse/pricing.json. PricingURL and
+	// PricingClient are test/development overrides for the published catalog.
+	PricingCachePath  string
+	PricingURL        string
+	PricingClient     *http.Client
+	AutoUpdatePricing bool
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
@@ -129,6 +141,11 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.tracker = tracker
+	if err := tracker.SetPricingOverrides(cfg.ModelPricing); err != nil {
+		sess.closeLocalLogs()
+		return nil, err
+	}
+	sess.configurePricing(cfg)
 	sess.loop = guard.New(guard.Config{
 		Threshold: cfg.LoopThreshold,
 		Window:    time.Duration(cfg.LoopWindowSec) * time.Second,
@@ -189,6 +206,101 @@ func newSession(cfg sessionConfig) (*session, error) {
 		go teamClient.RunPolicySync(ctx, sess.applyRemotePolicy)
 	}
 	return sess, nil
+}
+
+// configurePricing applies the validated local catalog and, when enabled,
+// starts a detached refresh for a missing, stale, or corrupt cache. The
+// network call never runs on the proxy request path.
+func (s *session) configurePricing(cfg sessionConfig) {
+	cachePath := cfg.PricingCachePath
+	if cachePath == "" {
+		path, err := pricing.DefaultCachePath()
+		if err != nil {
+			fmt.Fprintf(s.live, "[KFUSE] warning: pricing cache disabled: %v\n", err)
+			return
+		}
+		cachePath = path
+	}
+	if catalog, err := pricing.Load(cachePath); err == nil {
+		if err := s.applyPricingCatalog(catalog); err != nil {
+			fmt.Fprintf(s.live, "[KFUSE] warning: pricing cache ignored: %v\n", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(s.live, "[KFUSE] warning: pricing cache ignored: %v\n", err)
+	}
+	if !cfg.AutoUpdatePricing {
+		return
+	}
+	pricing.RefreshIfStaleAsync(pricing.Options{
+		Path:   cachePath,
+		URL:    cfg.PricingURL,
+		Client: cfg.PricingClient,
+	}, func(result pricing.Result, err error) {
+		if err != nil {
+			fmt.Fprintf(s.live, "[KFUSE] warning: pricing update failed: %v\n", err)
+			return
+		}
+		if !result.Updated {
+			return
+		}
+		if err := s.applyPricingCatalog(result.Catalog); err != nil {
+			fmt.Fprintf(s.live, "[KFUSE] warning: downloaded pricing ignored: %v\n", err)
+			return
+		}
+		fmt.Fprintf(s.live, "[KFUSE] pricing cache updated: %d models\n", result.Models)
+	})
+}
+
+// applyPricingCatalog converts the serialized provider names into the budget
+// package's types. Config model_pricing remains a separate, higher-precedence
+// override map in the tracker.
+func (s *session) applyPricingCatalog(catalog pricing.Catalog) error {
+	prices := make(map[budget.Provider]map[string]budget.ModelPrice, len(catalog.Providers))
+	for rawProvider, models := range catalog.Providers {
+		provider, ok := budgetProvider(rawProvider)
+		if !ok {
+			continue
+		}
+		converted := make(map[string]budget.ModelPrice, len(models))
+		for model, rate := range models {
+			converted[model] = budget.ModelPrice{
+				Input:      rate.Input,
+				Output:     rate.Output,
+				CacheRead:  rate.CacheRead,
+				CacheWrite: rate.CacheWrite,
+			}
+		}
+		prices[provider] = converted
+	}
+	fallbacks := make(map[budget.Provider]budget.ModelPrice, len(catalog.Fallbacks))
+	for rawProvider, rate := range catalog.Fallbacks {
+		provider, ok := budgetProvider(rawProvider)
+		if !ok {
+			continue
+		}
+		fallbacks[provider] = budget.ModelPrice{
+			Input:      rate.Input,
+			Output:     rate.Output,
+			CacheRead:  rate.CacheRead,
+			CacheWrite: rate.CacheWrite,
+		}
+	}
+	return s.tracker.SetPricingCache(prices, fallbacks)
+}
+
+func budgetProvider(raw string) (budget.Provider, bool) {
+	switch pricing.NormalizeProvider(raw) {
+	case "anthropic":
+		return budget.ProviderAnthropic, true
+	case "openai":
+		return budget.ProviderOpenAI, true
+	case "gemini":
+		return budget.ProviderGemini, true
+	case "grok":
+		return budget.ProviderGrok, true
+	default:
+		return "", false
+	}
 }
 
 // applyRemotePolicy atomically applies the org policy to the in-memory scanner

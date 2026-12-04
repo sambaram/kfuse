@@ -1,0 +1,49 @@
+name: sync-pricing
+
+on:
+  schedule:
+    # Every 12 hours. Scheduled workflows run on the default branch.
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-pricing
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Refresh pricing.json from OpenRouter
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: true
+
+      - name: Test pricing sync
+        run: go test ./internal/pricing ./cmd/sync-pricing
+
+      - name: Regenerate pricing catalog
+        run: go run ./cmd/sync-pricing -output pricing.json
+
+      - name: Commit changed prices
+        run: |
+          if git diff --quiet -- pricing.json; then
+            echo "No pricing changes"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pricing.json
+          git commit -m "chore(pricing): sync provider pricing"
+          git push origin HEAD:main

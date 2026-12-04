@@ -2,6 +2,7 @@ package guard
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -137,6 +138,54 @@ func TestDetectorHashesOpenAIToolRoleAndResponsesInput(t *testing.T) {
 	}
 	if _, tripped := detector.Observe(response); !tripped {
 		t.Fatal("repeated Responses input did not trip")
+	}
+}
+
+func TestDetectorNormalizesVolatileRetryNoise(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	bodies := []string{
+		"Build failed at 2026-12-04T12:00:00Z request 123e4567-e89b-12d3-a456-426614174000 attempt 1",
+		"Build failed at 2026-12-04T12:00:02Z request 123e4567-e89b-12d3-a456-426614174001 attempt 2",
+		"Build failed at 2026-12-04T12:00:04Z request 123e4567-e89b-12d3-a456-426614174002 attempt 3",
+	}
+	for i, content := range bodies {
+		_, tripped := detector.Observe(chatBody("gpt-5.4", content))
+		if i < len(bodies)-1 && tripped {
+			t.Fatalf("volatile mutation tripped early on observation %d", i+1)
+		}
+		if i == len(bodies)-1 && !tripped {
+			t.Fatal("normalized retry mutations did not trip")
+		}
+	}
+}
+
+func TestNormalizeVolatileContentHandlesRetryCounterNames(t *testing.T) {
+	input := "retry_count=12 retryCount 13 attempt_number: 14 turn #15"
+	got := normalizeVolatileContent(input)
+	for _, retained := range []string{"12", "13", "14", "15"} {
+		if strings.Contains(got, retained) {
+			t.Fatalf("counter %s survived normalization: %s", retained, got)
+		}
+	}
+}
+
+func TestDetectorObservationBufferIsBounded(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	for i := 0; i < maxObservations*2; i++ {
+		detector.Observe(chatBody("gpt-5.4", fmt.Sprintf("unique payload %d", i)))
+	}
+	detector.mu.Lock()
+	defer detector.mu.Unlock()
+	if len(detector.events) > maxObservations {
+		t.Fatalf("ring capacity = %d, want <= %d", len(detector.events), maxObservations)
+	}
+	if detector.size != len(detector.events) {
+		t.Fatalf("ring size = %d, capacity = %d", detector.size, len(detector.events))
+	}
+	if len(detector.counts) > maxObservations {
+		t.Fatalf("fingerprint count map = %d, want <= %d", len(detector.counts), maxObservations)
 	}
 }
 

@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest a provider route, secret pattern, CLI, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Never include real API keys,
+        tokens, prompts, request bodies, or customer data in examples.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New secret pattern or detection rule
+        - Provider or agent integration
+        - CLI or configuration improvement
+        - Budget, loop, or enterprise behavior
+        - Documentation or developer experience
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, config key, route, or pattern you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds or other designs you have tried.
+  - type: textarea
+    id: example
+    attributes:
+      label: Sanitized example
+      description: Optional config, command, or synthetic payload. Remove all secrets.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues for a similar request.
+          required: true
+        - label: This request contains no real credentials, prompts, or customer data.
+          required: true
+        - label: I am willing to open a pull request for this change.
+          required: false
