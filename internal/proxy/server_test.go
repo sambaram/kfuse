@@ -56,12 +56,16 @@ func newRecorderFixture(t *testing.T, mode scanner.Mode, limit float64, upstream
 
 func newConfiguredFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Handler, recorder Recorder, loop *guard.Detector) *fixture {
 	t.Helper()
-	upstreamServer := httptest.NewServer(upstream)
-
 	tracker, err := budget.NewTracker(limit)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return newTrackerFixture(t, mode, tracker, upstream, recorder, loop)
+}
+
+func newTrackerFixture(t *testing.T, mode scanner.Mode, tracker *budget.Tracker, upstream http.Handler, recorder Recorder, loop *guard.Detector) *fixture {
+	t.Helper()
+	upstreamServer := httptest.NewServer(upstream)
 	warnings := &lockedBuffer{}
 	scannerInstance, err := scanner.New(mode, warnings)
 	if err != nil {
@@ -1606,5 +1610,110 @@ func TestLoopBreakerDisabledAllowsRepeats(t *testing.T) {
 	}
 	if atomic.LoadInt32(&hits) != 5 {
 		t.Fatalf("upstream hits = %d, want 5", hits)
+	}
+}
+
+func TestBudgetWarningAndRemainingHeadersOnNonStreamingResponse(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			// gpt-4o input: $2.50/MTok; 340k tokens = $0.85 of the $1.00 limit.
+			_, _ = io.WriteString(w, `{"model":"gpt-4o","usage":{"prompt_tokens":340000,"completion_tokens":0}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	})
+	f := newFixture(t, scanner.ModeRedact, 1.0, upstream)
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get(budgetRemainingHeader); got != "0.150000" {
+		t.Fatalf("budget remaining = %q, want 0.150000", got)
+	}
+	if got := resp.Header.Get(dailyRemainingHeader); got != "" {
+		t.Fatalf("daily remaining header without a daily cap = %q", got)
+	}
+	if warnings := f.warnings.String(); strings.Count(warnings, "budget warning") != 1 ||
+		!strings.Contains(warnings, "session") || !strings.Contains(warnings, "80%") {
+		t.Fatalf("warning log = %q", warnings)
+	}
+
+	// A later response without usage keeps the updated header and does not
+	// repeat the one-time warning.
+	resp, err = f.client().Get(f.front.URL + "/openai/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get(budgetRemainingHeader); got != "0.150000" {
+		t.Fatalf("later budget remaining = %q", got)
+	}
+	if warnings := f.warnings.String(); strings.Count(warnings, "budget warning") != 1 {
+		t.Fatalf("warning repeated: %q", warnings)
+	}
+}
+
+func TestBudgetPreStreamHeadersOnSSEResponse(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":340000,\"completion_tokens\":0}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	f := newFixture(t, scanner.ModeRedact, 1.0, upstream)
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Header.Get(budgetRemainingHeader); got != "1.000000" {
+		t.Fatalf("pre-stream header = %q, want 1.000000", got)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-0.85) > 1e-9 {
+		t.Fatalf("stream spend = %f", snapshot.SpentUSD)
+	}
+	if warnings := f.warnings.String(); !strings.Contains(warnings, "budget warning") ||
+		!strings.Contains(warnings, "session") {
+		t.Fatalf("warning log = %q", warnings)
+	}
+}
+
+func TestDailyRemainingHeaderAndWarning(t *testing.T) {
+	meter := &proxyDailyMeter{spent: 0.70}
+	tracker, err := budget.NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// $0.15 of gpt-4o input takes daily spend from 70% to 85%.
+		_, _ = io.WriteString(w, `{"model":"gpt-4o","usage":{"prompt_tokens":60000,"completion_tokens":0}}`)
+	})
+	f := newTrackerFixture(t, scanner.ModeRedact, tracker, upstream, nil, nil)
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get(budgetRemainingHeader); got != "9.850000" {
+		t.Fatalf("session remaining = %q", got)
+	}
+	if got := resp.Header.Get(dailyRemainingHeader); got != "0.150000" {
+		t.Fatalf("daily remaining = %q", got)
+	}
+	if warnings := f.warnings.String(); !strings.Contains(warnings, "budget warning") ||
+		!strings.Contains(warnings, "daily") {
+		t.Fatalf("warning log = %q", warnings)
 	}
 }

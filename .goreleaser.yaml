@@ -15,11 +15,10 @@ builds:
     goarch:
       - amd64
       - arm64
-    # Release exactly darwin/amd64, darwin/arm64, linux/amd64, windows/amd64.
+    # Release darwin/amd64, darwin/arm64, linux/amd64, and Windows
+    # amd64/arm64. Windows ARM64 can run the native Go binary without emulation.
     ignore:
       - goos: linux
-        goarch: arm64
-      - goos: windows
         goarch: arm64
     flags:
       - -trimpath

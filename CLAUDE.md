@@ -48,10 +48,12 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 
 ## Request/response flow
 
-1. `cmd/kfuse` loads `~/.kfuse/config.yaml` (if present). `run` and `serve`
-   apply `--budget`, `--daily-budget`, `--mode`, and (serve) `--port`
-   overrides; `init` creates the config file; `status`, `watch`, and `audit`
-   read local state/audit without starting the proxy.
+1. `cmd/kfuse` loads `~/.kfuse/config.yaml` (if present), then applies
+   `KFUSE_BUDGET`, `KFUSE_DAILY_BUDGET`, `KFUSE_MODE`, and `KFUSE_PORT`.
+   Precedence is CLI flags > environment > config file > defaults. `run` and
+   `serve` apply explicit `--budget`, `--daily-budget`, `--mode`, and (serve)
+   `--port` overrides; `init` creates the config file; `status`, `watch`, and
+   `audit` read local state/audit without starting the proxy.
 2. The shared session builds the persistent daily meter, `budget.Tracker`,
    `scanner.Scanner`, `guard.Detector`, sanitized `audit.Logger`, and
    `proxy.Server` with the live-alert log. Optional enterprise policy sync
@@ -207,6 +209,12 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 27. **Grok is an explicit OpenAI-compatible route.** `/grok/...` maps only to
     the configured `grok_upstream` origin (default `https://api.x.ai`) with a
     `/v1` path; it must never derive an upstream from the request path.
+28. **Budget warnings and headers are sanitized.** At 80% of an active session
+    or daily limit, emit one numeric-only warning per threshold to the live
+    log. Proxied responses carry `X-Kfuse-Budget-Remaining` and, when a daily
+    cap is active, `X-Kfuse-Daily-Remaining` (remaining USD, six decimals);
+    SSE gets pre-stream values. These headers never carry model, prompt, or
+    secret data.
 
 ## Pricing and rules
 
@@ -278,9 +286,11 @@ Current coverage is package-level:
 - enterprise: sanitized webhook payload keys, Discord `content`, Bearer event
   upload, policy fetch/validation, fail-open unreachable policy, async
   non-blocking notifications.
+- budget: 80% session/daily soft warnings fire once and re-arm after rollover.
 - proxy: prefix stripping, OpenAI/Grok `/v1` normalization, OpenRouter `/api`
   mapping, Gemini query-auth exemption, custom route mapping, loop 429 with
-  exact body and no upstream contact, content length,
+  exact body and no upstream contact, 80% warning logs, remaining-USD headers
+  on non-streaming and pre-stream SSE responses, content length,
   `stream_options.include_usage` injection/preservation for OpenAI/OpenRouter,
   Gemini/OpenRouter/custom JSON and SSE metering, daily 429 before upstream,
   recorder event sanitization, real-time flush, block before upstream, stream
@@ -290,8 +300,9 @@ Current coverage is package-level:
   lifecycle/banner/summary (including Gemini/OpenRouter endpoints), serve daily
   cap, watch frame/alert rendering and cursor restore, invalid ports.
 - config: defaults, missing file, flat YAML, allowlist list/repeated-key forms,
-  daily budget, Gemini/OpenRouter upstreams, custom_upstreams mapping/merge,
-  port defaults/validation, invalid values.
+  daily budget, Gemini/OpenRouter/Grok upstreams, custom_upstreams
+  mapping/merge, loop/enterprise fields, env override precedence and strict
+  validation, port defaults/validation, invalid values.
 - cmd: command routing/help, `init` config creation/idempotence, OS-tailored
   snippets, status snapshot rendering, audit export/summary/filtering, watch
   endpoint discovery, invalid `run`/`serve` flags without binding.

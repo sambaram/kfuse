@@ -36,6 +36,15 @@ const (
 	DefaultLoopWindowSec = 60
 )
 
+// Environment overrides applied by Load after the config file is parsed. CLI
+// flags still win because they default from the resolved config.
+const (
+	EnvBudget      = "KFUSE_BUDGET"
+	EnvDailyBudget = "KFUSE_DAILY_BUDGET"
+	EnvMode        = "KFUSE_MODE"
+	EnvPort        = "KFUSE_PORT"
+)
+
 // Config is the effective kfuse configuration before CLI overrides.
 type Config struct {
 	BudgetUSD          float64
@@ -95,14 +104,67 @@ func DefaultPath() (string, error) {
 	return filepath.Join(home, ".kfuse", "config.yaml"), nil
 }
 
-// Load reads the default config path if it exists. A missing file is not an
-// error; defaults are returned unchanged.
+// Load reads the default config path if it exists, then applies KFUSE_*
+// environment overrides. A missing file is not an error; defaults are used.
 func Load() (Config, error) {
-	path, err := DefaultPath()
-	if err != nil {
-		return Default(), nil
+	cfg := Default()
+	if path, err := DefaultPath(); err == nil {
+		cfg, err = LoadFile(path)
+		if err != nil {
+			return cfg, err
+		}
 	}
-	return LoadFile(path)
+	return ApplyEnv(cfg)
+}
+
+// ApplyEnv overlays validated KFUSE_BUDGET, KFUSE_DAILY_BUDGET, KFUSE_MODE, and
+// KFUSE_PORT values on cfg. Errors are safe to print at startup and never echo
+// the supplied value.
+func ApplyEnv(cfg Config) (Config, error) {
+	return applyEnv(cfg, os.LookupEnv)
+}
+
+func applyEnv(cfg Config, lookup func(string) (string, bool)) (Config, error) {
+	if raw, ok := lookup(EnvBudget); ok {
+		value, err := parseEnvFloat(EnvBudget, raw, false)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.BudgetUSD = value
+	}
+	if raw, ok := lookup(EnvDailyBudget); ok {
+		value, err := parseEnvFloat(EnvDailyBudget, raw, true)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.DailyBudgetUSD = value
+	}
+	if raw, ok := lookup(EnvMode); ok {
+		mode := strings.ToLower(strings.TrimSpace(raw))
+		if mode != "redact" && mode != "block" {
+			return cfg, fmt.Errorf("%s must be redact or block", EnvMode)
+		}
+		cfg.Mode = mode
+	}
+	if raw, ok := lookup(EnvPort); ok {
+		port, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || port < 1 || port > 65535 {
+			return cfg, fmt.Errorf("%s must be an integer between 1 and 65535", EnvPort)
+		}
+		cfg.Port = port
+	}
+	return cfg, nil
+}
+
+func parseEnvFloat(name, raw string, allowZero bool) (float64, error) {
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || (!allowZero && value == 0) {
+		if allowZero {
+			return 0, fmt.Errorf("%s must be a non-negative finite USD amount", name)
+		}
+		return 0, fmt.Errorf("%s must be a positive finite USD amount", name)
+	}
+	return value, nil
 }
 
 // LoadFile reads a flat YAML config file. A missing file returns defaults.

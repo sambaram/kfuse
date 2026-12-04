@@ -56,6 +56,28 @@ type Snapshot struct {
 	LastCostUSD  float64
 }
 
+// SoftWarningRatio is the fraction of a configured limit that emits one
+// sanitized warning.
+const SoftWarningRatio = 0.80
+
+// SoftWarning is a one-time crossing of SoftWarningRatio of a limit. Kind is
+// "session" or "daily". It contains only numeric budget state.
+type SoftWarning struct {
+	Kind         string
+	SpentUSD     float64
+	LimitUSD     float64
+	RemainingUSD float64
+}
+
+// RemainingUSD returns the non-negative USD left under a limit.
+func RemainingUSD(limit, spent float64) float64 {
+	remaining := limit - spent
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 // DailyMeter records spend for the local calendar day. Implementations must be
 // safe for concurrent use and shared across kfuse processes. AddSpend returns
 // the persisted total for today.
@@ -77,6 +99,10 @@ type Tracker struct {
 	lastProvider  Provider
 	lastModel     string
 	lastCostUSD   float64
+
+	sessionWarned bool
+	dailyWarned   bool
+	softWarnings  []SoftWarning
 }
 
 // NewTracker creates a tracker with a positive USD session limit.
@@ -113,6 +139,8 @@ func (t *Tracker) SetDailyLimit(limitUSD float64) error {
 		return fmt.Errorf("daily budget requires persistent daily state")
 	}
 	t.dailyLimitUSD = limitUSD
+	// A new limit has a new threshold; warn again if it is crossed.
+	t.dailyWarned = false
 	return nil
 }
 
@@ -136,11 +164,67 @@ func (t *Tracker) AllowRequest() bool {
 		t.trip("state_error")
 		return false
 	}
+	t.observeDailySpend(spent)
 	if spent+1e-12 >= dailyLimit {
 		t.trip("daily_budget")
 		return false
 	}
 	return true
+}
+
+// observeDailySpend records or re-arms the daily 80% warning. Re-arming when
+// spend falls below the threshold handles midnight rollover in a long-running
+// `kfuse serve`.
+func (t *Tracker) observeDailySpend(spent float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.recordDailyWarningLocked(spent)
+}
+
+func (t *Tracker) recordDailyWarningLocked(spent float64) {
+	if t.dailyLimitUSD <= 0 {
+		return
+	}
+	if spent+1e-12 < t.dailyLimitUSD*SoftWarningRatio {
+		t.dailyWarned = false
+		return
+	}
+	if t.dailyWarned {
+		return
+	}
+	t.dailyWarned = true
+	t.softWarnings = append(t.softWarnings, SoftWarning{
+		Kind:         "daily",
+		SpentUSD:     spent,
+		LimitUSD:     t.dailyLimitUSD,
+		RemainingUSD: RemainingUSD(t.dailyLimitUSD, spent),
+	})
+}
+
+func (t *Tracker) recordSessionWarningLocked() {
+	if t.limitUSD <= 0 || t.sessionWarned {
+		return
+	}
+	if t.spentUSD+1e-12 < t.limitUSD*SoftWarningRatio {
+		return
+	}
+	t.sessionWarned = true
+	t.softWarnings = append(t.softWarnings, SoftWarning{
+		Kind:         "session",
+		SpentUSD:     t.spentUSD,
+		LimitUSD:     t.limitUSD,
+		RemainingUSD: RemainingUSD(t.limitUSD, t.spentUSD),
+	})
+}
+
+// TakeSoftWarnings drains budget threshold warnings detected so far. Each
+// session and daily threshold produces at most one warning until it re-arms.
+func (t *Tracker) TakeSoftWarnings() []SoftWarning {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	warnings := t.softWarnings
+	t.softWarnings = nil
+	return warnings
 }
 
 // Tripped reports whether the session or daily budget has been exhausted.
@@ -208,8 +292,11 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 				dailyTrip = true
 				stateError = true
 			}
-		} else if t.dailyLimitUSD > 0 && spent+1e-12 >= t.dailyLimitUSD {
-			dailyTrip = true
+		} else {
+			t.recordDailyWarningLocked(spent)
+			if t.dailyLimitUSD > 0 && spent+1e-12 >= t.dailyLimitUSD {
+				dailyTrip = true
+			}
 		}
 	}
 
@@ -218,6 +305,7 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	t.lastProvider = provider
 	t.lastModel = model
 	t.lastCostUSD = cost
+	t.recordSessionWarningLocked()
 
 	reason := ""
 	if t.spentUSD+1e-12 >= t.limitUSD {
@@ -263,6 +351,39 @@ func (t *Tracker) ChargeJSONResponseWithModel(provider Provider, modelHint strin
 		return t.ChargeUSD(provider, model, *cost)
 	}
 	return t.Charge(provider, model, usage)
+}
+
+// BudgetStatus is a lightweight view for response headers. Persistent daily
+// state is read only when a daily cap is active.
+type BudgetStatus struct {
+	LimitUSD      float64
+	SpentUSD      float64
+	DailyLimitUSD float64
+	DailySpentUSD float64
+	DailyError    string
+}
+
+// BudgetStatus returns the values needed for remaining-budget headers without
+// reading daily state when no daily cap is configured.
+func (t *Tracker) BudgetStatus() BudgetStatus {
+	t.mu.Lock()
+	status := BudgetStatus{
+		LimitUSD:      t.limitUSD,
+		SpentUSD:      t.spentUSD,
+		DailyLimitUSD: t.dailyLimitUSD,
+	}
+	meter := t.dailyMeter
+	dailyLimit := t.dailyLimitUSD
+	t.mu.Unlock()
+
+	if meter != nil && dailyLimit > 0 {
+		if spent, err := meter.DailySpent(); err != nil {
+			status.DailyError = err.Error()
+		} else {
+			status.DailySpentUSD = spent
+		}
+	}
+	return status
 }
 
 // Snapshot returns the current breaker/counter state.

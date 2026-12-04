@@ -273,6 +273,133 @@ func TestLoopZeroDisablesDetection(t *testing.T) {
 	}
 }
 
+func lookupEnv(values map[string]string) func(string) (string, bool) {
+	return func(name string) (string, bool) {
+		value, ok := values[name]
+		return value, ok
+	}
+}
+
+func TestApplyEnvOverridesConfigValues(t *testing.T) {
+	// cfg simulates values loaded from ~/.kfuse/config.yaml. CLI flags default
+	// from this resolved config, so any explicit flag still wins over env.
+	cfg := Default()
+	cfg.BudgetUSD = 1.00
+	cfg.DailyBudgetUSD = 2.00
+	cfg.Mode = "block"
+	cfg.Port = 8080
+
+	got, err := applyEnv(cfg, lookupEnv(map[string]string{
+		EnvBudget:      "3.50",
+		EnvDailyBudget: "0",
+		EnvMode:        "REDACT",
+		EnvPort:        "9090",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BudgetUSD != 3.50 || got.DailyBudgetUSD != 0 {
+		t.Fatalf("env budgets = %v/%v", got.BudgetUSD, got.DailyBudgetUSD)
+	}
+	if got.Mode != "redact" || got.Port != 9090 {
+		t.Fatalf("env mode/port = %q/%d", got.Mode, got.Port)
+	}
+}
+
+func TestApplyEnvLeavesUnsetValues(t *testing.T) {
+	cfg := Default()
+	cfg.BudgetUSD = 1.25
+	cfg.DailyBudgetUSD = 4
+	cfg.Mode = "block"
+	cfg.Port = 8080
+	got, err := applyEnv(cfg, lookupEnv(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BudgetUSD != 1.25 || got.DailyBudgetUSD != 4 || got.Mode != "block" || got.Port != 8080 {
+		t.Fatalf("unset env changed config: %+v", got)
+	}
+}
+
+func TestApplyEnvRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"zero budget", EnvBudget, "0"},
+		{"negative budget", EnvBudget, "-1"},
+		{"non-numeric budget", EnvBudget, "lots"},
+		{"NaN budget", EnvBudget, "NaN"},
+		{"infinite budget", EnvBudget, "Inf"},
+		{"empty budget", EnvBudget, ""},
+		{"negative daily budget", EnvDailyBudget, "-0.01"},
+		{"non-numeric daily budget", EnvDailyBudget, "tomorrow"},
+		{"empty daily budget", EnvDailyBudget, ""},
+		{"invalid mode", EnvMode, "allow"},
+		{"empty mode", EnvMode, ""},
+		{"zero port", EnvPort, "0"},
+		{"port too high", EnvPort, "70000"},
+		{"non-numeric port", EnvPort, "http"},
+		{"empty port", EnvPort, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := applyEnv(Default(), lookupEnv(map[string]string{test.key: test.value}))
+			if err == nil {
+				t.Fatal("expected validation error")
+			}
+			if !strings.Contains(err.Error(), test.key) {
+				t.Fatalf("error %q does not name %s", err, test.key)
+			}
+		})
+	}
+}
+
+func setTempHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
+func TestLoadAppliesEnvOverConfigFile(t *testing.T) {
+	home := setTempHome(t)
+	dir := filepath.Join(home, ".kfuse")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(file, []byte("budget: 1.00\ndaily_budget: 2.00\nmode: redact\nport: 8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvBudget, "3.00")
+	t.Setenv(EnvDailyBudget, "4.00")
+	t.Setenv(EnvMode, "block")
+	t.Setenv(EnvPort, "9090")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 3.00 || cfg.DailyBudgetUSD != 4.00 || cfg.Mode != "block" || cfg.Port != 9090 {
+		t.Fatalf("env did not override file: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidEnvAtStartup(t *testing.T) {
+	setTempHome(t)
+	t.Setenv(EnvMode, "allow")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("invalid KFUSE_MODE was accepted")
+	}
+	if !strings.Contains(err.Error(), EnvMode) {
+		t.Fatalf("error %q does not name %s", err, EnvMode)
+	}
+}
+
 func TestConfigRejectsInvalidLoopAndEnterpriseValues(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -67,6 +67,9 @@ Optional config (~/.kfuse/config.yaml):
   # team_token: <org token>
   # slack_webhook_url: https://hooks.slack.com/services/...
 
+Environment overrides (explicit CLI flags still win):
+  KFUSE_BUDGET, KFUSE_DAILY_BUDGET, KFUSE_MODE, KFUSE_PORT
+
 Local state and audit:
   ~/.kfuse/latest.log   sanitized live alerts
   ~/.kfuse/state.json   daily/session spend and finding counts

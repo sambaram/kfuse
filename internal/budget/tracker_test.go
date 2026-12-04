@@ -592,6 +592,104 @@ func TestCustomProviderAutoDetectsUsageShapes(t *testing.T) {
 	}
 }
 
+func TestSessionSoftWarningFiresOnce(t *testing.T) {
+	tracker, err := NewTracker(1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// gpt-4o input is $2.50/MTok: 200k = $0.50, 140k = $0.35.
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 200_000})
+	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
+		t.Fatalf("warned below 80%%: %+v", warnings)
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 140_000})
+
+	warnings := tracker.TakeSoftWarnings()
+	if len(warnings) != 1 {
+		t.Fatalf("warnings = %+v", warnings)
+	}
+	warning := warnings[0]
+	if warning.Kind != "session" || math.Abs(warning.SpentUSD-0.85) > epsilon ||
+		warning.LimitUSD != 1.0 || math.Abs(warning.RemainingUSD-0.15) > epsilon {
+		t.Fatalf("warning = %+v", warning)
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 20_000})
+	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
+		t.Fatalf("session warning repeated: %+v", warnings)
+	}
+}
+
+func TestDailySoftWarningFiresOnceAndRearms(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	tracker, err := NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 200_000})
+	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
+		t.Fatalf("warned below daily 80%%: %+v", warnings)
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 140_000})
+
+	warnings := tracker.TakeSoftWarnings()
+	if len(warnings) != 1 || warnings[0].Kind != "daily" {
+		t.Fatalf("daily warnings = %+v", warnings)
+	}
+	if math.Abs(warnings[0].SpentUSD-0.85) > epsilon || math.Abs(warnings[0].RemainingUSD-0.15) > epsilon {
+		t.Fatalf("daily warning = %+v", warnings[0])
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 20_000})
+	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
+		t.Fatalf("daily warning repeated: %+v", warnings)
+	}
+
+	// A daily rollover drops spend below the threshold and re-arms the warning.
+	meter.setSpent(0)
+	if !tracker.AllowRequest() {
+		t.Fatal("fresh day should admit requests")
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 340_000})
+	warnings = tracker.TakeSoftWarnings()
+	if len(warnings) != 1 || warnings[0].Kind != "daily" {
+		t.Fatalf("re-armed daily warnings = %+v", warnings)
+	}
+}
+
+func TestBudgetStatusSkipsDailyReadWithoutCap(t *testing.T) {
+	meter := &fakeDailyMeter{err: errors.New("state unavailable")}
+	tracker, err := NewTrackerWithDaily(10, meter, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 1000})
+	status := tracker.BudgetStatus()
+	if status.DailyError != "" || status.DailySpentUSD != 0 {
+		t.Fatalf("daily state read without an active cap: %+v", status)
+	}
+	if status.LimitUSD != 10 || status.SpentUSD <= 0 {
+		t.Fatalf("session status = %+v", status)
+	}
+}
+
+func TestDailySoftWarningFromAdmission(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	meter.setSpent(0.85)
+	tracker, err := NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tracker.AllowRequest() {
+		t.Fatal("85% daily spend must still admit requests")
+	}
+	warnings := tracker.TakeSoftWarnings()
+	if len(warnings) != 1 || warnings[0].Kind != "daily" {
+		t.Fatalf("admission warnings = %+v", warnings)
+	}
+	if math.Abs(warnings[0].RemainingUSD-0.15) > epsilon {
+		t.Fatalf("remaining = %v", warnings[0].RemainingUSD)
+	}
+}
+
 func TestGrokStreamingUsageMetering(t *testing.T) {
 	tracker, err := NewTracker(10)
 	if err != nil {

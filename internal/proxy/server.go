@@ -22,6 +22,9 @@ import (
 const (
 	hardStopJSON     = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
 	loopHardStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
+
+	budgetRemainingHeader = "X-Kfuse-Budget-Remaining"
+	dailyRemainingHeader  = "X-Kfuse-Daily-Remaining"
 )
 
 // Recorder receives sanitized proxy events for persistence and audit. The CLI
@@ -141,6 +144,9 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 		Transport:     s.transport,
 		ErrorLog:      log.New(s.stderr, "[kfuse proxy] ", 0),
 		ModifyResponse: func(resp *http.Response) error {
+			// Set pre-response values before any streaming body is forwarded.
+			// Non-streaming JSON accounting refreshes them after charging.
+			s.setBudgetHeaders(resp.Header)
 			if resp.Body == nil {
 				return nil
 			}
@@ -183,7 +189,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.incRequest()
-	if !s.tracker.AllowRequest() {
+	allowed := s.tracker.AllowRequest()
+	s.reportSoftWarnings()
+	if !allowed {
 		s.rejectBudget(w)
 		return
 	}
@@ -193,7 +201,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Scanning happens before forwarding and can overlap a concurrent stream
 	// that trips the breaker. Re-check to keep the admission decision honest.
-	if !s.tracker.AllowRequest() {
+	allowed = s.tracker.AllowRequest()
+	s.reportSoftWarnings()
+	if !allowed {
 		s.rejectBudget(w)
 		return
 	}
@@ -242,6 +252,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 				if signal.First {
 					s.reportLoopTrip(route.Name, signal.Model)
 				}
+				s.setBudgetHeaders(w.Header())
 				writeLoopHardStop(w)
 				return false
 			}
@@ -317,7 +328,44 @@ func (s *Server) recordSecrets(provider string, findings []scanner.Finding, bloc
 func (s *Server) rejectBudget(w http.ResponseWriter) {
 	s.incBudgetRejected()
 	s.reportTrip()
+	s.reportSoftWarnings()
+	s.setBudgetHeaders(w.Header())
 	writeHardStop(w)
+}
+
+// reportSoftWarnings drains one-time 80% threshold warnings and writes only
+// numeric budget state to the live alert log.
+func (s *Server) reportSoftWarnings() {
+	for _, warning := range s.tracker.TakeSoftWarnings() {
+		fmt.Fprintf(s.stderr,
+			"[KFUSE] budget warning: %s spend crossed %.0f%% (spent $%.6f of $%.2f, remaining $%.6f)\n",
+			warning.Kind, budget.SoftWarningRatio*100,
+			warning.SpentUSD, warning.LimitUSD, warning.RemainingUSD)
+	}
+}
+
+// setBudgetHeaders exposes non-negative remaining USD for active budgets.
+func (s *Server) setBudgetHeaders(header http.Header) {
+	status := s.tracker.BudgetStatus()
+	if status.LimitUSD > 0 {
+		header.Set(budgetRemainingHeader, formatUSD(budget.RemainingUSD(status.LimitUSD, status.SpentUSD)))
+	} else {
+		header.Del(budgetRemainingHeader)
+	}
+	if status.DailyLimitUSD > 0 {
+		remaining := budget.RemainingUSD(status.DailyLimitUSD, status.DailySpentUSD)
+		if status.DailyError != "" {
+			// The daily meter is unreadable and admission fails closed.
+			remaining = 0
+		}
+		header.Set(dailyRemainingHeader, formatUSD(remaining))
+	} else {
+		header.Del(dailyRemainingHeader)
+	}
+}
+
+func formatUSD(value float64) string {
+	return strconv.FormatFloat(value, 'f', 6, 64)
 }
 
 func (s *Server) incRequest() {
@@ -577,6 +625,8 @@ func (s *Server) trackJSONResponse(route Route, resp *http.Response) error {
 	if s.tracker.ChargeJSONResponseWithModel(route.Provider, modelHint, body) {
 		s.reportTrip()
 	}
+	s.reportSoftWarnings()
+	s.setBudgetHeaders(resp.Header)
 	return nil
 }
 
@@ -608,12 +658,15 @@ func (b *trackedSSEBody) Read(p []byte) (int, error) {
 	if b.tracker.Tripped() {
 		b.done = true
 		b.server.reportTrip()
+		b.server.reportSoftWarnings()
 		return 0, budget.ErrBudgetExceeded
 	}
 
 	n, err := b.body.Read(p)
 	if n > 0 {
-		if b.parser.Feed(p[:n]) {
+		tripped := b.parser.Feed(p[:n])
+		b.server.reportSoftWarnings()
+		if tripped {
 			b.done = true
 			b.server.reportTrip()
 			// Drop this chunk rather than forwarding bytes observed after the

@@ -104,7 +104,7 @@ detect_os() {
 		printf 'linux\n'
 		;;
 	MINGW* | MSYS* | CYGWIN* | Windows | windows)
-		fail "Windows is not supported by this installer; download the .zip from https://github.com/${REPO}/releases"
+		fail "Windows is not supported by this installer; use https://github.com/${REPO}/blob/main/scripts/install.ps1 in PowerShell"
 		;;
 	*)
 		fail "unsupported operating system: ${raw:-unknown}"
