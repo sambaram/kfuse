@@ -107,7 +107,7 @@ For a specific release:
 
 ```powershell
 $install = irm https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install.ps1
-& ([scriptblock]::Create($install)) -Version v0.1.5
+& ([scriptblock]::Create($install)) -Version v0.1.6
 ```
 
 </details>
