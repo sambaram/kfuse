@@ -15,6 +15,7 @@ const (
 	OpenAIPrefix     = "/openai"
 	GeminiPrefix     = "/gemini"
 	OpenRouterPrefix = "/openrouter"
+	GrokPrefix       = "/grok"
 	CustomPrefix     = "/custom"
 )
 
@@ -35,6 +36,7 @@ type RouterConfig struct {
 	OpenAITarget     string
 	GeminiTarget     string
 	OpenRouterTarget string
+	GrokTarget       string
 	// CustomUpstreams maps a route name to an http(s) origin.
 	CustomUpstreams map[string]string
 }
@@ -68,6 +70,9 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 	if cfg.OpenRouterTarget == "" {
 		cfg.OpenRouterTarget = config.DefaultOpenRouter
 	}
+	if cfg.GrokTarget == "" {
+		cfg.GrokTarget = config.DefaultGrok
+	}
 
 	anthropicURL, err := parseTarget("anthropic", cfg.AnthropicTarget)
 	if err != nil {
@@ -85,12 +90,17 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 	if err != nil {
 		return nil, err
 	}
+	grokURL, err := parseTarget("grok", cfg.GrokTarget)
+	if err != nil {
+		return nil, err
+	}
 
 	routes := []Route{
 		{Provider: budget.ProviderAnthropic, Prefix: AnthropicPrefix, Name: "anthropic", Target: anthropicURL},
 		{Provider: budget.ProviderOpenAI, Prefix: OpenAIPrefix, Name: "openai", Target: openAIURL},
 		{Provider: budget.ProviderGemini, Prefix: GeminiPrefix, Name: "gemini", Target: geminiURL},
 		{Provider: budget.ProviderOpenRouter, Prefix: OpenRouterPrefix, Name: "openrouter", Target: openRouterURL},
+		{Provider: budget.ProviderGrok, Prefix: GrokPrefix, Name: "grok", Target: grokURL},
 	}
 
 	names := make([]string, 0, len(cfg.CustomUpstreams))
@@ -143,7 +153,7 @@ func (r *Router) Match(path string) (Route, string, bool) {
 // UpstreamPath maps a local suffix to the target path for this route.
 func (route Route) UpstreamPath(suffix string) string {
 	switch route.Provider {
-	case budget.ProviderOpenAI:
+	case budget.ProviderOpenAI, budget.ProviderGrok:
 		return normalizeOpenAIPath(suffix)
 	case budget.ProviderOpenRouter:
 		suffix = normalizeOpenAIPath(suffix)
@@ -160,7 +170,7 @@ func (route Route) UpstreamPath(suffix string) string {
 // Chat Completions endpoint. Only that endpoint accepts stream_options.
 func (route Route) IsChatCompletionsPath(upstreamPath string) bool {
 	switch route.Provider {
-	case budget.ProviderOpenAI:
+	case budget.ProviderOpenAI, budget.ProviderGrok:
 		return strings.TrimSuffix(upstreamPath, "/") == "/v1/chat/completions"
 	case budget.ProviderOpenRouter:
 		path := strings.TrimPrefix(upstreamPath, "/api")

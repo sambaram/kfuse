@@ -36,9 +36,17 @@ type Options struct {
 	OpenAIUpstream     string
 	GeminiUpstream     string
 	OpenRouterUpstream string
+	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
+	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
+	LoopThreshold int
+	LoopWindowSec int
+	// Optional enterprise policy sync and sanitized webhook alerts.
+	ControlPlaneURL string
+	TeamToken       string
+	SlackWebhookURL string
 	// LogPath overrides the live-alert log location. Empty means
 	// ~/.kfuse/latest.log.
 	LogPath string
@@ -61,6 +69,7 @@ type Summary struct {
 	RedactedRequests int64
 	BlockedRequests  int64
 	BudgetRejected   int64
+	LoopRejected     int64
 	Requests         int64
 	LogPath          string
 	LogErr           string
@@ -125,8 +134,14 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		OpenAIUpstream:     opts.OpenAIUpstream,
 		GeminiUpstream:     opts.GeminiUpstream,
 		OpenRouterUpstream: opts.OpenRouterUpstream,
+		GrokUpstream:       opts.GrokUpstream,
 		CustomUpstreams:    opts.CustomUpstreams,
 		Allowlist:          opts.Allowlist,
+		LoopThreshold:      opts.LoopThreshold,
+		LoopWindowSec:      opts.LoopWindowSec,
+		ControlPlaneURL:    opts.ControlPlaneURL,
+		TeamToken:          opts.TeamToken,
+		SlackWebhookURL:    opts.SlackWebhookURL,
 		LogPath:            opts.LogPath,
 		StatePath:          opts.StatePath,
 		AuditPath:          opts.AuditPath,
@@ -160,7 +175,8 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	fmt.Fprintf(sess.ui, "[KFUSE] listening on %s (loopback only)\n", listener.Addr().String())
 	fmt.Fprintf(sess.ui, "[KFUSE] ANTHROPIC_BASE_URL=%s\n", anthropicBase)
 	fmt.Fprintf(sess.ui, "[KFUSE] OPENAI_BASE_URL=%s\n", openAIBase)
-	fmt.Fprintf(sess.ui, "[KFUSE] endpoints: %s%s %s%s\n", baseURL, proxy.GeminiPrefix, baseURL, proxy.OpenRouterPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] endpoints: %s%s %s%s %s%s\n",
+		baseURL, proxy.GeminiPrefix, baseURL, proxy.OpenRouterPrefix, baseURL, proxy.GrokPrefix)
 	for _, route := range sess.handler.Routes() {
 		if strings.HasPrefix(route.Name, "custom/") {
 			fmt.Fprintf(sess.ui, "[KFUSE] endpoint : %s%s\n", baseURL, route.Prefix)
@@ -237,6 +253,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		RedactedRequests: stats.RedactedRequests,
 		BlockedRequests:  stats.BlockedRequests,
 		BudgetRejected:   stats.BudgetRejected,
+		LoopRejected:     stats.LoopRejected,
 		Requests:         stats.Requests,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
@@ -278,6 +295,9 @@ func printSummary(w io.Writer, summary Summary) {
 	fmt.Fprintf(w, "[KFUSE] secret actions : %d redacted, %d blocked\n", summary.RedactedRequests, summary.BlockedRequests)
 	if summary.BudgetRejected > 0 {
 		fmt.Fprintf(w, "[KFUSE] requests refused by breaker: %d\n", summary.BudgetRejected)
+	}
+	if summary.LoopRejected > 0 {
+		fmt.Fprintf(w, "[KFUSE] requests stopped by loop breaker: %d\n", summary.LoopRejected)
 	}
 	switch {
 	case summary.LogPath != "" && summary.LogErr == "":

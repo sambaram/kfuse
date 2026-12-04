@@ -17,7 +17,7 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.2.0"
+var version = "0.1.6"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
@@ -47,6 +47,7 @@ Endpoints for serve (default port 8787):
   http://127.0.0.1:8787/openai
   http://127.0.0.1:8787/gemini
   http://127.0.0.1:8787/openrouter
+  http://127.0.0.1:8787/grok
   http://127.0.0.1:8787/custom/<name>
 
 Optional config (~/.kfuse/config.yaml):
@@ -54,11 +55,17 @@ Optional config (~/.kfuse/config.yaml):
   daily_budget: 0.00               # 0 disables the persistent daily cap
   mode: redact
   port: 8787
+  loop_threshold: 3                # identical payloads before a loop hard stop
+  loop_window_sec: 60              # sliding window; 0 disables loop detection
   gemini_upstream: https://generativelanguage.googleapis.com
   openrouter_upstream: https://openrouter.ai
+  grok_upstream: https://api.x.ai
   custom_upstreams:                # /custom/<name>/... routes
     litellm: http://127.0.0.1:4000
   allowlist: AKIAIOSFODNN7EXAMPLE   # substring, or "re:<pattern>"; repeatable
+  # control_plane_url: https://kfuse.example.com
+  # team_token: <org token>
+  # slack_webhook_url: https://hooks.slack.com/services/...
 
 Local state and audit:
   ~/.kfuse/latest.log   sanitized live alerts
@@ -88,6 +95,7 @@ Cursor. Point their custom base URL at:
   http://127.0.0.1:<port>/openai
   http://127.0.0.1:<port>/gemini
   http://127.0.0.1:<port>/openrouter
+  http://127.0.0.1:<port>/grok
   http://127.0.0.1:<port>/custom/<name>
 
 Flags:
@@ -203,8 +211,14 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		OpenAIUpstream:     cfg.OpenAIUpstream,
 		GeminiUpstream:     cfg.GeminiUpstream,
 		OpenRouterUpstream: cfg.OpenRouterUpstream,
+		GrokUpstream:       cfg.GrokUpstream,
 		CustomUpstreams:    cfg.CustomUpstreams,
 		Allowlist:          cfg.Allowlist,
+		LoopThreshold:      cfg.LoopThreshold,
+		LoopWindowSec:      cfg.LoopWindowSec,
+		ControlPlaneURL:    cfg.ControlPlaneURL,
+		TeamToken:          cfg.TeamToken,
+		SlackWebhookURL:    cfg.SlackWebhookURL,
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -283,8 +297,14 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		OpenAIUpstream:     cfg.OpenAIUpstream,
 		GeminiUpstream:     cfg.GeminiUpstream,
 		OpenRouterUpstream: cfg.OpenRouterUpstream,
+		GrokUpstream:       cfg.GrokUpstream,
 		CustomUpstreams:    cfg.CustomUpstreams,
 		Allowlist:          cfg.Allowlist,
+		LoopThreshold:      cfg.LoopThreshold,
+		LoopWindowSec:      cfg.LoopWindowSec,
+		ControlPlaneURL:    cfg.ControlPlaneURL,
+		TeamToken:          cfg.TeamToken,
+		SlackWebhookURL:    cfg.SlackWebhookURL,
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1

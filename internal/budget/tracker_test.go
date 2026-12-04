@@ -181,6 +181,10 @@ func TestPriceTableLookupAndFallback(t *testing.T) {
 		{ProviderGemini, "models/gemini-2.5-pro", 1.25, 10, true},
 		{ProviderOpenRouter, "openai/gpt-5.4", 2.5, 15, true},
 		{ProviderOpenRouter, "anthropic/claude-3.5-sonnet", 3, 15, true},
+		{ProviderGrok, "grok-3", 3, 15, true},
+		{ProviderGrok, "grok-3-mini", 0.30, 0.50, true},
+		{ProviderGrok, "grok-4", 3, 15, true},
+		{ProviderGrok, "grok-future-model", 5, 25, false},
 		{ProviderOpenAI, "brand-new-model", 30, 180, false},
 		{ProviderGemini, "gemini-from-the-future", 1.25, 10, false},
 	}
@@ -585,6 +589,41 @@ func TestCustomProviderAutoDetectsUsageShapes(t *testing.T) {
 				t.Fatalf("spent = %.12f, want %.12f", got, test.want)
 			}
 		})
+	}
+}
+
+func TestGrokStreamingUsageMetering(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser := NewStreamParser(ProviderGrok, tracker)
+	parser.Feed([]byte(`data: {"model":"grok-3","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100}}` + "\n\n"))
+	want := (1000*3.0 + 100*15.0) / 1e6
+	snapshot := tracker.Snapshot()
+	if math.Abs(snapshot.SpentUSD-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", snapshot.SpentUSD, want)
+	}
+	if snapshot.LastProvider != ProviderGrok || snapshot.LastModel != "grok-3" {
+		t.Fatalf("last charge = %s/%s", snapshot.LastProvider, snapshot.LastModel)
+	}
+}
+
+func TestGrokJSONUsageNormalizesCachedTokens(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"model":"grok-3-mini","usage":{
+		"prompt_tokens":2000000,"completion_tokens":1000000,
+		"prompt_tokens_details":{"cached_tokens":500000}}}`)
+	if tracker.ChargeJSONResponse(ProviderGrok, body) {
+		t.Fatal("budget tripped unexpectedly")
+	}
+	// 1.5M input at $0.30 + 0.5M cached at $0.075 + 1M output at $0.50.
+	want := (1_500_000*0.30 + 500_000*0.075 + 1_000_000*0.50) / 1e6
+	if got := tracker.Snapshot().SpentUSD; math.Abs(got-want) > epsilon {
+		t.Fatalf("spent = %.12f, want %.12f", got, want)
 	}
 }
 

@@ -4,8 +4,10 @@
 runs a loopback HTTP reverse proxy that scans outbound JSON bodies for
 credentials and enforces real-time session and persistent daily USD budgets on
 streamed and non-streamed usage. It routes Anthropic, OpenAI, Gemini,
-OpenRouter, and user-defined custom upstreams, and writes sanitized state and
-audit records. `kfuse run` launches a child process behind the proxy;
+OpenRouter, xAI Grok, and user-defined custom upstreams, detects repeated
+agent retry payloads before forwarding, and writes sanitized state and audit
+records. Optional enterprise policy sync and Slack/Discord alerts emit only
+sanitized metadata. `kfuse run` launches a child process behind the proxy;
 `kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse status`,
 `kfuse watch`, and `kfuse audit` inspect local accounting.
 
@@ -26,8 +28,10 @@ internal/cli/signals_*  Platform-specific signal notification/forwarding
 .goreleaser.yaml        Cross-platform build/archive config
 .github/workflows/release.yml  Tag-driven release pipeline
 internal/proxy/router.go  Multi-provider route matching + provider path mapping
-internal/proxy/server.go  ReverseProxy, scan + stream_options injection,
+internal/proxy/server.go  ReverseProxy, loop + scan + stream_options injection,
                           SSE/JSON usage taps, recorder events, 403/429
+internal/guard/loop.go    Semantic request-loop fingerprints + sliding window
+internal/enterprise/enterprise.go  Optional policy sync + sanitized alerts
 internal/scanner/rules.go     Credential regexes + Shannon entropy rule
 internal/scanner/allowlist.go Substring/regex allowlist + built-in doc examples
 internal/scanner/redactor.go  JSON walker, markers, session-log banners, block/redact result
@@ -49,8 +53,10 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    overrides; `init` creates the config file; `status`, `watch`, and `audit`
    read local state/audit without starting the proxy.
 2. The shared session builds the persistent daily meter, `budget.Tracker`,
-   `scanner.Scanner`, sanitized `audit.Logger`, and `proxy.Server` with the
-   live-alert log. Runner then binds `127.0.0.1:0` and starts `http.Server`.
+   `scanner.Scanner`, `guard.Detector`, sanitized `audit.Logger`, and
+   `proxy.Server` with the live-alert log. Optional enterprise policy sync
+   starts in the background. Runner then binds `127.0.0.1:0` and starts
+   `http.Server`.
 3. Runner merges `os.Environ()` with overrides for:
    - `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/anthropic`
    - `OPENAI_BASE_URL=http://127.0.0.1:<port>/openai`
@@ -60,16 +66,19 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    Windows relies on the shared console for Ctrl+C and escalates a second
    signal to kill.
 5. On a proxied request:
-   - route match + prefix strip; OpenRouter paths are rooted at `/api`, custom
-     routes preserve the suffix after `/custom/<name>`;
+   - route match + prefix strip; Grok paths normalize to `/v1`, OpenRouter
+     paths are rooted at `/api`, custom routes preserve the suffix after
+     `/custom/<name>`;
    - if the session breaker is tripped or persisted daily spend has reached
      `daily_budget`: 429 immediately;
    - scan sensitive URL query values before forwarding; on the built-in Gemini
      route the `?key=` auth value is excluded and restored untouched;
-   - if JSON: read the body, decode all strings, apply rules, append a sanitized
-     banner to the session log, then either rewrite the body (redact) or return
-     403 (block);
-   - for streaming OpenAI and OpenRouter Chat Completions requests, inject
+   - if JSON: read the body; hash the model plus the last user/tool-result
+     content for loop detection and return the exact loop 429 once the
+     threshold is crossed; then decode all strings, apply rules, append a
+     sanitized banner to the session log, and either rewrite the body (redact)
+     or return 403 (block);
+   - for streaming OpenAI, OpenRouter, and Grok Chat Completions requests, inject
      `stream_options.include_usage=true` after scanning/redaction, preserving
      existing `stream_options` fields; Responses and custom routes are
      untouched;
@@ -89,8 +98,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
      normalization and table as streams. The body, status, and headers are
      forwarded unchanged; the already-billed response finishes in full and a
      trip makes future requests receive 429.
-7. Child exit shuts the HTTP server down (3s grace), ends the persisted
-   session, appends a `session_summary` audit event, then prints a summary
+7. Child exit shuts the HTTP server down (3s grace), stops policy sync, ends
+   the persisted session, appends a `session_summary` audit event, flushes
+   enterprise alerts, then prints a summary
    (including log/state/audit paths) to stderr. Live alerts never touch the
    child's terminal.
 8. `kfuse serve` uses the same session on `127.0.0.1:<port>` (default 8787),
@@ -181,6 +191,22 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 23. **`status` and `watch` are read-only.** Never mutate state or audit while
     reporting. `watch` is the only ANSI surface and must restore the terminal
     cursor on every exit, including Ctrl+C.
+24. **Loop detection is semantic and content-free.** Fingerprints are SHA-256
+    over the model plus the last user/tool-result content; never retain or
+    persist payload text. Threshold/window zero disables detection. The trip
+    body is exactly
+    `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
+    and emits one `loop_trip` audit event per threshold crossing.
+25. **Enterprise payloads are sanitized metadata only.** Webhooks and
+    control-plane uploads contain no prompts, request bodies, or secret
+    values; the team token is sent only in `Authorization` and never logged.
+26. **Remote policy is fail-open.** Fetch/decode/validate/apply failures leave
+    the last local or successfully applied policy active. Policy updates are
+    atomic in memory and may only change `daily_budget`, `mode`, org
+    `allowlist`, and org `custom_patterns`.
+27. **Grok is an explicit OpenAI-compatible route.** `/grok/...` maps only to
+    the configured `grok_upstream` origin (default `https://api.x.ai`) with a
+    `/v1` path; it must never derive an upstream from the request path.
 
 ## Pricing and rules
 
@@ -195,6 +221,11 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 - Gemini `cachedContentTokenCount` is a subset of `promptTokenCount`; normalize
   it the same way. Add `thoughtsTokenCount` to output because thinking tokens
   are billed at the output rate.
+- Grok is OpenAI-compatible: normalize `prompt_tokens`, cached prompt tokens,
+  and `completion_tokens` exactly like OpenAI. `grok-3`, `grok-3-mini`, and
+  `grok-4` are in the price table; unknown Grok models use the conservative
+  Grok fallback. Streaming Chat Completions gets the same
+  `stream_options.include_usage` injection as OpenAI.
 - OpenRouter's `usage.cost` is authoritative USD. Charge it through
   `Tracker.ChargeUSD` using per-stream high-water deltas instead of token
   pricing; fall back to the table only when the field is absent. Never charge
@@ -242,8 +273,14 @@ Current coverage is package-level:
   base64 wrapping, URL query values, common source-code false positives,
   block/redact, placeholder dedupe, malformed JSON fallback, warning redaction,
   allowlist defaults/substring/regex/fail-closed validation.
-- proxy: prefix stripping, OpenAI `/v1` normalization, OpenRouter `/api`
-  mapping, Gemini query-auth exemption, custom route mapping, content length,
+- guard: threshold tripping, sliding-window expiry, content/model separation,
+  tool_result and Responses input fingerprints, disabled mode.
+- enterprise: sanitized webhook payload keys, Discord `content`, Bearer event
+  upload, policy fetch/validation, fail-open unreachable policy, async
+  non-blocking notifications.
+- proxy: prefix stripping, OpenAI/Grok `/v1` normalization, OpenRouter `/api`
+  mapping, Gemini query-auth exemption, custom route mapping, loop 429 with
+  exact body and no upstream contact, content length,
   `stream_options.include_usage` injection/preservation for OpenAI/OpenRouter,
   Gemini/OpenRouter/custom JSON and SSE metering, daily 429 before upstream,
   recorder event sanitization, real-time flush, block before upstream, stream

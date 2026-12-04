@@ -6,14 +6,19 @@ ifeq ($(OS),Windows_NT)
 EXE := .exe
 endif
 BINARY := $(BIN_DIR)/kfuse$(EXE)
+SERVER_BINARY := $(BIN_DIR)/kfuse-server$(EXE)
 
-.PHONY: all build test test-race vet fmt install clean install-script demo
+.PHONY: all build build-server test test-race vet fmt install clean install-script demo
 
-all: build
+all: build build-server
 
 build:
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/kfuse
+
+build-server:
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(SERVER_BINARY) ./cmd/kfuse-server
 
 test:
 	$(GO) test -count=1 ./...

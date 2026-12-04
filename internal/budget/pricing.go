@@ -15,6 +15,7 @@ const (
 	ProviderOpenAI     Provider = "openai"
 	ProviderGemini     Provider = "gemini"
 	ProviderOpenRouter Provider = "openrouter"
+	ProviderGrok       Provider = "grok"
 	// ProviderCustom covers user-defined /custom/<name> routes. Usage from a
 	// custom gateway is auto-detected as Anthropic, OpenAI, Gemini, or
 	// OpenRouter shaped.
@@ -118,6 +119,13 @@ var pricing = map[string]ModelPrice{
 	"gemini-1.5-pro":        {1.25, 5, 0, 0.3125},
 	"gemini-1.5-flash":      {0.075, 0.30, 0, 0.01875},
 
+	// xAI Grok (USD / MTok): input, output, no separate cache-write charge,
+	// cached input. Rates verified on 2026-12-04 from
+	// https://docs.x.ai/docs/models.
+	"grok-4":      {3, 15, 0, 0.75},
+	"grok-3":      {3, 15, 0, 0.75},
+	"grok-3-mini": {0.30, 0.50, 0, 0.075},
+
 	// Dotted OpenRouter/Anthropic aliases.
 	"claude-3.7-sonnet": {3, 15, 3.75, 0.30},
 	"claude-3.5-sonnet": {3, 15, 3.75, 0.30},
@@ -132,6 +140,7 @@ var fallbackPrices = map[Provider]ModelPrice{
 	ProviderOpenAI:     {Input: 30, Output: 180, CacheWrite: 0, CacheRead: 7.50},
 	ProviderGemini:     {Input: 1.25, Output: 10, CacheWrite: 0, CacheRead: 0.125},
 	ProviderOpenRouter: {Input: 30, Output: 180, CacheWrite: 0, CacheRead: 7.50},
+	ProviderGrok:       {Input: 5, Output: 25, CacheWrite: 0, CacheRead: 1.25},
 	ProviderCustom:     {Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50},
 }
 

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -8,6 +9,8 @@ import (
 
 	"github.com/sambaram/kfuse/internal/audit"
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/enterprise"
+	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
@@ -23,11 +26,19 @@ type sessionConfig struct {
 	OpenAIUpstream     string
 	GeminiUpstream     string
 	OpenRouterUpstream string
+	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
-	LogPath            string
-	StatePath          string
-	AuditPath          string
+	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
+	LoopThreshold int
+	LoopWindowSec int
+	// Optional enterprise features.
+	ControlPlaneURL string
+	TeamToken       string
+	SlackWebhookURL string
+	LogPath         string
+	StatePath       string
+	AuditPath       string
 }
 
 // session wires the tracker, scanner, proxy, live-alert log, persistent state,
@@ -36,11 +47,15 @@ type sessionConfig struct {
 type session struct {
 	ui      *lockedWriter
 	tracker *budget.Tracker
+	scanner *scanner.Scanner
+	loop    *guard.Detector
 	handler *proxy.Server
 	alerts  *alertLog
 	live    io.Writer
 	logPath string
 	logErr  string
+	team    *enterprise.Client
+	policy  context.CancelFunc
 
 	state     *state.Store
 	statePath string
@@ -114,6 +129,10 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.tracker = tracker
+	sess.loop = guard.New(guard.Config{
+		Threshold: cfg.LoopThreshold,
+		Window:    time.Duration(cfg.LoopWindowSec) * time.Second,
+	})
 
 	if alerts != nil {
 		fmt.Fprintf(live, "[KFUSE] session started %s | budget $%.2f | mode %s\n",
@@ -132,15 +151,18 @@ func newSession(cfg sessionConfig) (*session, error) {
 		sess.closeLocalLogs()
 		return nil, err
 	}
+	sess.scanner = secretScanner
 
 	handler, err := proxy.New(proxy.Config{
 		AnthropicTarget:  cfg.AnthropicUpstream,
 		OpenAITarget:     cfg.OpenAIUpstream,
 		GeminiTarget:     cfg.GeminiUpstream,
 		OpenRouterTarget: cfg.OpenRouterUpstream,
+		GrokTarget:       cfg.GrokUpstream,
 		CustomUpstreams:  cfg.CustomUpstreams,
 		Tracker:          tracker,
 		Scanner:          secretScanner,
+		Loop:             sess.loop,
 		Recorder:         sess,
 		Stderr:           live,
 	})
@@ -149,12 +171,73 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.handler = handler
+
+	teamClient, err := enterprise.New(enterprise.Options{
+		ControlPlaneURL: cfg.ControlPlaneURL,
+		TeamToken:       cfg.TeamToken,
+		SlackWebhookURL: cfg.SlackWebhookURL,
+		Warn:            live,
+	})
+	if err != nil {
+		sess.closeLocalLogs()
+		return nil, err
+	}
+	sess.team = teamClient
+	if teamClient != nil && cfg.ControlPlaneURL != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		sess.policy = cancel
+		go teamClient.RunPolicySync(ctx, sess.applyRemotePolicy)
+	}
 	return sess, nil
+}
+
+// applyRemotePolicy atomically applies the org policy to the in-memory scanner
+// and daily cap. Local config remains the fallback whenever a fetch fails.
+func (s *session) applyRemotePolicy(policy enterprise.Policy) error {
+	override := scanner.PolicyOverride{Allowlist: policy.Allowlist}
+	if policy.Mode != "" {
+		mode, err := scanner.ParseMode(policy.Mode)
+		if err != nil {
+			return err
+		}
+		override.Mode = mode
+	}
+	override.Rules = make([]scanner.RuleSpec, 0, len(policy.CustomPatterns))
+	for _, pattern := range policy.CustomPatterns {
+		override.Rules = append(override.Rules, scanner.RuleSpec{
+			Type:    "ORG_SECRET_PATTERN",
+			Pattern: pattern,
+		})
+	}
+	if err := s.scanner.SetPolicyOverride(override); err != nil {
+		return err
+	}
+	if policy.DailyBudgetUSD != nil {
+		if err := s.tracker.SetDailyLimit(*policy.DailyBudgetUSD); err != nil {
+			return err
+		}
+	}
+
+	budgetText := "unchanged"
+	if policy.DailyBudgetUSD != nil {
+		budgetText = fmt.Sprintf("$%.2f", *policy.DailyBudgetUSD)
+	}
+	fmt.Fprintf(s.live, "[KFUSE] remote policy applied: daily=%s mode=%s allowlist=%d patterns=%d\n",
+		budgetText, s.scanner.Mode(), len(policy.Allowlist), len(policy.CustomPatterns))
+	return nil
 }
 
 // closeLocalLogs releases resources after a construction failure. It is safe
 // to call before the handler exists.
 func (s *session) closeLocalLogs() {
+	if s.policy != nil {
+		s.policy()
+		s.policy = nil
+	}
+	if s.team != nil {
+		s.team.Close()
+		s.team = nil
+	}
 	if s.state != nil {
 		_ = s.state.EndSession()
 		s.state = nil
@@ -206,9 +289,6 @@ func (s *session) RecordSecrets(provider string, findings []scanner.Finding, blo
 			s.warnState(err)
 		}
 	}
-	if s.audit == nil {
-		return
-	}
 	eventType := audit.EventSecretRedacted
 	action := "redacted"
 	if blocked {
@@ -219,15 +299,12 @@ func (s *session) RecordSecrets(provider string, findings []scanner.Finding, blo
 		// One event per occurrence so audit summaries count secrets, not
 		// requests.
 		for occurrence := 0; occurrence < finding.Count; occurrence++ {
-			if err := s.audit.Log(audit.Event{
+			s.logAudit(audit.Event{
 				EventType:   eventType,
 				Provider:    provider,
 				SecretType:  finding.Type,
 				ActionTaken: action,
-			}); err != nil {
-				s.warnAudit(err)
-				return
-			}
+			})
 		}
 	}
 }
@@ -239,16 +316,39 @@ func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
 			s.warnState(err)
 		}
 	}
-	if s.audit == nil {
-		return
-	}
-	if err := s.audit.Log(audit.Event{
+	s.logAudit(audit.Event{
 		EventType:        audit.EventBudgetTrip,
 		Provider:         string(snapshot.LastProvider),
 		Model:            snapshot.LastModel,
 		EstimatedCostUSD: snapshot.SpentUSD,
 		ActionTaken:      "hard_stop",
-	}); err != nil {
+	})
+}
+
+// RecordLoopTrip appends the semantic-loop hard-stop event.
+func (s *session) RecordLoopTrip(provider, model string) {
+	s.logAudit(audit.Event{
+		EventType:   audit.EventLoopTrip,
+		Provider:    provider,
+		Model:       model,
+		ActionTaken: "hard_stop",
+	})
+}
+
+// logAudit timestamps one sanitized event, fans it out to the enterprise
+// control plane/webhook, and appends it to the local audit log. A nil audit
+// logger or disabled enterprise client is fine.
+func (s *session) logAudit(event audit.Event) {
+	if event.Timestamp == "" {
+		event.Timestamp = time.Now().Format(time.RFC3339)
+	}
+	if s.team != nil {
+		s.team.Notify(event)
+	}
+	if s.audit == nil {
+		return
+	}
+	if err := s.audit.Log(event); err != nil {
 		s.warnAudit(err)
 	}
 }
@@ -295,18 +395,26 @@ func (s *session) warnAudit(err error) {
 // session files. It is idempotent and must run after the HTTP server stops.
 func (s *session) shutdown(endLine string) {
 	s.closeOnce.Do(func() {
+		if s.policy != nil {
+			s.policy()
+			s.policy = nil
+		}
 		snapshot := budget.Snapshot{}
 		if s.tracker != nil {
 			snapshot = s.tracker.Snapshot()
 		}
-		if s.audit != nil {
-			if err := s.audit.Log(audit.Event{
+		if s.audit != nil || s.team != nil {
+			s.logAudit(audit.Event{
 				EventType:        audit.EventSessionSummary,
 				EstimatedCostUSD: snapshot.SpentUSD,
 				ActionTaken:      "session_end",
-			}); err != nil {
-				s.warnAudit(err)
-			}
+			})
+		}
+		if s.team != nil {
+			s.team.Close()
+			s.team = nil
+		}
+		if s.audit != nil {
 			_ = s.audit.Close()
 			s.audit = nil
 		}

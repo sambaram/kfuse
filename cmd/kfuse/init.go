@@ -16,7 +16,8 @@ const initUsage = `Usage:
   kfuse init
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
-port: 8787) if it does not already exist, then prints setup snippets for
+port: 8787, loop_threshold: 3, loop_window_sec: 60) if it does not already
+exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 
 Flags:
@@ -113,12 +114,18 @@ daily_budget: 0.00
 mode: redact
 port: %d
 
+# Semantic loop breaker: identical model + last user/tool_result payloads.
+# Set loop_threshold to 0 (or loop_window_sec to 0) to disable detection.
+loop_threshold: 3
+loop_window_sec: 60
+
 # Upstream origins (defaults shown). Override for a proxy, a regional
 # endpoint, or a local gateway. They must be http(s) origins without a path.
 # anthropic_upstream: https://api.anthropic.com
 # openai_upstream: https://api.openai.com
 # gemini_upstream: https://generativelanguage.googleapis.com
 # openrouter_upstream: https://openrouter.ai
+# grok_upstream: https://api.x.ai
 
 # Additional routes: /custom/<name>/... -> origin.
 # custom_upstreams:
@@ -128,6 +135,11 @@ port: %d
 # substring, or a regular expression when prefixed with "re:". Repeat the key
 # as needed.
 # allowlist: AKIAIOSFODNN7EXAMPLE
+
+# Optional enterprise policy sync and sanitized Slack/Discord alerts.
+# control_plane_url: https://kfuse.example.com
+# team_token: <org token>
+# slack_webhook_url: https://hooks.slack.com/services/...
 `, initDefaultBudget, config.DefaultPort)
 
 	if _, err := io.WriteString(f, content); err != nil {
@@ -173,5 +185,6 @@ func printSetupSnippets(w io.Writer, port int, goos string) {
 	fmt.Fprintln(w, "\nGemini / OpenRouter / custom upstreams")
 	fmt.Fprintf(w, "  Gemini     : %s/gemini\n", base)
 	fmt.Fprintf(w, "  OpenRouter : %s/openrouter\n", base)
+	fmt.Fprintf(w, "  Grok       : %s/grok\n", base)
 	fmt.Fprintf(w, "  Custom     : %s/custom/<name>  (configure custom_upstreams)\n", base)
 }

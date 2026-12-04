@@ -227,3 +227,33 @@ func TestMissingAuditFileIsEmpty(t *testing.T) {
 		t.Fatalf("events = %+v", events)
 	}
 }
+
+func TestLoopTripEventIsAllowedAndSummarized(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Log(Event{
+		EventType:   EventLoopTrip,
+		Provider:    "anthropic",
+		Model:       "claude-opus-5",
+		ActionTaken: "hard_stop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].EventType != EventLoopTrip {
+		t.Fatalf("events = %+v", events)
+	}
+	summary := Summarize(events)
+	if summary.LoopTrips != 1 || summary.BudgetTrips != 0 {
+		t.Fatalf("summary = %+v", summary)
+	}
+}

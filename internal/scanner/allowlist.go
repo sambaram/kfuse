@@ -59,16 +59,16 @@ func compileAllowlist(entries []string) ([]allowEntry, error) {
 // isAllowlisted reports whether a candidate credential matches any allowlist
 // entry. Quoted forms are checked too because the env-assignment rule can
 // capture surrounding quotes that the entropy rule later trims.
-func (s *Scanner) isAllowlisted(secret string) bool {
-	if s.matchAllowlist(secret) {
+func isAllowlisted(allow []allowEntry, secret string) bool {
+	if matchAllowlist(allow, secret) {
 		return true
 	}
 	trimmed := strings.Trim(secret, `"'`)
-	return trimmed != secret && s.matchAllowlist(trimmed)
+	return trimmed != secret && matchAllowlist(allow, trimmed)
 }
 
-func (s *Scanner) matchAllowlist(candidate string) bool {
-	for _, entry := range s.allow {
+func matchAllowlist(allow []allowEntry, candidate string) bool {
+	for _, entry := range allow {
 		if entry.re != nil {
 			if entry.re.MatchString(candidate) {
 				return true

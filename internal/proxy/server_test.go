@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
 
@@ -50,6 +51,11 @@ func newFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Ha
 
 func newRecorderFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Handler, recorder Recorder) *fixture {
 	t.Helper()
+	return newConfiguredFixture(t, mode, limit, upstream, recorder, nil)
+}
+
+func newConfiguredFixture(t *testing.T, mode scanner.Mode, limit float64, upstream http.Handler, recorder Recorder, loop *guard.Detector) *fixture {
+	t.Helper()
 	upstreamServer := httptest.NewServer(upstream)
 
 	tracker, err := budget.NewTracker(limit)
@@ -66,9 +72,11 @@ func newRecorderFixture(t *testing.T, mode scanner.Mode, limit float64, upstream
 		OpenAITarget:     upstreamServer.URL,
 		GeminiTarget:     upstreamServer.URL,
 		OpenRouterTarget: upstreamServer.URL,
+		GrokTarget:       upstreamServer.URL,
 		CustomUpstreams:  map[string]string{"litellm": upstreamServer.URL},
 		Tracker:          tracker,
 		Scanner:          scannerInstance,
+		Loop:             loop,
 		Recorder:         recorder,
 		Stderr:           warnings,
 	})
@@ -110,6 +118,9 @@ func TestRoutesStripPrefixAndNormalizeOpenAIV1(t *testing.T) {
 		{"/openai/v1/chat/completions", "/v1/chat/completions"},
 		{"/openai/chat/completions", "/v1/chat/completions"},
 		{"/openai/custom/path", "/custom/path"},
+		{"/grok/v1/chat/completions", "/v1/chat/completions"},
+		{"/grok/chat/completions", "/v1/chat/completions"},
+		{"/grok/v1/models", "/v1/models"},
 	}
 	for _, test := range tests {
 		resp, err := client.Get(f.front.URL + test.localPath)
@@ -1044,6 +1055,7 @@ type captureRecorder struct {
 	findings []scanner.Finding
 	blocked  bool
 	trips    []budget.Snapshot
+	loops    []string
 }
 
 func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Finding, blocked bool) {
@@ -1058,6 +1070,18 @@ func (r *captureRecorder) RecordBudgetTrip(snapshot budget.Snapshot) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.trips = append(r.trips, snapshot)
+}
+
+func (r *captureRecorder) RecordLoopTrip(provider, model string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.loops = append(r.loops, provider+"/"+model)
+}
+
+func (r *captureRecorder) loopsSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.loops...)
 }
 
 func (r *captureRecorder) secretsSnapshot() (string, []scanner.Finding, bool) {
@@ -1444,5 +1468,143 @@ func TestRecorderReceivesSanitizedSecretAndTripEvents(t *testing.T) {
 	}
 	if trips[0].TripReason != "session_budget" || trips[0].LastModel != "claude-opus-5-5" {
 		t.Fatalf("trip snapshot = %+v", trips[0])
+	}
+}
+
+func TestGrokStreamingChatInjectsUsageAndMeters(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		seenPath string
+		seenBody []byte
+	)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seenPath = r.URL.Path
+		seenBody = body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"model\":\"grok-3\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":1000000}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	f := newFixture(t, scanner.ModeRedact, 100, upstream)
+
+	resp, err := f.client().Post(f.front.URL+"/grok/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"grok-3","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	mu.Lock()
+	gotPath, gotBody := seenPath, append([]byte(nil), seenBody...)
+	mu.Unlock()
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("Grok upstream path = %q", gotPath)
+	}
+	if !bytes.Contains(gotBody, []byte(`"include_usage":true`)) {
+		t.Fatalf("stream_options not injected: %s", gotBody)
+	}
+	snapshot := f.tracker.Snapshot()
+	// grok-3: $3 input + $15 output per MTok, one million of each.
+	if math.Abs(snapshot.SpentUSD-18) > 1e-9 {
+		t.Fatalf("Grok spend = %f, want 18", snapshot.SpentUSD)
+	}
+}
+
+func TestLoopBreakerStopsRepeatedPayloads(t *testing.T) {
+	var hits int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	recorder := &captureRecorder{}
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	detector := guard.New(guard.Config{
+		Threshold: 3,
+		Window:    time.Minute,
+		Now:       func() time.Time { return now },
+	})
+	f := newConfiguredFixture(t, scanner.ModeRedact, 10, upstream, recorder, detector)
+	body := `{"model":"claude-opus-5","messages":[{"role":"user","content":"same failing test"}]}`
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d status = %d", attempt, resp.StatusCode)
+		}
+	}
+
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("loop trip status = %d, want 429", resp.StatusCode)
+	}
+	if string(got) != loopHardStopJSON {
+		t.Fatalf("loop 429 body = %q, want %q", got, loopHardStopJSON)
+	}
+	if atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("upstream hits = %d, want 2 (loop request must not be forwarded)", hits)
+	}
+	loops := recorder.loopsSnapshot()
+	if len(loops) != 1 || loops[0] != "anthropic/claude-opus-5" {
+		t.Fatalf("loop recorder events = %v", loops)
+	}
+	if stats := f.proxy.Stats(); stats.LoopRejected != 1 {
+		t.Fatalf("loop stats = %+v", stats)
+	}
+	if !strings.Contains(f.warnings.String(), "INFINITE AGENT LOOP") {
+		t.Fatalf("missing loop banner: %s", f.warnings.String())
+	}
+
+	// Further repeats stay blocked but do not append duplicate audit events.
+	resp, err = f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("repeat status = %d, hits = %d", resp.StatusCode, hits)
+	}
+	if loops := recorder.loopsSnapshot(); len(loops) != 1 {
+		t.Fatalf("loop recorder duplicated a trip: %v", loops)
+	}
+}
+
+func TestLoopBreakerDisabledAllowsRepeats(t *testing.T) {
+	var hits int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	detector := guard.New(guard.Config{Threshold: 0, Window: time.Minute})
+	f := newConfiguredFixture(t, scanner.ModeRedact, 10, upstream, nil, detector)
+	body := `{"model":"claude-opus-5","messages":[{"role":"user","content":"same failing test"}]}`
+	for i := 0; i < 5; i++ {
+		resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d status = %d", i, resp.StatusCode)
+		}
+	}
+	if atomic.LoadInt32(&hits) != 5 {
+		t.Fatalf("upstream hits = %d, want 5", hits)
 	}
 }

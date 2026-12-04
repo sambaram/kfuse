@@ -28,8 +28,14 @@ type ServeOptions struct {
 	OpenAIUpstream     string
 	GeminiUpstream     string
 	OpenRouterUpstream string
+	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
+	LoopThreshold      int
+	LoopWindowSec      int
+	ControlPlaneURL    string
+	TeamToken          string
+	SlackWebhookURL    string
 	LogPath            string
 	StatePath          string
 	AuditPath          string
@@ -50,6 +56,7 @@ type ServeSummary struct {
 	RedactedRequests int64
 	BlockedRequests  int64
 	BudgetRejected   int64
+	LoopRejected     int64
 	Requests         int64
 	LogPath          string
 	LogErr           string
@@ -98,8 +105,14 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		OpenAIUpstream:     opts.OpenAIUpstream,
 		GeminiUpstream:     opts.GeminiUpstream,
 		OpenRouterUpstream: opts.OpenRouterUpstream,
+		GrokUpstream:       opts.GrokUpstream,
 		CustomUpstreams:    opts.CustomUpstreams,
 		Allowlist:          opts.Allowlist,
+		LoopThreshold:      opts.LoopThreshold,
+		LoopWindowSec:      opts.LoopWindowSec,
+		ControlPlaneURL:    opts.ControlPlaneURL,
+		TeamToken:          opts.TeamToken,
+		SlackWebhookURL:    opts.SlackWebhookURL,
 		LogPath:            opts.LogPath,
 		StatePath:          opts.StatePath,
 		AuditPath:          opts.AuditPath,
@@ -155,6 +168,7 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		RedactedRequests: stats.RedactedRequests,
 		BlockedRequests:  stats.BlockedRequests,
 		BudgetRejected:   stats.BudgetRejected,
+		LoopRejected:     stats.LoopRejected,
 		Requests:         stats.Requests,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
@@ -178,6 +192,7 @@ func printServeBanner(sess *session, addr string, opts ServeOptions) {
 		base, proxy.OpenAIPrefix, base, proxy.OpenAIPrefix)
 	fmt.Fprintf(sess.ui, "[KFUSE] Gemini      : %s%s\n", base, proxy.GeminiPrefix)
 	fmt.Fprintf(sess.ui, "[KFUSE] OpenRouter  : %s%s\n", base, proxy.OpenRouterPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] Grok        : %s%s\n", base, proxy.GrokPrefix)
 	for _, route := range sess.handler.Routes() {
 		if strings.HasPrefix(route.Name, "custom/") {
 			fmt.Fprintf(sess.ui, "[KFUSE] Custom      : %s%s -> %s\n", base, route.Prefix, route.Target)
@@ -188,6 +203,12 @@ func printServeBanner(sess *session, addr string, opts ServeOptions) {
 			opts.BudgetUSD, opts.DailyBudgetUSD, opts.Mode)
 	} else {
 		fmt.Fprintf(sess.ui, "[KFUSE] budget      : $%.2f (mode %s)\n", opts.BudgetUSD, opts.Mode)
+	}
+	if opts.ControlPlaneURL != "" {
+		fmt.Fprintln(sess.ui, "[KFUSE] policy sync : enabled")
+	}
+	if opts.SlackWebhookURL != "" {
+		fmt.Fprintln(sess.ui, "[KFUSE] webhook     : enabled")
 	}
 	switch {
 	case sess.alerts != nil:
@@ -234,6 +255,9 @@ func printServeSummary(w io.Writer, summary ServeSummary) {
 	fmt.Fprintf(w, "[KFUSE] secret actions : %d redacted, %d blocked\n", summary.RedactedRequests, summary.BlockedRequests)
 	if summary.BudgetRejected > 0 {
 		fmt.Fprintf(w, "[KFUSE] requests refused by breaker: %d\n", summary.BudgetRejected)
+	}
+	if summary.LoopRejected > 0 {
+		fmt.Fprintf(w, "[KFUSE] requests stopped by loop breaker: %d\n", summary.LoopRejected)
 	}
 	switch {
 	case summary.LogPath != "" && summary.LogErr == "":

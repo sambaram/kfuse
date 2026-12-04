@@ -576,3 +576,110 @@ const encoded = Buffer.from("hello world").toString("base64");
 		t.Fatalf("unexpected warning: %s", warning.String())
 	}
 }
+
+func TestPolicyOverrideAppliesModeAllowlistAndOrgPatterns(t *testing.T) {
+	warning := &bytes.Buffer{}
+	s, err := New(ModeRedact, warning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"org":"acme_ABCDEFGHIJKLMNOPQRST","key":"sk-ant-api03-AbCdEf0123456789"}`)
+
+	if err := s.SetPolicyOverride(PolicyOverride{
+		Mode:      ModeBlock,
+		Allowlist: []string{"AbCdEf0123456789"},
+		Rules:     []RuleSpec{{Type: "ACME_TOKEN", Pattern: `acme_[A-Za-z0-9]{16,}`}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Mode() != ModeBlock {
+		t.Fatalf("mode = %q", s.Mode())
+	}
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Mode != ModeBlock {
+		t.Fatalf("result mode = %q", result.Mode)
+	}
+	if result.Modified {
+		t.Fatal("block-mode scan must not rewrite the body")
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != "ACME_TOKEN" || result.Findings[0].Count != 1 {
+		t.Fatalf("findings = %+v", result.Findings)
+	}
+	if bytes.Contains(result.Body, []byte("KFUSE_REDACTED:ACME_TOKEN")) {
+		t.Fatal("block mode must leave the body intact")
+	}
+
+	if err := s.SetPolicyOverride(PolicyOverride{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Mode() != ModeRedact {
+		t.Fatalf("cleared mode = %q", s.Mode())
+	}
+	cleared, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cleared.Findings) != 1 || cleared.Findings[0].Type != TypeAnthropic {
+		t.Fatalf("cleared findings = %+v", cleared.Findings)
+	}
+	if strings.Contains(string(cleared.Body), "sk-ant-api03-AbCdEf0123456789") {
+		t.Fatal("cleared allowlist did not restore detection")
+	}
+}
+
+func TestPolicyOverrideOrgRulePrecedesBearer(t *testing.T) {
+	s, err := New(ModeRedact, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPolicyOverride(PolicyOverride{
+		Rules: []RuleSpec{{Type: "ACME_TOKEN", Pattern: `acme_[A-Za-z0-9]{16,}`}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ScanJSON([]byte(`{"header":"Bearer acme_ABCDEFGHIJKLMNOPQRST"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != "ACME_TOKEN" {
+		t.Fatalf("findings = %+v", result.Findings)
+	}
+}
+
+func TestInvalidPolicyOverrideLeavesPreviousPolicyActive(t *testing.T) {
+	s, err := New(ModeRedact, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPolicyOverride(PolicyOverride{
+		Mode:  ModeBlock,
+		Rules: []RuleSpec{{Type: "ACME_TOKEN", Pattern: `acme_[A-Za-z0-9]{16,}`}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPolicyOverride(PolicyOverride{
+		Mode:  ModeRedact,
+		Rules: []RuleSpec{{Type: "BROKEN", Pattern: `([`}},
+	}); err == nil {
+		t.Fatal("invalid org pattern was accepted")
+	}
+	if s.Mode() != ModeBlock {
+		t.Fatalf("mode changed after invalid override: %q", s.Mode())
+	}
+	result, err := s.ScanJSON([]byte(`{"org":"acme_ABCDEFGHIJKLMNOPQRST"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Findings) != 1 || result.Findings[0].Type != "ACME_TOKEN" {
+		t.Fatalf("previous org rule lost: %+v", result.Findings)
+	}
+
+	if err := s.SetPolicyOverride(PolicyOverride{
+		Rules: []RuleSpec{{Type: "bad type with spaces", Pattern: `x`}},
+	}); err == nil {
+		t.Fatal("unsafe finding type was accepted")
+	}
+}

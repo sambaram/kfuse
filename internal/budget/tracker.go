@@ -100,6 +100,22 @@ func NewTrackerWithDaily(limitUSD float64, meter DailyMeter, dailyLimitUSD float
 	return &Tracker{limitUSD: limitUSD, dailyMeter: meter, dailyLimitUSD: dailyLimitUSD}, nil
 }
 
+// SetDailyLimit replaces the persistent daily cap at runtime, as directed by
+// an enterprise policy. Zero disables the cap while daily spend continues to
+// be recorded. A positive cap requires a persistent meter.
+func (t *Tracker) SetDailyLimit(limitUSD float64) error {
+	if limitUSD < 0 || math.IsNaN(limitUSD) || math.IsInf(limitUSD, 0) {
+		return fmt.Errorf("daily budget must be a non-negative finite USD amount")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if limitUSD > 0 && t.dailyMeter == nil {
+		return fmt.Errorf("daily budget requires persistent daily state")
+	}
+	t.dailyLimitUSD = limitUSD
+	return nil
+}
+
 // AllowRequest rejects new API calls once the breaker has tripped. When a
 // daily cap is configured it also consults persisted state so a cap exhausted
 // by another kfuse process blocks this one too.
@@ -407,7 +423,7 @@ func (p *StreamParser) processLine(line []byte) bool {
 		if usage == nil {
 			usage = event.Usage
 		}
-	case ProviderOpenAI, ProviderOpenRouter:
+	case ProviderOpenAI, ProviderOpenRouter, ProviderGrok:
 		if event.Model != "" {
 			p.model = event.Model
 		}
@@ -572,7 +588,7 @@ func normalizeUsage(provider Provider, u *usageFields) (Usage, bool) {
 		return normalizeAnthropicUsage(u)
 	case ProviderGemini:
 		return normalizeGeminiUsage(u)
-	case ProviderOpenRouter, ProviderOpenAI:
+	case ProviderOpenRouter, ProviderOpenAI, ProviderGrok:
 		return normalizeOpenAIUsage(u)
 	case ProviderCustom:
 		// Custom gateways may proxy any supported API shape.

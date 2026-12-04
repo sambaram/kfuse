@@ -23,6 +23,7 @@ import (
 const (
 	EventSessionSummary = "session_summary"
 	EventBudgetTrip     = "budget_trip"
+	EventLoopTrip       = "loop_trip"
 	EventSecretRedacted = "secret_redacted"
 	EventSecretBlocked  = "secret_blocked"
 )
@@ -87,7 +88,7 @@ func (l *Logger) Path() string { return l.path }
 // Log appends one sanitized event. Timestamp is filled in when empty.
 func (l *Logger) Log(event Event) error {
 	switch event.EventType {
-	case EventSessionSummary, EventBudgetTrip, EventSecretRedacted, EventSecretBlocked:
+	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted, EventSecretBlocked:
 	default:
 		return fmt.Errorf("unknown audit event type %q", event.EventType)
 	}
@@ -190,6 +191,7 @@ type Summary struct {
 	Redacted       map[string]int
 	Blocked        map[string]int
 	BudgetTrips    int
+	LoopTrips      int
 	FirstTimestamp string
 	LastTimestamp  string
 }
@@ -208,6 +210,8 @@ func Summarize(events []Event) Summary {
 			summary.SpendUSD += event.EstimatedCostUSD
 		case EventBudgetTrip:
 			summary.BudgetTrips++
+		case EventLoopTrip:
+			summary.LoopTrips++
 		case EventSecretRedacted:
 			if event.SecretType != "" {
 				summary.Redacted[event.SecretType]++

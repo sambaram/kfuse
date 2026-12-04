@@ -28,6 +28,12 @@ const (
 	DefaultOpenAI         = "https://api.openai.com"
 	DefaultGemini         = "https://generativelanguage.googleapis.com"
 	DefaultOpenRouter     = "https://openrouter.ai"
+	DefaultGrok           = "https://api.x.ai"
+	// DefaultLoopThreshold is the number of identical outbound request
+	// fingerprints that trips the semantic loop breaker. Zero disables it.
+	DefaultLoopThreshold = 3
+	// DefaultLoopWindowSec is the sliding window used by the loop breaker.
+	DefaultLoopWindowSec = 60
 )
 
 // Config is the effective kfuse configuration before CLI overrides.
@@ -39,6 +45,17 @@ type Config struct {
 	OpenAIUpstream     string
 	GeminiUpstream     string
 	OpenRouterUpstream string
+	GrokUpstream       string
+	// LoopThreshold is the number of identical request fingerprints inside
+	// LoopWindowSec that trips the loop breaker. Zero disables detection.
+	LoopThreshold int
+	LoopWindowSec int
+	// ControlPlaneURL and TeamToken enable remote policy sync. They must be
+	// configured together; the token is sent only in the Authorization header.
+	ControlPlaneURL string
+	TeamToken       string
+	// SlackWebhookURL enables sanitized Slack/Discord hard-stop alerts.
+	SlackWebhookURL string
 	// DailyBudgetUSD is the persistent local-day cap. Zero disables the cap
 	// while daily spend is still recorded for `kfuse status`.
 	DailyBudgetUSD float64
@@ -62,6 +79,9 @@ func Default() Config {
 		OpenAIUpstream:     DefaultOpenAI,
 		GeminiUpstream:     DefaultGemini,
 		OpenRouterUpstream: DefaultOpenRouter,
+		GrokUpstream:       DefaultGrok,
+		LoopThreshold:      DefaultLoopThreshold,
+		LoopWindowSec:      DefaultLoopWindowSec,
 	}
 }
 
@@ -204,6 +224,38 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: openrouter_upstream: %w", path, lineNo, err)
 			}
 			cfg.OpenRouterUpstream = raw
+		case "grok_upstream", "grok_base_url":
+			if err := validateUpstream(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: grok_upstream: %w", path, lineNo, err)
+			}
+			cfg.GrokUpstream = raw
+		case "loop_threshold":
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: loop_threshold must be a non-negative integer (0 disables)", path, lineNo)
+			}
+			cfg.LoopThreshold = v
+		case "loop_window_sec":
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: loop_window_sec must be a non-negative integer (0 disables)", path, lineNo)
+			}
+			cfg.LoopWindowSec = v
+		case "control_plane_url":
+			if err := validateUpstream(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: control_plane_url: %w", path, lineNo, err)
+			}
+			cfg.ControlPlaneURL = raw
+		case "team_token":
+			if raw == "" {
+				return cfg, fmt.Errorf("%s:%d: team_token must not be empty", path, lineNo)
+			}
+			cfg.TeamToken = raw
+		case "slack_webhook_url":
+			if err := validateWebhookURL(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: slack_webhook_url: %w", path, lineNo, err)
+			}
+			cfg.SlackWebhookURL = raw
 		case "daily_budget", "daily_budget_usd":
 			v, err := strconv.ParseFloat(raw, 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
@@ -233,6 +285,9 @@ func LoadFile(path string) (Config, error) {
 	if err := sc.Err(); err != nil {
 		return cfg, fmt.Errorf("read config %s: %w", path, err)
 	}
+	if (cfg.ControlPlaneURL == "") != (cfg.TeamToken == "") {
+		return cfg, fmt.Errorf("%s: control_plane_url and team_token must be set together", path)
+	}
 	return cfg, nil
 }
 
@@ -244,6 +299,23 @@ func validateCustomUpstream(name, target string) error {
 	}
 	if err := validateUpstream(target); err != nil {
 		return fmt.Errorf("custom route %q: %w", name, err)
+	}
+	return nil
+}
+
+// validateWebhookURL allows a path because Slack and Discord webhook URLs
+// embed their secret in the path. Fragments are rejected; the URL is sent as
+// configured and is never logged.
+func validateWebhookURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("must be an absolute http(s) URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("must not contain user info")
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("must not contain a fragment")
 	}
 	return nil
 }

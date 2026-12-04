@@ -29,6 +29,15 @@ func TestDefaultConfig(t *testing.T) {
 	if len(cfg.Allowlist) != 0 {
 		t.Fatalf("default allowlist = %v, want none (scanner supplies examples)", cfg.Allowlist)
 	}
+	if cfg.LoopThreshold != DefaultLoopThreshold || cfg.LoopWindowSec != DefaultLoopWindowSec {
+		t.Fatalf("default loop = %d/%d", cfg.LoopThreshold, cfg.LoopWindowSec)
+	}
+	if cfg.GrokUpstream != DefaultGrok {
+		t.Fatalf("default grok upstream = %q", cfg.GrokUpstream)
+	}
+	if cfg.ControlPlaneURL != "" || cfg.TeamToken != "" || cfg.SlackWebhookURL != "" {
+		t.Fatalf("default enterprise config = %+v", cfg)
+	}
 }
 
 func TestDefaultPathEndsWithKfuseConfig(t *testing.T) {
@@ -218,5 +227,80 @@ func TestQuotedCommentMarkerIsPreserved(t *testing.T) {
 	value := stripComment(`"value # not a comment" # comment`)
 	if value != `"value # not a comment"` {
 		t.Fatalf("stripComment = %q", value)
+	}
+}
+
+func TestLoadGrokLoopAndEnterpriseConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := `grok_upstream: https://grok-proxy.example.com
+loop_threshold: 5
+loop_window_sec: 10
+control_plane_url: https://control.example.com
+team_token: org-token-value
+slack_webhook_url: https://hooks.slack.com/services/T000/B000/XXXX
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GrokUpstream != "https://grok-proxy.example.com" {
+		t.Fatalf("grok upstream = %q", cfg.GrokUpstream)
+	}
+	if cfg.LoopThreshold != 5 || cfg.LoopWindowSec != 10 {
+		t.Fatalf("loop config = %d/%d", cfg.LoopThreshold, cfg.LoopWindowSec)
+	}
+	if cfg.ControlPlaneURL != "https://control.example.com" ||
+		cfg.TeamToken != "org-token-value" ||
+		cfg.SlackWebhookURL != "https://hooks.slack.com/services/T000/B000/XXXX" {
+		t.Fatalf("enterprise config = %+v", cfg)
+	}
+}
+
+func TestLoopZeroDisablesDetection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("loop_threshold: 0\nloop_window_sec: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LoopThreshold != 0 || cfg.LoopWindowSec != 0 {
+		t.Fatalf("loop config = %d/%d", cfg.LoopThreshold, cfg.LoopWindowSec)
+	}
+}
+
+func TestConfigRejectsInvalidLoopAndEnterpriseValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"negative loop threshold", "loop_threshold: -1\n"},
+		{"non-numeric loop threshold", "loop_threshold: many\n"},
+		{"negative loop window", "loop_window_sec: -1\n"},
+		{"non-numeric loop window", "loop_window_sec: soon\n"},
+		{"control plane only", "control_plane_url: https://control.example.com\n"},
+		{"team token only", "team_token: org-token-value\n"},
+		{"empty team token", "control_plane_url: https://control.example.com\nteam_token: \"\"\n"},
+		{"control plane with path", "control_plane_url: https://control.example.com/api\nteam_token: t\n"},
+		{"invalid grok upstream", "grok_upstream: ftp://example.com\n"},
+		{"grok upstream with path", "grok_upstream: https://api.x.ai/v1\n"},
+		{"webhook with user info", "slack_webhook_url: https://user:pass@hooks.slack.com/x\n"},
+		{"webhook with fragment", "slack_webhook_url: https://hooks.slack.com/x#fragment\n"},
+		{"invalid webhook scheme", "slack_webhook_url: ftp://hooks.slack.com/x\n"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(test.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadFile(path); err == nil {
+				t.Fatal("expected config error")
+			}
+		})
 	}
 }

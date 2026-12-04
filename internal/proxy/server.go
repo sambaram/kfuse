@@ -15,16 +15,21 @@ import (
 	"sync"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
 
-const hardStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
+const (
+	hardStopJSON     = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
+	loopHardStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
+)
 
 // Recorder receives sanitized proxy events for persistence and audit. The CLI
 // session implements it; a nil recorder disables persistence.
 type Recorder interface {
 	RecordSecrets(provider string, findings []scanner.Finding, blocked bool)
 	RecordBudgetTrip(snapshot budget.Snapshot)
+	RecordLoopTrip(provider, model string)
 }
 
 // Config configures the loopback proxy.
@@ -33,12 +38,16 @@ type Config struct {
 	OpenAITarget     string
 	GeminiTarget     string
 	OpenRouterTarget string
+	GrokTarget       string
 	// CustomUpstreams maps route names to http(s) origins.
 	CustomUpstreams map[string]string
 	Tracker         *budget.Tracker
 	Scanner         *scanner.Scanner
-	Recorder        Recorder
-	Stderr          io.Writer
+	// Loop detects repeated identical outbound payloads. nil or disabled is
+	// allowed and leaves the proxy in budget-only mode.
+	Loop     *guard.Detector
+	Recorder Recorder
+	Stderr   io.Writer
 }
 
 // Stats is a sanitized snapshot of session counters.
@@ -49,6 +58,7 @@ type Stats struct {
 	SecretsCaught    int64
 	RedactedRequests int64
 	BlockedRequests  int64
+	LoopRejected     int64
 	ScannerErrors    int64
 }
 
@@ -62,6 +72,7 @@ type Server struct {
 	transport http.RoundTripper
 	stderr    io.Writer
 	recorder  Recorder
+	loop      *guard.Detector
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -87,6 +98,7 @@ func New(cfg Config) (*Server, error) {
 		OpenAITarget:     cfg.OpenAITarget,
 		GeminiTarget:     cfg.GeminiTarget,
 		OpenRouterTarget: cfg.OpenRouterTarget,
+		GrokTarget:       cfg.GrokTarget,
 		CustomUpstreams:  cfg.CustomUpstreams,
 	})
 	if err != nil {
@@ -106,6 +118,7 @@ func New(cfg Config) (*Server, error) {
 		transport: transport,
 		stderr:    cfg.Stderr,
 		recorder:  cfg.Recorder,
+		loop:      cfg.Loop,
 	}
 	for _, route := range router.Routes() {
 		route := route
@@ -165,7 +178,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route, suffix, ok := s.router.Match(r.URL.Path)
 	if !ok {
 		writeError(w, http.StatusNotFound, "kfuse_route_not_found",
-			"unknown kfuse route; expected /anthropic, /openai, /gemini, /openrouter, or /custom/<name>", nil)
+			"unknown kfuse route; expected /anthropic, /openai, /gemini, /openrouter, /grok, or /custom/<name>", nil)
 		return
 	}
 
@@ -198,7 +211,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Route, upstreamPath string) bool {
-	queryFindings, ok := s.filterQuery(w, r, route)
+	queryFindings, scanMode, ok := s.filterQuery(w, r, route)
 	if !ok {
 		return false
 	}
@@ -220,6 +233,20 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 			return false
 		}
 
+		// Semantic loop detection runs before scanning and forwarding. It
+		// fingerprints only the model and last user/tool-result content and
+		// never retains or logs the payload.
+		if s.loop != nil {
+			if signal, tripped := s.loop.Observe(body); tripped {
+				s.incLoopRejected()
+				if signal.First {
+					s.reportLoopTrip(route.Name, signal.Model)
+				}
+				writeLoopHardStop(w)
+				return false
+			}
+		}
+
 		result, err := s.scanner.ScanJSON(body)
 		if err != nil {
 			s.incScannerError()
@@ -227,6 +254,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 				"could not inspect outbound request; refusing to forward it", nil)
 			return false
 		}
+		scanMode = result.Mode
 		findings = append(findings, result.Findings...)
 		bodyToForward = body
 		if result.Modified {
@@ -235,8 +263,9 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	}
 
 	if countFindings(findings) > 0 {
-		s.recordSecrets(route.Name, findings, s.scanner.Mode() == scanner.ModeBlock)
-		if s.scanner.Mode() == scanner.ModeBlock {
+		blocked := scanMode == scanner.ModeBlock
+		s.recordSecrets(route.Name, findings, blocked)
+		if blocked {
 			types := findingTypes(findings)
 			writeError(w, http.StatusForbidden, "kfuse_secret_blocked",
 				"outbound request blocked: detected "+strings.Join(types, ", ")+
@@ -307,6 +336,28 @@ func (s *Server) incScannerError() {
 	s.statsMu.Lock()
 	s.stats.ScannerErrors++
 	s.statsMu.Unlock()
+}
+
+func (s *Server) incLoopRejected() {
+	s.statsMu.Lock()
+	s.stats.LoopRejected++
+	s.statsMu.Unlock()
+}
+
+// reportLoopTrip emits a sanitized live alert and one audit event when a
+// fingerprint crosses the loop threshold. No payload content is included.
+func (s *Server) reportLoopTrip(provider, model string) {
+	fmt.Fprintf(s.stderr,
+		"\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"+
+			"[KFUSE] INFINITE AGENT LOOP DETECTED - HARD STOP\n"+
+			"  provider: %q\n"+
+			"  model   : %q\n"+
+			"  action  : request aborted with HTTP 429\n"+
+			"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n",
+		provider, model)
+	if s.recorder != nil {
+		s.recorder.RecordLoopTrip(provider, model)
+	}
 }
 
 // Stats returns a consistent counter snapshot.
@@ -415,9 +466,9 @@ func modelHintFromPath(route Route, path string) string {
 // found. Gemini authenticates with ?key=..., which is treated exactly like an
 // authentication header: the built-in Gemini route excludes it from scanning
 // and restores it untouched.
-func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route) ([]scanner.Finding, bool) {
+func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route) ([]scanner.Finding, scanner.Mode, bool) {
 	if r.URL.RawQuery == "" {
-		return nil, true
+		return nil, s.scanner.Mode(), true
 	}
 	values := r.URL.Query()
 	var authKeys []string
@@ -427,24 +478,24 @@ func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route
 	}
 	query := values.Encode()
 	if query == "" {
-		return nil, true
+		return nil, s.scanner.Mode(), true
 	}
 	result := s.scanner.ScanText("?" + query)
 	if !result.Modified {
-		return result.Findings, true
+		return result.Findings, result.Mode, true
 	}
 	redacted, err := url.ParseQuery(strings.TrimPrefix(string(result.Body), "?"))
 	if err != nil {
 		s.incScannerError()
 		writeError(w, http.StatusInternalServerError, "kfuse_scanner_error",
 			"could not rewrite inspected request; refusing to forward it", nil)
-		return nil, false
+		return nil, result.Mode, false
 	}
 	for _, key := range authKeys {
 		redacted.Add("key", key)
 	}
 	r.URL.RawQuery = redacted.Encode()
-	return result.Findings, true
+	return result.Findings, result.Mode, true
 }
 
 // ensureOpenAIStreamUsage adds stream_options.include_usage=true to a
@@ -605,4 +656,10 @@ func writeHardStop(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = io.WriteString(w, hardStopJSON)
+}
+
+func writeLoopHardStop(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, loopHardStopJSON)
 }
