@@ -575,9 +575,6 @@ secret is corrected (the formula is written to `dist/homebrew/` either way).
 
 kfuse is released under the [MIT license](LICENSE). Copyright (c) 2026 Sam.
 
-A verbatim copy of the [Apache License 2.0](LICENSE-APACHE) text is also kept in
-this repository. It does not alter the terms of the MIT license above.
-
 ---
 
 If kfuse saves you from one runaway loop, consider starring the repo so the
