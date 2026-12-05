@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-05T05:04:32Z",
+  "generated_at": "2026-12-05T19:39:54Z",
   "source": "https://openrouter.ai/api/v1/models",
   "currency": "USD",
   "unit": "USD per 1M tokens",
@@ -348,24 +348,6 @@
       }
     },
     "openai": {
-      "gpt-3.5-turbo-0613": {
-        "input": 1,
-        "output": 2,
-        "cache_read": 0,
-        "cache_write": 0
-      },
-      "gpt-3.5-turbo-16k": {
-        "input": 3,
-        "output": 4,
-        "cache_read": 0,
-        "cache_write": 0
-      },
-      "gpt-4": {
-        "input": 30,
-        "output": 60,
-        "cache_read": 0,
-        "cache_write": 0
-      },
       "gpt-4.1": {
         "input": 2,
         "output": 8,
@@ -673,9 +655,9 @@
         "cache_write": 0
       },
       "gpt-oss-20b": {
-        "input": 0.17,
-        "output": 0.36,
-        "cache_read": 0.09,
+        "input": 0.03,
+        "output": 0.13,
+        "cache_read": 0.03,
         "cache_write": 0
       },
       "gpt-oss-safeguard-20b": {
