@@ -355,6 +355,201 @@ func TestConcurrentProcessesDoNotLoseUpdates(t *testing.T) {
 	}
 }
 
+func TestTopUpIncrementsDayAndActiveSessions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	clock := fixedClock(now)
+
+	first, err := New(Options{Path: path, LimitUSD: 2, SessionID: "session-a", Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.AddSpend(0.25); err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(Options{Path: path, LimitUSD: 3, SessionID: "session-b", Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+
+	operator, err := New(Options{Path: path, SessionID: "operator", Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := operator.TopUp(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AmountUSD != 2 || result.DailyTopUpUSD != 2 || result.SessionsUpdated != 2 {
+		t.Fatalf("top-up result = %+v", result)
+	}
+
+	snapshot, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(snapshot.DailyTopUpUSD-2) > 1e-12 || math.Abs(snapshot.DailySpendUSD-0.25) > 1e-12 {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+	if len(snapshot.ActiveSessions) != 2 {
+		t.Fatalf("active sessions = %+v", snapshot.ActiveSessions)
+	}
+	for _, session := range snapshot.ActiveSessions {
+		if math.Abs(session.TopUpUSD-2) > 1e-12 {
+			t.Fatalf("session top-up = %+v", session)
+		}
+		switch session.ID {
+		case "session-a":
+			if math.Abs(session.SpendUSD-0.25) > 1e-12 || session.LimitUSD != 2 {
+				t.Fatalf("session-a = %+v", session)
+			}
+		case "session-b":
+			if session.SpendUSD != 0 || session.LimitUSD != 3 {
+				t.Fatalf("session-b = %+v", session)
+			}
+		default:
+			t.Fatalf("unexpected session %+v", session)
+		}
+	}
+	sessionTop, dailyTop, err := first.TopUps()
+	if err != nil || sessionTop != 2 || dailyTop != 2 {
+		t.Fatalf("TopUps = %v / %v / %v", sessionTop, dailyTop, err)
+	}
+
+	result, err = operator.TopUp(0.5)
+	if err != nil || math.Abs(result.DailyTopUpUSD-2.5) > 1e-12 || result.SessionsUpdated != 2 {
+		t.Fatalf("second top-up = %+v / %v", result, err)
+	}
+	sessionTop, dailyTop, err = second.TopUps()
+	if err != nil || math.Abs(sessionTop-2.5) > 1e-12 || math.Abs(dailyTop-2.5) > 1e-12 {
+		t.Fatalf("second TopUps = %v / %v / %v", sessionTop, dailyTop, err)
+	}
+
+	// A session started after the command sees today's daily top-up but not
+	// the earlier session allowance.
+	later, err := New(Options{Path: path, LimitUSD: 1, SessionID: "session-c", Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := later.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	sessionTop, dailyTop, err = later.TopUps()
+	if err != nil || sessionTop != 0 || math.Abs(dailyTop-2.5) > 1e-12 {
+		t.Fatalf("later TopUps = %v / %v / %v", sessionTop, dailyTop, err)
+	}
+}
+
+func TestTopUpRejectsInvalidAmounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store, err := New(Options{Path: path, SessionID: "s", Now: fixedClock(time.Now())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	for _, amount := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := store.TopUp(amount); err == nil {
+			t.Fatalf("top-up %v was accepted", amount)
+		}
+	}
+	snapshot, err := LoadAt(path, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.DailyTopUpUSD != 0 {
+		t.Fatalf("invalid top-up changed state: %+v", snapshot)
+	}
+}
+
+func TestTopUpWithoutSessionsRecordsDailyAllowance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store, err := New(Options{Path: path, SessionID: "operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.TopUp(1.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SessionsUpdated != 0 || result.DailyTopUpUSD != 1.5 {
+		t.Fatalf("top-up result = %+v", result)
+	}
+	snapshot, err := LoadAt(path, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.DailyTopUpUSD != 1.5 || len(snapshot.ActiveSessions) != 0 {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+}
+
+func TestTopUpsMissingFileReportsZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	store, err := New(Options{Path: path, SessionID: "missing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionTop, dailyTop, err := store.TopUps()
+	if err != nil || sessionTop != 0 || dailyTop != 0 {
+		t.Fatalf("TopUps = %v / %v / %v", sessionTop, dailyTop, err)
+	}
+}
+
+func TestConcurrentTopUpsDoNotLoseUpdates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	clock := fixedClock(now)
+	seed, err := New(Options{Path: path, LimitUSD: 5, SessionID: "seed", Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		workers = 4
+		each    = 25
+	)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		operator, err := New(Options{Path: path, SessionID: fmt.Sprintf("operator-%d", i), Now: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < each; j++ {
+			wg.Add(1)
+			go func(store *Store) {
+				defer wg.Done()
+				if _, err := store.TopUp(0.01); err != nil {
+					t.Errorf("TopUp: %v", err)
+				}
+			}(operator)
+		}
+	}
+	wg.Wait()
+
+	snapshot, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64(workers*each) * 0.01
+	if math.Abs(snapshot.DailyTopUpUSD-want) > 1e-9 {
+		t.Fatalf("daily top-up = %.12f, want %.12f", snapshot.DailyTopUpUSD, want)
+	}
+	if len(snapshot.ActiveSessions) != 1 || math.Abs(snapshot.ActiveSessions[0].TopUpUSD-want) > 1e-9 {
+		t.Fatalf("active sessions = %+v", snapshot.ActiveSessions)
+	}
+}
+
 // TestStateLockHelperProcess is the child side of the cross-process stress
 // test. It is a no-op unless the parent sets KFUSE_STATE_LOCK_HELPER=1.
 func TestStateLockHelperProcess(t *testing.T) {

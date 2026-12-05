@@ -18,14 +18,15 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.1.6"
+var version = "0.1.7"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
 Usage:
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block]
-  kfuse init [--shell [zsh|bash|fish|powershell]]
+  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false]
+  kfuse topup <usd_amount>
   kfuse status
   kfuse watch
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
@@ -37,6 +38,7 @@ Examples:
   kfuse run --budget 2.00 -- claude
   kfuse init --shell
   kfuse serve --port 8787 --daily-budget 10.00
+  kfuse topup 2.00
   kfuse status
   kfuse watch
   kfuse audit --since 2026-12-01 --summary
@@ -140,6 +142,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return serveCommand(args[1:], stdout, stderr)
 	case "init":
 		return initCommand(args[1:], stdout, stderr)
+	case "topup":
+		return topupCommand(args[1:], stdout, stderr)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
 	case "watch":

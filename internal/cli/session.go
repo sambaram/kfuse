@@ -141,6 +141,10 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.tracker = tracker
+	if sess.state != nil {
+		// Let a running session observe `kfuse topup` without a restart.
+		tracker.SetTopUpMeter(sess.state)
+	}
 	if err := tracker.SetPricingOverrides(cfg.ModelPricing); err != nil {
 		sess.closeLocalLogs()
 		return nil, err

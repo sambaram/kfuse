@@ -63,6 +63,7 @@ var findingOrder = []string{
 	TypeBearer,
 	TypeQuery,
 	TypeEnvValue,
+	TypeEnvVar,
 }
 
 const (
@@ -97,10 +98,12 @@ type Scanner struct {
 	baseAllow []string
 	baseRules []Rule
 
-	policyMu sync.RWMutex
-	mode     Mode
-	allow    []allowEntry
-	rules    []Rule
+	policyMu    sync.RWMutex
+	mode        Mode
+	allow       []allowEntry
+	rules       []Rule
+	envValues   []string
+	envReplacer *strings.Replacer
 
 	emitMu sync.Mutex
 }
@@ -113,9 +116,11 @@ type Options struct {
 }
 
 type scanPolicy struct {
-	mode  Mode
-	allow []allowEntry
-	rules []Rule
+	mode        Mode
+	allow       []allowEntry
+	rules       []Rule
+	envValues   []string
+	envReplacer *strings.Replacer
 }
 
 var ruleTypePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
@@ -143,7 +148,7 @@ func NewWithOptions(opts Options) (*Scanner, error) {
 		return nil, err
 	}
 	rules := append([]Rule(nil), Rules...)
-	return &Scanner{
+	scanner := &Scanner{
 		warn:      opts.Warn,
 		baseMode:  opts.Mode,
 		baseAllow: entries,
@@ -151,7 +156,13 @@ func NewWithOptions(opts Options) (*Scanner, error) {
 		mode:      opts.Mode,
 		allow:     allow,
 		rules:     append([]Rule(nil), rules...),
-	}, nil
+	}
+	// The proxy is scoped to the invoking workspace. Load exact .env values at
+	// startup so they can be caught even when their entropy is low.
+	if _, err := scanner.LoadEnvCanaryFromDir("."); err != nil {
+		return nil, err
+	}
+	return scanner, nil
 }
 
 // SetPolicyOverride atomically applies an org-level policy. Invalid input
@@ -202,7 +213,13 @@ func (s *Scanner) SetPolicyOverride(override PolicyOverride) error {
 func (s *Scanner) snapshot() scanPolicy {
 	s.policyMu.RLock()
 	defer s.policyMu.RUnlock()
-	return scanPolicy{mode: s.mode, allow: s.allow, rules: s.rules}
+	return scanPolicy{
+		mode:        s.mode,
+		allow:       s.allow,
+		rules:       s.rules,
+		envValues:   s.envValues,
+		envReplacer: s.envReplacer,
+	}
 }
 
 // Mode returns the scanner's current effective behavior.
@@ -371,12 +388,13 @@ func (s *Scanner) redactEscapedWithCounts(policy scanPolicy, value string, count
 
 func (s *Scanner) redactPlainValueWithCounts(policy scanPolicy, value string, counts map[string]int) (string, int) {
 	total := 0
+	var count int
+	value, count = redactEnvCanary(policy, value, counts)
+	total += count
 	for _, rule := range policy.rules {
-		var count int
 		value, count = s.applyRule(policy, value, rule, counts)
 		total += count
 	}
-	var count int
 	value, count = s.applyRule(policy, value, QueryAssignmentRule, counts)
 	total += count
 	value, count = s.applyRule(policy, value, EnvAssignmentRule, counts)
@@ -511,6 +529,7 @@ func (s *Scanner) applyRule(policy scanPolicy, value string, rule Rule, counts m
 func (s *Scanner) scanRawBytes(policy scanPolicy, body []byte) Result {
 	redacted := body
 	counts := make(map[string]int)
+	redacted, _ = redactEnvCanaryBytes(policy, redacted, counts)
 	for _, rule := range policy.rules {
 		redacted, _ = s.applyRuleBytes(policy, redacted, rule, counts)
 	}

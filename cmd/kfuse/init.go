@@ -14,15 +14,25 @@ import (
 )
 
 const initUsage = `Usage:
-  kfuse init [--shell [zsh|bash|fish|powershell]]
+  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false]
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
 port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60)
 if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 
+Guard files (enabled by default) merge secret-file deny/ignore rules into the
+current workspace:
+  .claude/settings.json  permissions.deny Read(.env*), Read(*.pem), Read(*id_rsa*)
+  .cursorignore          .env*, *.pem, *id_rsa* when Cursor context exists
+  .clineignore           .env*, *.pem, *id_rsa* when Cline context exists
+Existing files are parsed and merged; they are never overwritten wholesale.
+Pass --guard-files explicitly to create both ignore files without context.
+
 Flags:
-  --shell [SHELL]  append an automatic claude alias; auto-detects when omitted
+  --shell [SHELL]   append an automatic claude alias; auto-detects when omitted
+  --guard-files     configure workspace guard files (default true)
+  --no-guard-files  skip workspace guard files
   -h, --help        show this help
 `
 
@@ -41,12 +51,17 @@ func initCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
 	}
-	return initCommandAt(path, args, stdout, stderr)
+	workspace, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(stderr, "kfuse: resolve workspace: %v\n", err)
+		return 1
+	}
+	return initCommandAt(path, workspace, args, stdout, stderr)
 }
 
 // initCommandAt is the testable core of initCommand. path is the config file to
-// create when it does not exist.
-func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
+// create when it does not exist; workspace receives the agent guard rules.
+func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writer) int {
 	normalizedArgs, err := normalizeInitArgs(args)
 	if err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
@@ -58,6 +73,8 @@ func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, initUsage)
 	}
 	shell := fs.String("shell", "", "zsh, bash, fish, powershell, or auto")
+	guardFiles := fs.Bool("guard-files", true, "configure agent deny/ignore rules in the current workspace")
+	noGuardFiles := fs.Bool("no-guard-files", false, "skip agent deny/ignore rule setup")
 	if err := fs.Parse(normalizedArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -96,6 +113,14 @@ func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if *guardFiles && !*noGuardFiles {
+		outcomes, warnings := applyWorkspaceGuards(workspace, explicitGuardRequest(normalizedArgs))
+		for _, warning := range warnings {
+			fmt.Fprintf(stderr, "kfuse: warning: guard rules: %s\n", warning)
+		}
+		printGuardOutcomes(stdout, workspace, outcomes)
+	}
+
 	fmt.Fprintf(stdout, "\nStart the proxy in a separate terminal:\n  kfuse serve --port %d\n\n", port)
 	printSetupSnippets(stdout, port, runtime.GOOS)
 	if selectedShell != "" {
@@ -105,6 +130,19 @@ func initCommandAt(path string, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+// explicitGuardRequest reports whether the user passed --guard-files with a
+// true value. An explicit request also creates Cursor/Cline ignore files when
+// no workspace context exists.
+func explicitGuardRequest(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "--guard-files", "-guard-files", "--guard-files=true", "-guard-files=true":
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeInitArgs(args []string) ([]string, error) {

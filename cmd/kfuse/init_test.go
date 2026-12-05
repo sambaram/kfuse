@@ -12,8 +12,9 @@ import (
 
 func TestInitCreatesConfigWithDefaults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".kfuse", "config.yaml")
+	workspace := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	if code := initCommandAt(path, nil, &stdout, &stderr); code != 0 {
+	if code := initCommandAt(path, workspace, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("init = %d, stderr: %s", code, stderr.String())
 	}
 
@@ -54,8 +55,9 @@ func TestInitLeavesExistingConfigUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	workspace := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	if code := initCommandAt(path, nil, &stdout, &stderr); code != 0 {
+	if code := initCommandAt(path, workspace, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("init = %d, stderr: %s", code, stderr.String())
 	}
 	data, err := os.ReadFile(path)
@@ -100,7 +102,7 @@ func TestSetupSnippetsUseHostShell(t *testing.T) {
 func TestInitRejectsConfigDirectory(t *testing.T) {
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	if code := initCommandAt(dir, nil, &stdout, &stderr); code != 1 {
+	if code := initCommandAt(dir, t.TempDir(), nil, &stdout, &stderr); code != 1 {
 		t.Fatalf("init on directory = %d, want 1", code)
 	}
 	if !strings.Contains(stderr.String(), "is a directory") {
@@ -111,7 +113,7 @@ func TestInitRejectsConfigDirectory(t *testing.T) {
 func TestInitRejectsArguments(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	var stdout, stderr bytes.Buffer
-	if code := initCommandAt(path, []string{"extra"}, &stdout, &stderr); code != 2 {
+	if code := initCommandAt(path, t.TempDir(), []string{"extra"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("init with argument = %d, want 2", code)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -168,9 +170,10 @@ func TestInitShellAppendsAliasIdempotently(t *testing.T) {
 	t.Setenv("SHELL", "/bin/zsh")
 	configPath := filepath.Join(home, ".kfuse", "config.yaml")
 
+	workspace := t.TempDir()
 	for i := 0; i < 2; i++ {
 		var stdout, stderr bytes.Buffer
-		if code := initCommandAt(configPath, []string{"--shell", "zsh"}, &stdout, &stderr); code != 0 {
+		if code := initCommandAt(configPath, workspace, []string{"--shell", "zsh"}, &stdout, &stderr); code != 0 {
 			t.Fatalf("init shell = %d: %s", code, stderr.String())
 		}
 		if !strings.Contains(stdout.String(), "alias claude='kfuse run -- claude'") {

@@ -8,7 +8,8 @@ OpenRouter, xAI Grok, and user-defined custom upstreams, detects repeated
 agent retry payloads before forwarding, and writes sanitized state and audit
 records. Optional enterprise policy sync and Slack/Discord alerts emit only
 sanitized metadata. `kfuse run` launches a child process behind the proxy;
-`kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse status`,
+`kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse topup`
+raises running session and daily ceilings without a restart; `kfuse status`,
 `kfuse watch`, and `kfuse audit` inspect local accounting. A published
 OpenRouter-derived pricing catalog refreshes in the background so budget
 estimates stay current without blocking startup or proxy traffic.
@@ -18,6 +19,8 @@ estimates stay current without blocking startup or proxy traffic.
 ```text
 cmd/kfuse/main.go       CLI parsing, config defaults, exit codes
 cmd/kfuse/init.go       kfuse init config creation + OS-tailored snippets
+cmd/kfuse/guard.go      workspace .claude deny / Cursor/Cline ignore rule merge
+cmd/kfuse/topup.go      kfuse topup locked session/daily allowance + audit event
 cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
 cmd/kfuse/watch.go      kfuse watch config/state/log wiring
 cmd/kfuse/audit.go      kfuse audit JSONL/CSV export + summary
@@ -39,7 +42,7 @@ pricing.json            Published provider catalog (USD/MTok + fallbacks)
 internal/proxy/router.go  Multi-provider route matching + provider path mapping
 internal/proxy/server.go  ReverseProxy, loop + scan + stream_options injection,
                           SSE/JSON usage taps, recorder events, 403/429
-internal/guard/loop.go    Semantic request-loop fingerprints + sliding window
+internal/guard/loop.go    Tool-call and semantic loop fingerprints + sliding window
 internal/enterprise/enterprise.go  Optional policy sync + sanitized alerts
 internal/scanner/rules.go     Credential regexes + Shannon entropy rule
 internal/scanner/allowlist.go Substring/regex allowlist + built-in doc examples
@@ -62,13 +65,16 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    `KFUSE_BUDGET`, `KFUSE_DAILY_BUDGET`, `KFUSE_MODE`, and `KFUSE_PORT`.
    Precedence is CLI flags > environment > config file > defaults. `run` and
    `serve` apply explicit `--budget`, `--daily-budget`, `--mode`, and (serve)
-   `--port` overrides; `init` creates the config file; `status`, `watch`, and
-   `audit` read local state/audit without starting the proxy; `update-pricing`
-   performs a synchronous catalog refresh and exits.
+   `--port` overrides; `init` creates the config file and merges workspace
+   agent guard rules; `topup` raises persisted allowances; `status`, `watch`,
+   and `audit` read local state/audit without starting the proxy;
+   `update-pricing` performs a synchronous catalog refresh and exits.
 2. The shared session loads and validates `~/.kfuse/pricing.json` before
    building the persistent daily meter, `budget.Tracker`, `scanner.Scanner`,
    `guard.Detector`, sanitized `audit.Logger`, and `proxy.Server` with the
-   live-alert log. When `auto_update_pricing` is true, a missing, corrupt, or
+   live-alert log. The tracker also receives the `state.Store` as its
+   `TopUpMeter` so a running process observes `kfuse topup` on its next
+   request. When `auto_update_pricing` is true, a missing, corrupt, or
    12-hour-old cache starts a detached ETag-aware refresh; the proxy never
    waits for it. Optional enterprise policy sync starts in the background.
    Runner then binds `127.0.0.1:0` and starts `http.Server`.
@@ -88,11 +94,13 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
      `daily_budget`: 429 immediately;
    - scan sensitive URL query values before forwarding; on the built-in Gemini
      route the `?key=` auth value is excluded and restored untouched;
-   - if JSON: read the body; hash the model plus the last user/tool-result
-     content for loop detection and return the exact loop 429 once the
-     threshold is crossed; then decode all strings, apply rules, append a
-     sanitized banner to the session log, and either rewrite the body (redact)
-     or return 403 (block);
+   - if JSON: transcode gzip bodies in memory with a 10 MiB decompressed limit;
+     hash the model, tool name, normalized tool arguments, and tool-error flag
+     for loop detection, falling back to the last user/tool-result content for
+     generic requests; return the exact loop 429 once the threshold is crossed;
+     then decode all strings, apply rules plus the in-memory workspace `.env`
+     canary, append a sanitized banner to the session log, and either rewrite
+     the body (redact) or return 403 (block);
    - for streaming OpenAI, OpenRouter, and Grok Chat Completions requests, inject
      `stream_options.include_usage=true` after scanning/redaction, preserving
      existing `stream_options` fields; Responses and custom routes are
@@ -126,6 +134,14 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    aggregate summary. These commands are read-only. `kfuse update-pricing`
    validates a downloaded catalog before atomically replacing
    `~/.kfuse/pricing.json` and prints only the path and model count.
+10. `kfuse topup <USD>` validates one positive finite amount and, under the
+    existing `state.json.lock` advisory lock, adds it to today's `topup_usd`
+    and to every active session's `topup_usd`. Running trackers poll
+    `TopUps()` at admission, pre-flight, response headers, warnings, and
+    snapshots. A tripped breaker re-opens only when a top-up exists and
+    current spend is below the effective ceiling. One sanitized
+    `budget_topup` event is appended to `audit.jsonl`; an audit failure is
+    reported but does not roll back the applied allowance.
 
 ## Invariants — do not break these
 
@@ -136,10 +152,12 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    stay `-1`; identity encoding is required for inspection.
 3. **Never log, persist, or return secret values.** Findings contain only type
    and count. Warnings, error bodies, summaries, and tests must not echo a
-   matched credential. Do not write request bodies to disk.
-4. **Fail closed.** Malformed JSON gets a raw-text scan. Uninspectable
-   compressed request bodies get 415. Scanner errors get 500. Block mode must
-   never contact upstream.
+   matched credential. Do not write request bodies to disk. Workspace `.env`
+   canary values live only in scanner memory; startup returns at most a count.
+4. **Fail closed.** Malformed JSON gets a raw-text scan. Gzip request bodies
+   are inspected only up to 10 MiB decompressed and forwarded uncompressed;
+   malformed, oversized, or unsupported compressed bodies get 415. Scanner
+   errors get 500. Block mode must never contact upstream.
 5. **Recalculate Content-Length after rewriting.** Setting `r.ContentLength`
    alone is insufficient for every path; update the header as well and clear
    transfer encoding after reading a chunked request.
@@ -176,7 +194,12 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     counted or reported; non-matching credentials must still be caught.
 15. **`kfuse init` never overwrites.** Create the config directory with mode
     `0700` and the file with `O_EXCL` at `0600`. Preserve an existing config and
-    reuse its port in the printed snippets.
+    reuse its port in the printed snippets. Workspace guard merging appends
+    only missing `.claude/settings.json` `permissions.deny` entries and ignore
+    patterns; malformed settings, non-string deny entries, and symlinks are
+    left untouched with a warning. Cursor/Cline ignore files are created only
+    when workspace context exists or `--guard-files` is explicit;
+    `--no-guard-files` / `--guard-files=false` disables the guard pass.
 16. **`serve` is foreground and interrupt-driven.** Do not daemonize or detach.
     Ctrl+C/SIGTERM shuts the HTTP server down and prints the summary.
 17. **Inject `stream_options` only for Chat Completions.** A streaming request
@@ -200,21 +223,27 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     `0600` inside a `0700` directory, keyed by local `YYYY-MM-DD`, and written
     under an OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) on
     `state.json.lock` plus temp-file rename. Locks are released via defer and
-    by the OS on process exit. With `daily_budget > 0`,
-    an unreadable or unwritable state file must fail closed (refuse startup or
-    trip the breaker); never silently disable the cap.
+    by the OS on process exit. Day and session records also carry `topup_usd`;
+    `kfuse topup` mutates those fields only through this locked path. With
+    `daily_budget > 0`, an unreadable or unwritable state file must fail closed
+    (refuse startup or trip the breaker); never silently disable the cap.
 22. **Audit is sanitized JSONL.** `~/.kfuse/audit.jsonl` records exactly
     `timestamp` (RFC3339), `event_type`, `provider`, `model`,
-    `estimated_cost_usd`, `secret_type`, and `action_taken`. Never add body,
-    prompt, or secret-value fields.
+    `estimated_cost_usd`, `secret_type`, and `action_taken`. Allowed event
+    types include `session_summary`, `budget_trip`, `loop_trip`,
+    `secret_redacted`, `secret_blocked`, and `budget_topup`; a top-up USD
+    amount uses `estimated_cost_usd`. Never add body, prompt, or secret-value
+    fields.
 23. **`status` and `watch` are read-only.** Never mutate state or audit while
     reporting. `watch` is the only ANSI surface and must restore the terminal
     cursor on every exit, including Ctrl+C.
-24. **Loop detection is semantic and content-free.** Fingerprints are SHA-256
-    over the model plus the last user/tool-result content; never retain or
-    persist payload text. Threshold/window zero disables detection. The trip
-    body is exactly
-    `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
+24. **Loop detection is content-free.** Fingerprints are SHA-256 over the model,
+    tool name, normalized tool arguments, and tool-error flag; generic requests
+    fall back to normalized last user/tool-result content. Successful tool calls
+    cannot trip, so long multi-step sessions with distinct progress continue.
+    Never retain or persist payload text. Threshold/window zero disables
+    detection. The trip body is exactly
+    `{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}`
     and emits one `loop_trip` audit event per threshold crossing.
 25. **Enterprise payloads are sanitized metadata only.** Webhooks and
     control-plane uploads contain no prompts, request bodies, or secret
@@ -242,8 +271,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     token-estimated cost for that response. Never charge token estimates and
     reported cost for the same response.
 31. **Large scans and loop history are bounded.** Payloads over 2 MiB use the
-    byte-oriented raw scanner instead of recursive JSON decoding. Loop
-    observations use a fixed-capacity ring with at most 4096 entries.
+    byte-oriented raw scanner instead of recursive JSON decoding. Gzip request
+    expansion is capped at 10 MiB. Loop observations use a fixed-capacity ring
+    with at most 4096 entries.
 32. **Pricing refresh is non-blocking, validated, and override-respecting.**
     The proxy request path never fetches prices. A stale/missing/corrupt cache
     triggers a detached refresh with a 2-second timeout, `If-None-Match` ETag
@@ -257,6 +287,16 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     Anthropic, OpenAI, Gemini/Google, and xAI/Grok entries, excludes variant and
     free models, preserves manually curated `fallbacks`, and retains
     `generated_at` when rates are unchanged so CI commits only real changes.
+34. **Hot top-ups are lock-safe and layered.** `kfuse topup` mutates state only
+    through the advisory-locked store. `TopUpMeter` errors grant no extra
+    allowance. Session top-ups apply only to sessions active at command time;
+    daily top-ups apply only when `daily_budget > 0`. A tripped breaker may
+    re-open only when a top-up exists and current spend is below the effective
+    session and daily ceilings.
+35. **Hard-stop bodies share one actionable message.** `hardStopJSON`,
+    `loopHardStopJSON`, and `preflightStopJSON` are identical and instruct the
+    agent to stop executing tools and ask the user for approval or run
+    `kfuse topup <amount>`.
 
 ## Pricing and rules
 
@@ -330,20 +370,24 @@ Current coverage is package-level:
   `usageMetadata`, OpenRouter `usage.cost` preference + fallback, non-streaming
   JSON usage, cache fields, cached-token normalization, cumulative dedupe,
   daily-cap tripping/fail-closed behavior, exact boundary, fallback pricing,
+  top-up limit raising/breaker re-opening, preflight top-up allowance,
   concurrency.
 - state: lifecycle/snapshots, daily rollover with history retention, concurrent
   stores and concurrent child processes without lost updates, advisory lock
-  release, missing/corrupt-file fail-closed behavior, atomic file modes, reset.
+  release, missing/corrupt-file fail-closed behavior, atomic file modes, reset,
+  hot top-up increments/validation/concurrent writes.
 - audit: append/read JSONL, partial trailing line handling, corrupt-line
   rejection, `--since` filtering, summaries, concurrent writes, CSV/JSONL
-  export, sanitized field set.
+  export, sanitized field set, `budget_topup` aggregation.
 - scanner: every family, entropy, recursive escaped tool payloads,
   large-payload raw fallback, Git SHA/UUID exclusions, base64 wrapping, URL
-  query values, source-code false positives, block/redact, placeholder dedupe,
-  malformed JSON fallback, warning redaction, allowlist validation.
+  query values, startup `.env` canary loading and exact redaction, source-code
+  false positives, block/redact, placeholder dedupe, malformed JSON fallback,
+  warning redaction, allowlist validation.
 - guard: threshold tripping, timestamp/UUID/counter normalization, bounded
-  observation ring, sliding-window expiry, content/model separation,
-  tool_result and Responses input fingerprints, disabled mode.
+  observation ring, sliding-window expiry, failing tool-call signatures,
+  normalized arguments, successful/progressing calls, content/model separation,
+  Anthropic, Responses, Gemini, and generic fallback fingerprints, disabled mode.
 - enterprise: sanitized webhook payload keys, Discord `content`, Bearer event
   upload, policy fetch/validation, fail-open unreachable policy, async
   non-blocking notifications.
@@ -352,7 +396,8 @@ Current coverage is package-level:
   re-arming after rollover.
 - proxy: prefix stripping, OpenAI/Grok `/v1` normalization, OpenRouter `/api`
   mapping, Gemini query-auth exemption, custom route mapping, loop 429 with
-  exact body and no upstream contact, pre-flight 429 before upstream,
+  no upstream contact, pre-flight 429 before upstream, gzip decompression,
+  env-canary redaction/blocking, malformed and oversized gzip rejection,
   reported-cost headers/JSON, 80% warning logs, remaining-USD headers on
   non-streaming and pre-stream SSE responses, content length,
   `stream_options.include_usage` injection/preservation for OpenAI/OpenRouter,
@@ -362,7 +407,8 @@ Current coverage is package-level:
 - cli: env merge, child env injection, summary, live alerts routed to the
   session log instead of stderr, state/audit persistence, `serve` loopback
   lifecycle/banner/summary (including Gemini/OpenRouter endpoints), serve daily
-  cap, watch frame/alert rendering and cursor restore, invalid ports.
+  cap, hot top-up re-opening a tripped serve budget, watch frame/alert
+  rendering and cursor restore, invalid ports.
 - pricing: catalog schema validation/canonicalization, OpenRouter provider
   filtering and rate normalization, stable `generated_at`, fallback
   preservation, ETag 304, atomic replacement, invalid-download rollback,
@@ -373,9 +419,11 @@ Current coverage is package-level:
   true/false/invalid, loop/enterprise fields, env override precedence and strict
   validation, port defaults/validation, invalid values.
 - cmd: command routing/help, `init` config creation/idempotence, idempotent
-  shell-profile aliases, OS-tailored snippets, status snapshot rendering, audit
-  export/summary/filtering, watch endpoint discovery, `update-pricing`
-  refresh/304 output, sync-pricing generation/unchanged detection, invalid flags.
+  shell-profile aliases, OS-tailored snippets, workspace guard merge/context
+  gating/malformed-file safety, `topup` validation/audit/concurrency, status
+  snapshot/top-up rendering, audit export/summary/filtering, watch endpoint
+  discovery, `update-pricing` refresh/304 output, sync-pricing
+  generation/unchanged detection, invalid flags.
 - scripts: installer dry-run OS/arch matrix, local checksum-verified install,
   and tampered-checksum rejection (`make install-script`).
 

@@ -65,8 +65,13 @@ func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time
 
 	fmt.Fprintf(w, "[KFUSE] STATUS  %s\n", snapshot.Date)
 	if cfg.DailyBudgetUSD > 0 {
-		fmt.Fprintf(w, "  daily spend : $%.6f / $%.2f (%.2f%%)\n",
-			snapshot.DailySpendUSD, cfg.DailyBudgetUSD, statusPercent(snapshot.DailySpendUSD, cfg.DailyBudgetUSD))
+		limit := cfg.DailyBudgetUSD + snapshot.DailyTopUpUSD
+		fmt.Fprintf(w, "  daily spend : $%.6f / $%.2f (%.2f%%)",
+			snapshot.DailySpendUSD, limit, statusPercent(snapshot.DailySpendUSD, limit))
+		if snapshot.DailyTopUpUSD > 0 {
+			fmt.Fprintf(w, " (+$%.2f top-up)", snapshot.DailyTopUpUSD)
+		}
+		fmt.Fprintln(w)
 	} else {
 		fmt.Fprintf(w, "  daily spend : $%.6f (no daily cap)\n", snapshot.DailySpendUSD)
 	}
@@ -77,13 +82,18 @@ func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time
 		activeSpend, activeLimit := 0.0, 0.0
 		for _, session := range snapshot.ActiveSessions {
 			activeSpend += session.SpendUSD
-			activeLimit += session.LimitUSD
+			activeLimit += session.LimitUSD + session.TopUpUSD
 		}
 		fmt.Fprintf(w, "  active      : %d session(s), $%.6f / $%.2f\n",
 			len(snapshot.ActiveSessions), activeSpend, activeLimit)
 		for _, session := range snapshot.ActiveSessions {
-			fmt.Fprintf(w, "    %-8s started %s  $%.6f / $%.2f\n",
-				shortSessionID(session.ID), session.StartedAt, session.SpendUSD, session.LimitUSD)
+			suffix := ""
+			if session.TopUpUSD > 0 {
+				suffix = fmt.Sprintf(" (+$%.2f top-up)", session.TopUpUSD)
+			}
+			fmt.Fprintf(w, "    %-8s started %s  $%.6f / $%.2f%s\n",
+				shortSessionID(session.ID), session.StartedAt, session.SpendUSD,
+				session.LimitUSD+session.TopUpUSD, suffix)
 		}
 	}
 

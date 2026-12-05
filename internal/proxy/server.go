@@ -3,8 +3,10 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -23,18 +25,26 @@ import (
 )
 
 const (
-	hardStopJSON      = `{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}`
-	loopHardStopJSON  = `{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}`
-	preflightStopJSON = `{"error":{"message":"[KFUSE HARD STOP] Estimated input cost would exceed the budget. Run 'kfuse status' to inspect spend or restart with a higher --budget"}}`
+	stopMessage = "[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."
+	// Every hard stop uses the same actionable body so an agent can react
+	// without guessing whether the budget or the loop breaker fired.
+	hardStopJSON      = `{"error":{"message":"` + stopMessage + `"}}`
+	loopHardStopJSON  = hardStopJSON
+	preflightStopJSON = hardStopJSON
 
 	budgetRemainingHeader = "X-Kfuse-Budget-Remaining"
 	dailyRemainingHeader  = "X-Kfuse-Daily-Remaining"
 	openRouterCostHeader  = "X-OpenRouter-Cost"
+
+	maxCompressedRequestBytes   = 10 << 20
+	maxDecompressedRequestBytes = 10 << 20
 )
 
 type requestModelKey struct{}
 
 var requestModelPattern = regexp.MustCompile(`"model"[ \t]*:[ \t]*"([^"\\\x00-\x1f]{1,256})"`)
+
+var errCompressedRequestLimit = errors.New("compressed request exceeds inspection limit")
 
 // Recorder receives sanitized proxy events for persistence and audit. The CLI
 // session implements it; a nil recorder disables persistence.
@@ -253,24 +263,28 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 
 	scanBody := shouldScan(r)
 	bodyToForward := []byte(nil)
+	decompressed := false
 	if scanBody {
-		if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-			writeError(w, http.StatusUnsupportedMediaType, "kfuse_unsupported_encoding",
-				"compressed request bodies cannot be inspected safely", nil)
-			return 0, false
-		}
-
 		originalBody := r.Body
-		body, err := io.ReadAll(originalBody)
+		contentEncoding := strings.Join(r.Header.Values("Content-Encoding"), ",")
+		body, wasGzip, err := readInspectableRequest(originalBody, contentEncoding)
 		_ = originalBody.Close()
 		if err != nil {
+			if errors.Is(err, errCompressedRequestLimit) || isGzipEncoding(contentEncoding) ||
+				(strings.TrimSpace(contentEncoding) != "" &&
+					!strings.EqualFold(strings.TrimSpace(contentEncoding), "identity")) {
+				writeError(w, http.StatusUnsupportedMediaType, "kfuse_unsupported_encoding",
+					"compressed request bodies cannot be inspected safely", nil)
+				return 0, false
+			}
 			writeError(w, http.StatusBadRequest, "kfuse_invalid_request", "could not read request body", nil)
 			return 0, false
 		}
+		decompressed = wasGzip
 
-		// Semantic loop detection runs before scanning and forwarding. It
-		// fingerprints only the model and last user/tool-result content and
-		// never retains or logs the payload.
+		// Loop detection runs before scanning and forwarding. Tool-call
+		// fingerprints contain only the model, tool name, normalized arguments,
+		// and error flag; generic traffic falls back to semantic content.
 		if s.loop != nil {
 			if signal, tripped := s.loop.Observe(body); tripped {
 				s.incLoopRejected()
@@ -313,6 +327,11 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 
 	if !scanBody {
 		return 0, true
+	}
+
+	if decompressed {
+		// The upstream receives the exact inspected, uncompressed bytes.
+		r.Header.Del("Content-Encoding")
 	}
 
 	// Streaming Chat Completions responses only carry a usage chunk when the
@@ -517,6 +536,47 @@ func shouldScan(r *http.Request) bool {
 		return false
 	}
 	return isJSONContentType(r.Header.Get("Content-Type"))
+}
+
+func readInspectableRequest(body io.Reader, contentEncoding string) ([]byte, bool, error) {
+	encoding := strings.TrimSpace(contentEncoding)
+	if encoding == "" || strings.EqualFold(encoding, "identity") {
+		decoded, err := io.ReadAll(body)
+		return decoded, false, err
+	}
+	if !isGzipEncoding(encoding) {
+		return nil, false, fmt.Errorf("unsupported content encoding %q", encoding)
+	}
+
+	compressed, err := io.ReadAll(io.LimitReader(body, maxCompressedRequestBytes+1))
+	if err != nil {
+		return nil, true, fmt.Errorf("read gzip request: %w", err)
+	}
+	if len(compressed) > maxCompressedRequestBytes {
+		return nil, true, errCompressedRequestLimit
+	}
+
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, true, fmt.Errorf("open gzip request: %w", err)
+	}
+	decoded, readErr := io.ReadAll(io.LimitReader(reader, maxDecompressedRequestBytes+1))
+	closeErr := reader.Close()
+	if readErr != nil {
+		return nil, true, fmt.Errorf("decompress gzip request: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, true, fmt.Errorf("close gzip request: %w", closeErr)
+	}
+	if len(decoded) > maxDecompressedRequestBytes {
+		return nil, true, errCompressedRequestLimit
+	}
+	return decoded, true, nil
+}
+
+func isGzipEncoding(contentEncoding string) bool {
+	encoding := strings.TrimSpace(contentEncoding)
+	return strings.EqualFold(encoding, "gzip") || strings.EqualFold(encoding, "x-gzip")
 }
 
 func isJSONContentType(contentType string) bool {

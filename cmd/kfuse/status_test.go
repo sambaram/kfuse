@@ -108,3 +108,41 @@ func TestStatusCommandReadsHomeStateAndRejectsArguments(t *testing.T) {
 		t.Fatalf("status with argument = %d, want 2", code)
 	}
 }
+
+func TestPrintStatusShowsTopUps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	store, err := state.New(state.Options{
+		Path:      path,
+		LimitUSD:  2,
+		SessionID: "abcdef1234567890",
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddSpend(0.4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.TopUp(0.5); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if code := printStatus(&out, config.Config{DailyBudgetUSD: 2}, path, now); code != 0 {
+		t.Fatalf("printStatus = %d", code)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"daily spend : $0.400000 / $2.50 (16.00%) (+$0.50 top-up)",
+		"active      : 1 session(s), $0.400000 / $2.50",
+		"$0.400000 / $2.50 (+$0.50 top-up)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("status missing %q:\n%s", want, text)
+		}
+	}
+}

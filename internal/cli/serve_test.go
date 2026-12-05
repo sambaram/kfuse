@@ -286,6 +286,84 @@ func TestServeDailyBudgetRejectsBeforeUpstream(t *testing.T) {
 	}
 }
 
+func TestServeHotTopUpReopensBudget(t *testing.T) {
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":1000000,"completion_tokens":0}}`)
+	}))
+	defer upstream.Close()
+
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	addr, done, cancel := startServe(t, ServeOptions{
+		BudgetUSD:         0.01,
+		Mode:              scanner.ModeRedact,
+		Port:              0,
+		Stderr:            io.Discard,
+		AnthropicUpstream: upstream.URL,
+		OpenAIUpstream:    upstream.URL,
+		LogPath:           filepath.Join(t.TempDir(), "latest.log"),
+		StatePath:         statePath,
+		AuditPath:         filepath.Join(t.TempDir(), "audit.jsonl"),
+	})
+	defer cancel()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	post := func() int {
+		t.Helper()
+		resp, err := client.Post("http://"+addr.String()+"/openai/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"gpt-4o","messages":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if status := post(); status != http.StatusOK {
+		t.Fatalf("first status = %d, want 200", status)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("upstream hits = %d, want 1", got)
+	}
+	if status := post(); status != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d, want 429", status)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("tripped request reached upstream: %d hits", got)
+	}
+
+	operator, err := state.New(state.Options{Path: statePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := operator.TopUp(10); err != nil {
+		t.Fatal(err)
+	}
+
+	if status := post(); status != http.StatusOK {
+		t.Fatalf("post-top-up status = %d, want 200", status)
+	}
+	if got := atomic.LoadInt32(&hits); got != 2 {
+		t.Fatalf("top-up did not reach upstream: %d hits", got)
+	}
+
+	cancel()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("Serve: %v", got.err)
+		}
+		if got.summary.Requests != 3 || got.summary.BudgetRejected != 1 {
+			t.Fatalf("summary = %+v", got.summary)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not stop after cancellation")
+	}
+}
+
 func TestServePortConflictReturnsCleanErrorWithoutBanner(t *testing.T) {
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

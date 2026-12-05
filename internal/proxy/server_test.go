@@ -3,12 +3,15 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,6 +97,52 @@ func newTrackerFixture(t *testing.T, mode scanner.Mode, tracker *budget.Tracker,
 		upstreamServer.Close()
 	})
 	return &fixture{front: front, proxy: server, tracker: tracker, warnings: warnings}
+}
+
+func newScannerFixture(t *testing.T, scannerInstance *scanner.Scanner, limit float64, upstream http.Handler, warning io.Writer) *fixture {
+	t.Helper()
+	tracker, err := budget.NewTracker(limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamServer := httptest.NewServer(upstream)
+	server, err := New(Config{
+		AnthropicTarget:  upstreamServer.URL,
+		OpenAITarget:     upstreamServer.URL,
+		GeminiTarget:     upstreamServer.URL,
+		OpenRouterTarget: upstreamServer.URL,
+		GrokTarget:       upstreamServer.URL,
+		Tracker:          tracker,
+		Scanner:          scannerInstance,
+		Stderr:           warning,
+	})
+	if err != nil {
+		upstreamServer.Close()
+		t.Fatal(err)
+	}
+	front := httptest.NewServer(server)
+	t.Cleanup(func() {
+		front.Close()
+		upstreamServer.Close()
+	})
+	warnings, ok := warning.(*lockedBuffer)
+	if !ok {
+		warnings = &lockedBuffer{}
+	}
+	return &fixture{front: front, proxy: server, tracker: tracker, warnings: warnings}
+}
+
+func gzipPayload(t *testing.T, body []byte) []byte {
+	t.Helper()
+	var encoded bytes.Buffer
+	writer := gzip.NewWriter(&encoded)
+	if _, err := writer.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return encoded.Bytes()
 }
 
 func (f *fixture) client() *http.Client {
@@ -280,6 +329,176 @@ func TestChunkedRedactedRequestUpdatesBodyAndContentLength(t *testing.T) {
 	}
 	if got.chunked {
 		t.Fatalf("redacted request retained chunked transfer encoding")
+	}
+}
+
+func TestGzipRequestIsDecompressedScannedAndForwardedUncompressed(t *testing.T) {
+	const envValue = "constant-env-secret"
+	envDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(envDir, ".env"), []byte("SERVICE_TOKEN="+envValue+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warnings := &lockedBuffer{}
+	scannerInstance, err := scanner.New(scanner.ModeRedact, warnings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scannerInstance.LoadEnvCanaryFromDir(envDir); err != nil {
+		t.Fatal(err)
+	}
+
+	type observed struct {
+		body            string
+		contentLength   int64
+		contentEncoding string
+		transferChunked bool
+	}
+	seen := make(chan observed, 1)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- observed{
+			body:            string(body),
+			contentLength:   r.ContentLength,
+			contentEncoding: r.Header.Get("Content-Encoding"),
+			transferChunked: len(r.TransferEncoding) > 0 || r.Header.Get("Transfer-Encoding") != "",
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	f := newScannerFixture(t, scannerInstance, 10, upstream, warnings)
+	payload := fmt.Appendf(nil, `{"model":"claude-opus-5","messages":[{"role":"user","content":%q}]}`,
+		"SERVICE_TOKEN="+envValue)
+	compressed := gzipPayload(t, payload)
+	req, err := http.NewRequest(http.MethodPost, f.front.URL+"/anthropic/v1/messages", bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	got := <-seen
+	if strings.Contains(got.body, envValue) || !strings.Contains(got.body, "[KFUSE_REDACTED:ENV_VAR]") {
+		t.Fatal("decompressed request was not redacted with the env canary")
+	}
+	if got.contentLength != int64(len(got.body)) {
+		t.Fatalf("ContentLength = %d, actual body = %d", got.contentLength, len(got.body))
+	}
+	if got.contentEncoding != "" {
+		t.Fatalf("Content-Encoding = %q, want removed", got.contentEncoding)
+	}
+	if got.transferChunked {
+		t.Fatal("decompressed request retained chunked transfer encoding")
+	}
+	if strings.Contains(warnings.String(), envValue) {
+		t.Fatal("live warning leaked an env canary value")
+	}
+	if stats := f.proxy.Stats(); stats.SecretsCaught != 1 || stats.RedactedRequests != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestGzipRequestBlockModeRejectsBeforeUpstream(t *testing.T) {
+	const envValue = "constant-env-secret"
+	envDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(envDir, ".env"), []byte("SERVICE_TOKEN="+envValue+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warnings := &lockedBuffer{}
+	scannerInstance, err := scanner.New(scanner.ModeBlock, warnings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scannerInstance.LoadEnvCanaryFromDir(envDir); err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	f := newScannerFixture(t, scannerInstance, 10, upstream, warnings)
+	payload := fmt.Appendf(nil, `{"messages":[{"role":"user","content":%q}]}`, "SERVICE_TOKEN="+envValue)
+	req, err := http.NewRequest(http.MethodPost, f.front.URL+"/anthropic/v1/messages", bytes.NewReader(gzipPayload(t, payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	resp, err := f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	responseBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+	if strings.Contains(string(responseBody), envValue) || strings.Contains(warnings.String(), envValue) {
+		t.Fatal("block response or warning leaked an env canary value")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("blocked request reached upstream %d time(s)", hits.Load())
+	}
+	if stats := f.proxy.Stats(); stats.SecretsCaught != 1 || stats.BlockedRequests != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestGzipRequestFailuresAndDecompressionLimitReturn415(t *testing.T) {
+	warnings := &lockedBuffer{}
+	scannerInstance, err := scanner.New(scanner.ModeRedact, warnings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	f := newScannerFixture(t, scannerInstance, 10, upstream, warnings)
+
+	tests := []struct {
+		name     string
+		encoding string
+		body     []byte
+	}{
+		{name: "malformed gzip", encoding: "gzip", body: []byte("not a gzip stream")},
+		{
+			name:     "decompressed limit",
+			encoding: "gzip",
+			body:     gzipPayload(t, bytes.Repeat([]byte("x"), maxDecompressedRequestBytes+1)),
+		},
+		{name: "unsupported encoding", encoding: "br", body: []byte(`{"content":"safe"}`)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, f.front.URL+"/anthropic/v1/messages", bytes.NewReader(test.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", test.encoding)
+			resp, err := f.client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusUnsupportedMediaType {
+				t.Fatalf("status = %d, want 415", resp.StatusCode)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("uninspectable compressed requests reached upstream %d time(s)", hits.Load())
 	}
 }
 
@@ -1395,8 +1614,9 @@ func TestPreflightRejectsBeforeUpstream(t *testing.T) {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, body = %s", resp.StatusCode, payload)
 	}
-	if !bytes.Contains(payload, []byte("Run 'kfuse status' to inspect spend or restart with a higher --budget")) {
-		t.Fatalf("missing actionable budget message: %s", payload)
+	if !bytes.Contains(payload, []byte("run 'kfuse topup <amount>'")) ||
+		!bytes.Contains(payload, []byte("Stop executing tools immediately")) {
+		t.Fatalf("missing graceful agent stop message: %s", payload)
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("upstream was contacted %d times", hits.Load())
@@ -1801,5 +2021,18 @@ func TestDailyRemainingHeaderAndWarning(t *testing.T) {
 	if warnings := f.warnings.String(); !strings.Contains(warnings, "budget warning") ||
 		!strings.Contains(warnings, "daily") {
 		t.Fatalf("warning log = %q", warnings)
+	}
+}
+
+func TestHardStopBodyCarriesActionableAgentInstruction(t *testing.T) {
+	want := `{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}`
+	if hardStopJSON != want {
+		t.Fatalf("budget hard stop = %q", hardStopJSON)
+	}
+	if loopHardStopJSON != want {
+		t.Fatalf("loop hard stop = %q", loopHardStopJSON)
+	}
+	if preflightStopJSON != want {
+		t.Fatalf("preflight hard stop = %q", preflightStopJSON)
 	}
 }

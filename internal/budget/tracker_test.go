@@ -1173,3 +1173,214 @@ func TestChargeUSDValidatesAmount(t *testing.T) {
 		t.Fatalf("charged events = %d", got)
 	}
 }
+
+type fakeTopUpMeter struct {
+	mu         sync.Mutex
+	sessionUSD float64
+	dailyUSD   float64
+	err        error
+}
+
+func (m *fakeTopUpMeter) TopUps() (float64, float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return 0, 0, m.err
+	}
+	return m.sessionUSD, m.dailyUSD, nil
+}
+
+func (m *fakeTopUpMeter) set(sessionUSD, dailyUSD float64) {
+	m.mu.Lock()
+	m.sessionUSD = sessionUSD
+	m.dailyUSD = dailyUSD
+	m.mu.Unlock()
+}
+
+func (m *fakeTopUpMeter) setError(err error) {
+	m.mu.Lock()
+	m.err = err
+	m.mu.Unlock()
+}
+
+func TestTopUpRaisesSessionLimitAndReopensBreaker(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topup := &fakeTopUpMeter{}
+	tracker.SetTopUpMeter(topup)
+
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 1.0) {
+		t.Fatal("charge did not trip the base limit")
+	}
+	if tracker.AllowRequest() {
+		t.Fatal("breaker admitted a request without a top-up")
+	}
+	if snapshot := tracker.Snapshot(); snapshot.LimitUSD != 1 || !snapshot.Tripped {
+		t.Fatalf("snapshot before top-up = %+v", snapshot)
+	}
+
+	topup.set(0.5, 0)
+	if !tracker.AllowRequest() {
+		t.Fatal("top-up did not re-open the breaker")
+	}
+	snapshot := tracker.Snapshot()
+	if snapshot.Tripped || snapshot.TripReason != "" || math.Abs(snapshot.LimitUSD-1.5) > epsilon {
+		t.Fatalf("snapshot after top-up = %+v", snapshot)
+	}
+	if status := tracker.BudgetStatus(); math.Abs(status.LimitUSD-1.5) > epsilon {
+		t.Fatalf("budget status = %+v", status)
+	}
+
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 0.5) {
+		t.Fatal("raised limit did not trip at its boundary")
+	}
+	if got := tracker.Snapshot().TripReason; got != "session_budget" {
+		t.Fatalf("trip reason = %q", got)
+	}
+}
+
+func TestDailyTopUpRaisesDailyCap(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	meter.setSpent(1.0)
+	topup := &fakeTopUpMeter{dailyUSD: 1.0}
+	tracker, err := NewTrackerWithDaily(10, meter, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetTopUpMeter(topup)
+
+	if !tracker.AllowRequest() {
+		t.Fatal("daily top-up did not admit the request")
+	}
+	status := tracker.BudgetStatus()
+	if math.Abs(status.DailyLimitUSD-2.0) > epsilon || math.Abs(status.DailySpentUSD-1.0) > epsilon {
+		t.Fatalf("budget status = %+v", status)
+	}
+
+	meter.setSpent(2.0)
+	if tracker.AllowRequest() {
+		t.Fatal("breaker admitted a request at the raised daily cap")
+	}
+	if got := tracker.Snapshot().TripReason; got != "daily_budget" {
+		t.Fatalf("trip reason = %q", got)
+	}
+
+	topup.set(0, 1.5)
+	if !tracker.AllowRequest() {
+		t.Fatal("second daily top-up did not re-open the breaker")
+	}
+	if status := tracker.BudgetStatus(); math.Abs(status.DailyLimitUSD-2.5) > epsilon {
+		t.Fatalf("budget status after second top-up = %+v", status)
+	}
+}
+
+func TestTopUpRaisesSessionWarningThreshold(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetTopUpMeter(&fakeTopUpMeter{sessionUSD: 1})
+
+	// Effective limit is $2.00, so 80% is $1.60. $0.85 must not warn.
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 340_000})
+	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
+		t.Fatalf("warned below the raised threshold: %+v", warnings)
+	}
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 300_000})
+	warnings := tracker.TakeSoftWarnings()
+	if len(warnings) != 1 || warnings[0].Kind != "session" {
+		t.Fatalf("warnings = %+v", warnings)
+	}
+	if math.Abs(warnings[0].LimitUSD-2.0) > epsilon ||
+		math.Abs(warnings[0].RemainingUSD-0.40) > epsilon {
+		t.Fatalf("warning = %+v", warnings[0])
+	}
+}
+
+func TestTopUpMeterErrorFailsClosed(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topup := &fakeTopUpMeter{}
+	topup.setError(errors.New("state unavailable"))
+	tracker.SetTopUpMeter(topup)
+
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-5.4", 1.0) {
+		t.Fatal("base limit did not trip")
+	}
+	if tracker.AllowRequest() {
+		t.Fatal("meter error granted extra allowance")
+	}
+	if snapshot := tracker.Snapshot(); snapshot.LimitUSD != 1 || !snapshot.Tripped {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+}
+
+func TestTopUpDoesNotApplyDailyWhenCapDisabled(t *testing.T) {
+	meter := &fakeDailyMeter{err: errors.New("state unavailable")}
+	tracker, err := NewTrackerWithDaily(10, meter, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetTopUpMeter(&fakeTopUpMeter{dailyUSD: 5})
+	if status := tracker.BudgetStatus(); status.DailyLimitUSD != 0 {
+		t.Fatalf("daily top-up enabled a disabled cap: %+v", status)
+	}
+	if !tracker.AllowRequest() {
+		t.Fatal("disabled daily cap read state")
+	}
+}
+
+func TestPreflightUsesTopUpAllowance(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetTopUpMeter(&fakeTopUpMeter{sessionUSD: 1})
+	if err := tracker.SetPricingOverrides(map[string]ModelPrice{
+		"preflight-model": {Input: 2_000_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// One estimated token costs $2.00, exactly the raised limit.
+	if _, allowed := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1); !allowed {
+		t.Fatal("preflight rejected a request within the raised limit")
+	}
+	if _, allowed := tracker.PreflightPrice(ProviderOpenAI, "preflight-model", 1); allowed {
+		t.Fatal("second preflight exceeded the raised limit but was admitted")
+	}
+	if got := tracker.Snapshot().TripReason; got != "session_budget" {
+		t.Fatalf("trip reason = %q", got)
+	}
+}
+
+func TestTopUpAndAdmissionAreRaceSafe(t *testing.T) {
+	meter := &fakeDailyMeter{}
+	tracker, err := NewTrackerWithDaily(10, meter, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topup := &fakeTopUpMeter{}
+	tracker.SetTopUpMeter(topup)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				tracker.AllowRequest()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				topup.set(float64(j%2), float64(j%2))
+			}
+		}()
+	}
+	wg.Wait()
+}

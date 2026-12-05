@@ -89,11 +89,12 @@ func renderWatchFrame(opts WatchOptions, now time.Time) {
 	if err != nil {
 		fmt.Fprintf(&frame, "STATE ERROR   %v\n", err)
 	} else {
+		dailyLimit := opts.DailyBudgetUSD + snapshot.DailyTopUpUSD
 		if opts.DailyBudgetUSD > 0 {
 			fmt.Fprintf(&frame, "DAILY BUDGET  %s %6.1f%%  $%.6f / $%.2f\n",
-				progressBar(snapshot.DailySpendUSD, opts.DailyBudgetUSD),
-				percent(snapshot.DailySpendUSD, opts.DailyBudgetUSD),
-				snapshot.DailySpendUSD, opts.DailyBudgetUSD)
+				progressBar(snapshot.DailySpendUSD, dailyLimit),
+				percent(snapshot.DailySpendUSD, dailyLimit),
+				snapshot.DailySpendUSD, dailyLimit)
 		} else {
 			fmt.Fprintf(&frame, "DAILY SPEND   $%.6f (no daily cap)\n", snapshot.DailySpendUSD)
 		}
@@ -101,7 +102,7 @@ func renderWatchFrame(opts WatchOptions, now time.Time) {
 		activeSpent, activeLimit := 0.0, 0.0
 		for _, session := range snapshot.ActiveSessions {
 			activeSpent += session.SpendUSD
-			activeLimit += session.LimitUSD
+			activeLimit += session.LimitUSD + session.TopUpUSD
 		}
 		if activeLimit > 0 {
 			fmt.Fprintf(&frame, "SESSIONS      %s %6.1f%%  $%.6f / $%.2f (%d active)\n",

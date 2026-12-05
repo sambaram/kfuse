@@ -129,6 +129,7 @@ func printAuditSummary(w io.Writer, summary audit.Summary) {
 	fmt.Fprintf(w, "  secret block  : %s\n", formatTypeCounts(summary.Blocked))
 	fmt.Fprintf(w, "  budget trips  : %d\n", summary.BudgetTrips)
 	fmt.Fprintf(w, "  loop trips    : %d\n", summary.LoopTrips)
+	fmt.Fprintf(w, "  budget topups : %d ($%.6f)\n", summary.BudgetTopUps, summary.TopUpUSD)
 }
 
 func formatTypeCounts(counts map[string]int) string {

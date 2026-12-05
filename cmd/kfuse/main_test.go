@@ -21,11 +21,12 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"run", "--help"}, "kfuse run"},
 		{[]string{"serve", "--help"}, "kfuse serve"},
 		{[]string{"init", "--help"}, "kfuse init"},
+		{[]string{"topup", "--help"}, "kfuse topup"},
 		{[]string{"status", "--help"}, "kfuse status"},
 		{[]string{"watch", "--help"}, "kfuse watch"},
 		{[]string{"audit", "--help"}, "kfuse audit"},
 		{[]string{"update-pricing", "--help"}, "kfuse update-pricing"},
-		{[]string{"version"}, "kfuse 0.1.6"},
+		{[]string{"version"}, "kfuse 0.1.7"},
 	}
 	for _, test := range tests {
 		var stdout, stderr bytes.Buffer
@@ -76,6 +77,24 @@ func setTempHome(t *testing.T) string {
 	return home
 }
 
+// chdirForTest isolates commands that resolve the workspace from the current
+// working directory. Tests in this package do not run in parallel.
+func chdirForTest(t *testing.T, dir string) {
+	t.Helper()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(previous); err != nil {
+			t.Errorf("restore working directory: %v", err)
+		}
+	})
+}
+
 func TestServeRejectsInvalidOptions(t *testing.T) {
 	setTempHome(t)
 	tests := [][]string{
@@ -98,6 +117,8 @@ func TestServeRejectsInvalidOptions(t *testing.T) {
 
 func TestInitCommandCreatesHomeConfig(t *testing.T) {
 	home := setTempHome(t)
+	workspace := t.TempDir()
+	chdirForTest(t, workspace)
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"init"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(init) = %d, stderr: %s", code, stderr.String())

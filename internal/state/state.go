@@ -42,6 +42,9 @@ type Day struct {
 	SecretRedacted map[string]int `json:"secret_redacted,omitempty"`
 	SecretBlocked  map[string]int `json:"secret_blocked,omitempty"`
 	BudgetTrips    int            `json:"budget_trips,omitempty"`
+	// TopUpUSD is extra daily allowance granted through `kfuse topup` for this
+	// date. Running trackers add it to the configured daily cap.
+	TopUpUSD float64 `json:"topup_usd,omitempty"`
 	// LastSessionSpendUSD / LastSessionEndedAt describe the most recently
 	// finished session on this date.
 	LastSessionSpendUSD float64 `json:"last_session_spend_usd,omitempty"`
@@ -55,6 +58,9 @@ type Session struct {
 	UpdatedAt string  `json:"updated_at"`
 	LimitUSD  float64 `json:"limit_usd"`
 	SpendUSD  float64 `json:"spend_usd"`
+	// TopUpUSD is extra session allowance granted while this session is
+	// active. It is layered on top of the limit passed at startup.
+	TopUpUSD float64 `json:"topup_usd,omitempty"`
 }
 
 type fileState struct {
@@ -75,6 +81,7 @@ type SecretFinding struct {
 type Snapshot struct {
 	Date                string
 	DailySpendUSD       float64
+	DailyTopUpUSD       float64
 	SecretRedacted      map[string]int
 	SecretBlocked       map[string]int
 	BudgetTrips         int
@@ -82,6 +89,15 @@ type Snapshot struct {
 	LastSessionSpendUSD float64
 	LastSessionEndedAt  string
 	StatePath           string
+}
+
+// TopUpResult describes a hot budget top-up. AmountUSD is the requested
+// increment; DailyTopUpUSD is today's cumulative top-up; SessionsUpdated is
+// the number of active sessions that received the same session allowance.
+type TopUpResult struct {
+	AmountUSD       float64
+	DailyTopUpUSD   float64
+	SessionsUpdated int
 }
 
 // Options configures a Store. Zero values are safe for production.
@@ -272,6 +288,47 @@ func (s *Store) RecordBudgetTrip() error {
 	})
 }
 
+// TopUp adds extra allowance to today's daily cap and to every active session.
+// The read-modify-write cycle uses the same OS advisory lock and atomic rename
+// as spend accounting, so concurrent top-ups and charges cannot lose updates.
+func (s *Store) TopUp(amountUSD float64) (TopUpResult, error) {
+	if amountUSD <= 0 || math.IsNaN(amountUSD) || math.IsInf(amountUSD, 0) {
+		return TopUpResult{}, fmt.Errorf("top-up must be a positive finite USD amount")
+	}
+	result := TopUpResult{AmountUSD: amountUSD}
+	err := s.update(func(st *fileState, now time.Time) error {
+		day := dayFor(st, now)
+		day.TopUpUSD += amountUSD
+		result.DailyTopUpUSD = day.TopUpUSD
+		stamp := now.Format(time.RFC3339)
+		for _, session := range st.Sessions {
+			session.TopUpUSD += amountUSD
+			session.UpdatedAt = stamp
+			result.SessionsUpdated++
+		}
+		return nil
+	})
+	return result, err
+}
+
+// TopUps returns extra allowance granted through `kfuse topup`: the amount for
+// this store's session and the amount for the current local day. Missing
+// records report zero. The tracker polls this so a running proxy picks up a
+// top-up on its next request without a restart.
+func (s *Store) TopUps() (sessionUSD, dailyUSD float64, err error) {
+	st, err := s.load()
+	if err != nil {
+		return 0, 0, err
+	}
+	if day := st.Days[s.now().Format(dateLayout)]; day != nil {
+		dailyUSD = day.TopUpUSD
+	}
+	if session := st.Sessions[s.id]; session != nil {
+		sessionUSD = session.TopUpUSD
+	}
+	return sessionUSD, dailyUSD, nil
+}
+
 // EndSession removes the active session and records its final spend.
 func (s *Store) EndSession() error {
 	return s.update(func(st *fileState, now time.Time) error {
@@ -309,6 +366,7 @@ func LoadAt(path string, now time.Time) (Snapshot, error) {
 	}
 	if day := st.Days[today]; day != nil {
 		snapshot.DailySpendUSD = day.SpendUSD
+		snapshot.DailyTopUpUSD = day.TopUpUSD
 		snapshot.SecretRedacted = cloneCounts(day.SecretRedacted)
 		snapshot.SecretBlocked = cloneCounts(day.SecretBlocked)
 		snapshot.BudgetTrips = day.BudgetTrips

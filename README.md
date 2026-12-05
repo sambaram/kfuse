@@ -26,6 +26,11 @@ kfuse init
 kfuse run -- claude
 ```
 
+`kfuse init` also merges workspace guard rules: `.claude/settings.json` gets
+`Read(.env*)`, `Read(*.pem)`, and `Read(*id_rsa*)` deny entries, and existing
+Cursor/Cline workspaces get matching `.cursorignore`/`.clineignore` patterns.
+Existing permissions are preserved; malformed settings are left untouched.
+
 The Windows installer checks the SHA-256 checksum, installs `kfuse.exe` to
 `$HOME\bin`, and updates your User `PATH`. The macOS/Linux installer verifies
 the release checksum and never calls `sudo`.
@@ -42,6 +47,7 @@ the release checksum and never calls `sudo`.
 | Leaked API keys | Detects, redacts, or blocks secrets in outbound JSON and query parameters |
 | Unexpected spend | Enforces session and persistent daily USD limits, then returns HTTP 429 |
 | Agent retry loops | Fingerprints repeated requests and stops them inside a sliding window |
+| Agents reading live secrets | `kfuse init` adds workspace deny/ignore rules for `.env*`, `*.pem`, and `*id_rsa*` |
 
 Every alert and audit record contains metadata only, never prompts or matched
 secret values.
@@ -66,6 +72,8 @@ compatible gateway.
 | Protect `claude` automatically in your shell profile | `kfuse init --shell` |
 | Use a different session limit | `kfuse run --budget 1.50 -- claude` |
 | Add a persistent daily limit | `kfuse run --daily-budget 10.00 -- claude` |
+| Add budget without restarting | `kfuse topup 2.00` |
+| Configure workspace secret-file guards | `kfuse init --guard-files` |
 | Block instead of redact | `kfuse run --mode block -- claude` |
 | Run a fixed proxy for an IDE | `kfuse serve --port 8787` |
 | Show today's spend and incidents | `kfuse status` |
@@ -107,7 +115,7 @@ For a specific release:
 
 ```powershell
 $install = irm https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install.ps1
-& ([scriptblock]::Create($install)) -Version v0.1.6
+& ([scriptblock]::Create($install)) -Version v0.1.7
 ```
 
 </details>
@@ -135,9 +143,19 @@ upstream. Detection includes:
 
 - Anthropic, OpenAI, AWS, GitHub, Stripe, and bearer tokens;
 - high-entropy uppercase, lowercase, or mixed-case `.env` assignments;
+- exact non-trivial values loaded at startup from `.env` and `.env.*` in the
+  current workspace, held only in memory and replaced with
+  `[KFUSE_REDACTED:ENV_VAR]`;
 - recursively escaped `.env` content inside serialized tool arguments;
 - sensitive URL query values;
 - known credentials wrapped in narrowly decoded base64.
+
+Scanning happens at the egress boundary. A credential that appears in an
+outbound request body has already entered the agent's context, where it may
+have been copied into tool calls, written to files or commits, or logged by the
+model provider. Treat redaction as a backstop: keep live secrets out of the
+workspace, store `.env` files outside the project root, and inject values at
+runtime into only the process that needs them.
 
 Authentication headers are deliberately not scanned. Gemini's `?key=` value is
 treated as authentication and forwarded unchanged.
@@ -152,21 +170,32 @@ Streaming and non-streaming usage is priced as it arrives. Reaching either
 session or daily budget aborts active streams and returns:
 
 ```json
-{"error":{"message":"[KFUSE HARD STOP] Session budget limit exceeded"}}
+{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}
 ```
 
 Before egress, kfuse also reserves an estimated input cost. If that estimate
-would cross the configured cap, the request is rejected locally with an
+would cross the configured cap, the request is rejected locally with the same
 actionable HTTP 429 message instead of contacting the provider.
+
+Running `kfuse topup 2.00` adds $2.00 to today's daily allowance and to every
+active session. The proxy reads the new ceiling on its next request, so no
+restart is needed; the update is written under the same lock as spend
+accounting and recorded as a sanitized `budget_topup` audit event.
 
 Provider-reported costs from JSON `cost` / `usage.cost` or
 `X-OpenRouter-Cost` override local token estimates.
 
-Repeated model + last user/tool-result payloads trigger:
+The loop breaker fingerprints the model, tool name, normalized tool arguments,
+and whether the tool result failed. Repeated failing tool calls trip the
+breaker while successful calls and distinct multi-step progress do not.
+Repeated generic model + last user/tool-result payloads retain a semantic
+fallback. A threshold crossing returns:
 
 ```json
-{"error":{"message":"[KFUSE HARD STOP] Infinite agent loop detected"}}
+{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}
 ```
+
+Budget, pre-flight, and loop hard stops share this exact actionable body.
 
 At 80% of an active limit, one numeric-only warning per session/day threshold is
 written to `~/.kfuse/latest.log` (shown by `kfuse watch`). Proxied responses
@@ -196,7 +225,10 @@ suffix. Streaming responses are flushed immediately and never fully buffered.
 <summary><strong>Full configuration reference</strong></summary>
 
 `kfuse init` writes `~/.kfuse/config.yaml` once and does not overwrite it.
-On Windows this is `$HOME\.kfuse\config.yaml`.
+On Windows this is `$HOME\.kfuse\config.yaml`. It also merges workspace guard
+rules into `.claude/settings.json` and, when Cursor or Cline context exists,
+`.cursorignore`/`.clineignore`. Pass `--guard-files` to force both ignore files
+or `--guard-files=false` / `--no-guard-files` to skip the guard pass.
 
 ```yaml
 budget: 5.00
@@ -269,7 +301,7 @@ See [docs/enterprise.md](docs/enterprise.md) for setup, policy, API, and reporti
 | File | Purpose |
 | --- | --- |
 | `~/.kfuse/latest.log` | Sanitized live alerts |
-| `~/.kfuse/state.json` | Daily/session spend and incident counts |
+| `~/.kfuse/state.json` | Daily/session spend, top-up allowances, and incident counts |
 | `~/.kfuse/audit.jsonl` | Append-only sanitized audit trail |
 | `~/.kfuse/pricing.json` | Validated provider pricing catalog (mode `0600`) |
 | `~/.kfuse/pricing.json.etag` | ETag validator for conditional refresh |
@@ -277,16 +309,25 @@ See [docs/enterprise.md](docs/enterprise.md) for setup, policy, API, and reporti
 `state.json` read-modify-write cycles are serialized across processes with an
 OS advisory lock (`flock` on Unix/macOS, `LockFileEx` on Windows) on
 `state.json.lock`, then published by atomic rename. `kfuse status` and
-`kfuse watch` are read-only. Audit records use these event types:
-`session_summary`, `budget_trip`, `loop_trip`, `secret_redacted`, and
-`secret_blocked`.
+`kfuse watch` are read-only. `kfuse topup` uses the same lock to add
+`topup_usd` to today's record and every active session; a running proxy
+re-reads those values at admission, and an unreadable state file grants no
+extra allowance. Audit records use these event types: `session_summary`,
+`budget_trip`, `loop_trip`, `secret_redacted`, `secret_blocked`, and
+`budget_topup`.
 
 ## Limitations
 
 - kfuse is not an OS sandbox; it protects one configured HTTP egress path.
+- Workspace guard files rely on each agent honoring its own deny/ignore
+  settings; they guide cooperating agents but do not enforce access.
+- Redaction cannot remove a secret the agent has already read; the agent's
+  context, transcripts, files, and commits are outside kfuse's reach.
 - Only JSON request bodies are scanned. Non-JSON bodies pass through.
 - Authentication headers and Gemini's `?key=` are not scanned.
-- Compressed requests are rejected; compressed SSE responses are not inspected.
+- Gzip JSON requests are decompressed in memory up to a 10 MiB limit before
+  scanning and forwarded uncompressed; other compressed requests and compressed
+  SSE responses are not inspected.
 - Pricing is an estimate and can undercount unsupported billing modes.
 - Pricing refreshes are best-effort and never block the proxy; a stale cache or
   the built-in table is used when the network is unavailable.

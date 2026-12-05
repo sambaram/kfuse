@@ -3,6 +3,7 @@ package audit
 import (
 	"bytes"
 	"encoding/csv"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -255,5 +256,50 @@ func TestLoopTripEventIsAllowedAndSummarized(t *testing.T) {
 	summary := Summarize(events)
 	if summary.LoopTrips != 1 || summary.BudgetTrips != 0 {
 		t.Fatalf("summary = %+v", summary)
+	}
+}
+
+func TestBudgetTopUpEventIsAllowedAndSummarized(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, amount := range []float64{2, 0.5} {
+		if err := logger.Log(Event{
+			EventType:        EventBudgetTopUp,
+			EstimatedCostUSD: amount,
+			ActionTaken:      "budget_topup",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	events, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].EventType != EventBudgetTopUp {
+		t.Fatalf("events = %+v", events)
+	}
+	summary := Summarize(events)
+	if summary.BudgetTopUps != 2 || math.Abs(summary.TopUpUSD-2.5) > 1e-12 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	if summary.SpendUSD != 0 || summary.Sessions != 0 {
+		t.Fatalf("top-ups were counted as session spend: %+v", summary)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"body", "prompt", "messages", "content", "secret_value"} {
+		if strings.Contains(string(data), `"`+forbidden+`"`) {
+			t.Fatalf("top-up audit contains forbidden field %q: %s", forbidden, data)
+		}
 	}
 }

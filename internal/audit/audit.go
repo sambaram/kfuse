@@ -26,6 +26,10 @@ const (
 	EventLoopTrip       = "loop_trip"
 	EventSecretRedacted = "secret_redacted"
 	EventSecretBlocked  = "secret_blocked"
+	// EventBudgetTopUp records an explicit allowance increase applied through
+	// `kfuse topup`. EstimatedCostUSD carries the top-up amount; no body,
+	// prompt, or credential value is ever recorded.
+	EventBudgetTopUp = "budget_topup"
 )
 
 const (
@@ -88,7 +92,7 @@ func (l *Logger) Path() string { return l.path }
 // Log appends one sanitized event. Timestamp is filled in when empty.
 func (l *Logger) Log(event Event) error {
 	switch event.EventType {
-	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted, EventSecretBlocked:
+	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted, EventSecretBlocked, EventBudgetTopUp:
 	default:
 		return fmt.Errorf("unknown audit event type %q", event.EventType)
 	}
@@ -192,6 +196,8 @@ type Summary struct {
 	Blocked        map[string]int
 	BudgetTrips    int
 	LoopTrips      int
+	BudgetTopUps   int
+	TopUpUSD       float64
 	FirstTimestamp string
 	LastTimestamp  string
 }
@@ -212,6 +218,9 @@ func Summarize(events []Event) Summary {
 			summary.BudgetTrips++
 		case EventLoopTrip:
 			summary.LoopTrips++
+		case EventBudgetTopUp:
+			summary.BudgetTopUps++
+			summary.TopUpUSD += event.EstimatedCostUSD
 		case EventSecretRedacted:
 			if event.SecretType != "" {
 				summary.Redacted[event.SecretType]++

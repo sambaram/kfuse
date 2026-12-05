@@ -87,6 +87,14 @@ type DailyMeter interface {
 	DailySpent() (float64, error)
 }
 
+// TopUpMeter reports extra allowance granted through `kfuse topup`.
+// Implementations must be safe for concurrent use and shared across kfuse
+// processes. The session amount applies to this process's active session; the
+// daily amount raises the persistent daily cap for the current local day.
+type TopUpMeter interface {
+	TopUps() (sessionUSD, dailyUSD float64, err error)
+}
+
 // Tracker is a concurrency-safe cumulative USD counter and circuit breaker.
 type Tracker struct {
 	mu             sync.Mutex
@@ -96,6 +104,7 @@ type Tracker struct {
 	tripped        bool
 	chargedEvents  int64
 	dailyMeter     DailyMeter
+	topUpMeter     TopUpMeter
 	dailyLimitUSD  float64
 	tripReason     string
 	lastProvider   Provider
@@ -315,17 +324,85 @@ func (t *Tracker) SetDailyLimit(limitUSD float64) error {
 	return nil
 }
 
+// SetTopUpMeter installs a persistent source of `kfuse topup` allowances.
+// Admission, pre-flight pricing, headers, and snapshots consult it so a
+// running proxy picks up a raised ceiling without a restart.
+func (t *Tracker) SetTopUpMeter(meter TopUpMeter) {
+	t.mu.Lock()
+	t.topUpMeter = meter
+	t.mu.Unlock()
+}
+
+// effectiveLimits layers persisted top-ups over the configured ceilings. A
+// top-up read failure leaves the configured limits in place so unreadable
+// state cannot grant extra allowance. Daily top-ups apply only while a daily
+// cap is active.
+func (t *Tracker) effectiveLimits() (sessionLimit, dailyLimit, sessionTopUp, dailyTopUp float64) {
+	t.mu.Lock()
+	sessionLimit = t.limitUSD
+	dailyLimit = t.dailyLimitUSD
+	meter := t.topUpMeter
+	t.mu.Unlock()
+	if meter == nil {
+		return sessionLimit, dailyLimit, 0, 0
+	}
+
+	sessionTopUp, dailyTopUp, err := meter.TopUps()
+	if err != nil {
+		return sessionLimit, dailyLimit, 0, 0
+	}
+	if !isPositiveFinite(sessionTopUp) {
+		sessionTopUp = 0
+	}
+	if !isPositiveFinite(dailyTopUp) || dailyLimit <= 0 {
+		dailyTopUp = 0
+	}
+	return sessionLimit + sessionTopUp, dailyLimit + dailyTopUp, sessionTopUp, dailyTopUp
+}
+
+func isPositiveFinite(value float64) bool {
+	return value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
 // AllowRequest rejects new API calls once the breaker has tripped. When a
 // daily cap is configured it also consults persisted state so a cap exhausted
-// by another kfuse process blocks this one too.
+// by another kfuse process blocks this one too. A previously tripped breaker
+// re-opens when a `kfuse topup` raises the relevant ceiling above spend.
 func (t *Tracker) AllowRequest() bool {
+	sessionLimit, dailyLimit, sessionTopUp, dailyTopUp := t.effectiveLimits()
+
 	t.mu.Lock()
-	if t.tripped {
-		t.mu.Unlock()
-		return false
-	}
-	meter, dailyLimit := t.dailyMeter, t.dailyLimitUSD
+	tripped := t.tripped
+	spent := t.spentUSD
+	meter := t.dailyMeter
 	t.mu.Unlock()
+
+	if tripped {
+		// Without a top-up, a trip is terminal for this process, matching the
+		// pre-flight and daily-state fail-closed behavior.
+		if sessionTopUp <= 0 && dailyTopUp <= 0 {
+			return false
+		}
+		if spent+1e-12 >= sessionLimit {
+			return false
+		}
+		checkDaily := meter != nil && dailyLimit > 0
+		dailySpent := 0.0
+		if checkDaily {
+			var err error
+			dailySpent, err = meter.DailySpent()
+			if err != nil {
+				t.trip("state_error")
+				return false
+			}
+			t.observeDailySpend(dailySpent, dailyLimit)
+			if dailySpent+1e-12 >= dailyLimit {
+				t.trip("daily_budget")
+				return false
+			}
+		}
+		return t.clearTrip(sessionLimit, dailyLimit, dailySpent, checkDaily)
+	}
 
 	if meter == nil || dailyLimit <= 0 {
 		return true
@@ -335,11 +412,34 @@ func (t *Tracker) AllowRequest() bool {
 		t.trip("state_error")
 		return false
 	}
-	t.observeDailySpend(spent)
+	t.observeDailySpend(spent, dailyLimit)
 	if spent+1e-12 >= dailyLimit {
 		t.trip("daily_budget")
 		return false
 	}
+	return true
+}
+
+// clearTrip re-opens the breaker after a top-up only if current spend is still
+// below the effective ceilings. The check is repeated under the tracker lock
+// so a concurrent charge cannot be lost.
+func (t *Tracker) clearTrip(sessionLimit, dailyLimit, dailySpent float64, checkDaily bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.tripped {
+		return true
+	}
+	if t.spentUSD+1e-12 >= sessionLimit {
+		return false
+	}
+	if checkDaily && dailySpent+1e-12 >= dailyLimit {
+		return false
+	}
+	t.tripped = false
+	t.tripReason = ""
+	// A raised ceiling defines new warning thresholds.
+	t.sessionWarned = false
+	t.dailyWarned = false
 	return true
 }
 
@@ -351,6 +451,11 @@ func (t *Tracker) AllowRequest() bool {
 // A daily cap is also checked against persisted state. The returned false
 // value means the request must not be sent upstream.
 func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens int64) (float64, bool) {
+	// A hot top-up can re-open a tripped breaker; let admission decide before
+	// estimating the next request.
+	if t.Tripped() && !t.AllowRequest() {
+		return 0, false
+	}
 	if inputTokens <= 0 {
 		return 0, !t.Tripped()
 	}
@@ -360,13 +465,15 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 		return 0, !t.Tripped()
 	}
 
+	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
+
 	t.mu.Lock()
 	if t.tripped {
 		t.mu.Unlock()
 		return 0, false
 	}
 	projected := t.spentUSD + t.reservedUSD + cost
-	if projected > t.limitUSD+1e-12 {
+	if projected > sessionLimit+1e-12 {
 		t.tripped = true
 		if t.tripReason == "" {
 			t.tripReason = "session_budget"
@@ -374,7 +481,7 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 		t.mu.Unlock()
 		return 0, false
 	}
-	meter, dailyLimit := t.dailyMeter, t.dailyLimitUSD
+	meter := t.dailyMeter
 	t.mu.Unlock()
 
 	if meter != nil && dailyLimit > 0 {
@@ -383,7 +490,7 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 			t.trip("state_error")
 			return 0, false
 		}
-		t.observeDailySpend(spent)
+		t.observeDailySpend(spent, dailyLimit)
 		if spent+cost > dailyLimit+1e-12 {
 			t.trip("daily_budget")
 			return 0, false
@@ -395,7 +502,7 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 	if t.tripped {
 		return 0, false
 	}
-	if t.spentUSD+t.reservedUSD+cost > t.limitUSD+1e-12 {
+	if t.spentUSD+t.reservedUSD+cost > sessionLimit+1e-12 {
 		t.tripped = true
 		if t.tripReason == "" {
 			t.tripReason = "session_budget"
@@ -424,17 +531,17 @@ func (t *Tracker) ReleasePreflight(reservedCost float64) {
 // observeDailySpend records or re-arms the daily 80% warning. Re-arming when
 // spend falls below the threshold handles midnight rollover in a long-running
 // `kfuse serve`.
-func (t *Tracker) observeDailySpend(spent float64) {
+func (t *Tracker) observeDailySpend(spent, limit float64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.recordDailyWarningLocked(spent)
+	t.recordDailyWarningLocked(spent, limit)
 }
 
-func (t *Tracker) recordDailyWarningLocked(spent float64) {
-	if t.dailyLimitUSD <= 0 {
+func (t *Tracker) recordDailyWarningLocked(spent, limit float64) {
+	if limit <= 0 {
 		return
 	}
-	if spent+1e-12 < t.dailyLimitUSD*SoftWarningRatio {
+	if spent+1e-12 < limit*SoftWarningRatio {
 		t.dailyWarned = false
 		return
 	}
@@ -445,24 +552,28 @@ func (t *Tracker) recordDailyWarningLocked(spent float64) {
 	t.softWarnings = append(t.softWarnings, SoftWarning{
 		Kind:         "daily",
 		SpentUSD:     spent,
-		LimitUSD:     t.dailyLimitUSD,
-		RemainingUSD: RemainingUSD(t.dailyLimitUSD, spent),
+		LimitUSD:     limit,
+		RemainingUSD: RemainingUSD(limit, spent),
 	})
 }
 
-func (t *Tracker) recordSessionWarningLocked() {
-	if t.limitUSD <= 0 || t.sessionWarned {
+func (t *Tracker) recordSessionWarningLocked(limit float64) {
+	if limit <= 0 {
 		return
 	}
-	if t.spentUSD+1e-12 < t.limitUSD*SoftWarningRatio {
+	if t.spentUSD+1e-12 < limit*SoftWarningRatio {
+		t.sessionWarned = false
+		return
+	}
+	if t.sessionWarned {
 		return
 	}
 	t.sessionWarned = true
 	t.softWarnings = append(t.softWarnings, SoftWarning{
 		Kind:         "session",
 		SpentUSD:     t.spentUSD,
-		LimitUSD:     t.limitUSD,
-		RemainingUSD: RemainingUSD(t.limitUSD, t.spentUSD),
+		LimitUSD:     limit,
+		RemainingUSD: RemainingUSD(limit, t.spentUSD),
 	})
 }
 
@@ -520,6 +631,7 @@ func (t *Tracker) ChargeUSD(provider Provider, model string, costUSD float64) bo
 }
 
 func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool {
+	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.tripped {
@@ -537,13 +649,13 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 			// A daily cap that cannot be persisted cannot be enforced. Fail
 			// closed only when the user asked for that cap; otherwise keep
 			// serving and leave the meter's own warning as the audit trail.
-			if t.dailyLimitUSD > 0 {
+			if dailyLimit > 0 {
 				dailyTrip = true
 				stateError = true
 			}
 		} else {
-			t.recordDailyWarningLocked(spent)
-			if t.dailyLimitUSD > 0 && spent+1e-12 >= t.dailyLimitUSD {
+			t.recordDailyWarningLocked(spent, dailyLimit)
+			if dailyLimit > 0 && spent+1e-12 >= dailyLimit {
 				dailyTrip = true
 			}
 		}
@@ -561,10 +673,10 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	t.lastProvider = provider
 	t.lastModel = model
 	t.lastCostUSD = cost
-	t.recordSessionWarningLocked()
+	t.recordSessionWarningLocked(sessionLimit)
 
 	reason := ""
-	if t.spentUSD+1e-12 >= t.limitUSD {
+	if t.spentUSD+1e-12 >= sessionLimit {
 		reason = "session_budget"
 	}
 	if dailyTrip {
@@ -623,15 +735,15 @@ type BudgetStatus struct {
 // BudgetStatus returns the values needed for remaining-budget headers without
 // reading daily state when no daily cap is configured.
 func (t *Tracker) BudgetStatus() BudgetStatus {
+	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
 	t.mu.Lock()
 	status := BudgetStatus{
-		LimitUSD:      t.limitUSD,
+		LimitUSD:      sessionLimit,
 		SpentUSD:      t.spentUSD,
 		ReservedUSD:   t.reservedUSD,
-		DailyLimitUSD: t.dailyLimitUSD,
+		DailyLimitUSD: dailyLimit,
 	}
 	meter := t.dailyMeter
-	dailyLimit := t.dailyLimitUSD
 	t.mu.Unlock()
 
 	if meter != nil && dailyLimit > 0 {
@@ -646,13 +758,14 @@ func (t *Tracker) BudgetStatus() BudgetStatus {
 
 // Snapshot returns the current breaker/counter state.
 func (t *Tracker) Snapshot() Snapshot {
+	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
 	t.mu.Lock()
 	snapshot := Snapshot{
-		LimitUSD:      t.limitUSD,
+		LimitUSD:      sessionLimit,
 		SpentUSD:      t.spentUSD,
 		Tripped:       t.tripped,
 		ChargedEvents: t.chargedEvents,
-		DailyLimitUSD: t.dailyLimitUSD,
+		DailyLimitUSD: dailyLimit,
 		TripReason:    t.tripReason,
 		LastProvider:  t.lastProvider,
 		LastModel:     t.lastModel,
