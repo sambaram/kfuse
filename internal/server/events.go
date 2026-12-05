@@ -16,8 +16,10 @@ import (
 const (
 	EventSessionSummary = "session_summary"
 	EventBudgetTrip     = "budget_trip"
+	EventLoopTrip       = "loop_trip"
 	EventSecretRedacted = "secret_redacted"
 	EventSecretBlocked  = "secret_blocked"
+	EventBudgetTopUp    = "budget_topup"
 
 	MaxEventPayloadBytes = 64 * 1024
 
@@ -194,9 +196,10 @@ func NewEvent(submitted SubmittedEvent, developer string, now time.Time) (Event,
 
 func validateStoredEvent(event Event) error {
 	switch event.EventType {
-	case EventSessionSummary, EventBudgetTrip, EventSecretRedacted, EventSecretBlocked:
+	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted,
+		EventSecretBlocked, EventBudgetTopUp:
 	default:
-		return fmt.Errorf("event_type must be session_summary, budget_trip, secret_redacted, or secret_blocked")
+		return fmt.Errorf("event_type is not supported")
 	}
 	if event.Developer == "" {
 		return fmt.Errorf("developer must not be empty")

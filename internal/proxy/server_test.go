@@ -69,13 +69,18 @@ func newConfiguredFixture(t *testing.T, mode scanner.Mode, limit float64, upstre
 
 func newTrackerFixture(t *testing.T, mode scanner.Mode, tracker *budget.Tracker, upstream http.Handler, recorder Recorder, loop *guard.Detector) *fixture {
 	t.Helper()
+	return newTrackerFixtureWithConfig(t, mode, tracker, upstream, recorder, loop, nil)
+}
+
+func newTrackerFixtureWithConfig(t *testing.T, mode scanner.Mode, tracker *budget.Tracker, upstream http.Handler, recorder Recorder, loop *guard.Detector, customize func(*Config)) *fixture {
+	t.Helper()
 	upstreamServer := httptest.NewServer(upstream)
 	warnings := &lockedBuffer{}
 	scannerInstance, err := scanner.New(mode, warnings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := New(Config{
+	cfg := Config{
 		AnthropicTarget:  upstreamServer.URL,
 		OpenAITarget:     upstreamServer.URL,
 		GeminiTarget:     upstreamServer.URL,
@@ -87,7 +92,11 @@ func newTrackerFixture(t *testing.T, mode scanner.Mode, tracker *budget.Tracker,
 		Loop:             loop,
 		Recorder:         recorder,
 		Stderr:           warnings,
-	})
+	}
+	if customize != nil {
+		customize(&cfg)
+	}
+	server, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1274,12 +1283,15 @@ func TestNonStreamingErrorJSONIsNotCharged(t *testing.T) {
 }
 
 type captureRecorder struct {
-	mu       sync.Mutex
-	provider string
-	findings []scanner.Finding
-	blocked  bool
-	trips    []budget.Snapshot
-	loops    []string
+	mu             sync.Mutex
+	provider       string
+	findings       []scanner.Finding
+	blocked        bool
+	trips          []budget.Snapshot
+	loops          []string
+	shadowFindings []scanner.Finding
+	shadowTrips    []string
+	downgrades     []string
 }
 
 func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Finding, blocked bool) {
@@ -1296,10 +1308,30 @@ func (r *captureRecorder) RecordBudgetTrip(snapshot budget.Snapshot) {
 	r.trips = append(r.trips, snapshot)
 }
 
-func (r *captureRecorder) RecordLoopTrip(provider, model string) {
+func (r *captureRecorder) RecordLoopTrip(provider, model, tool string, count int, estimatedCostUSD float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.loops = append(r.loops, provider+"/"+model)
+}
+
+func (r *captureRecorder) RecordPreflightReject(provider, model string, estimatedCostUSD float64) {}
+
+func (r *captureRecorder) RecordShadowSecrets(provider string, findings []scanner.Finding) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.shadowFindings = append(r.shadowFindings, findings...)
+}
+
+func (r *captureRecorder) RecordShadowTrip(provider, model, reason string, snapshot budget.Snapshot) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.shadowTrips = append(r.shadowTrips, provider+"/"+model+"/"+reason)
+}
+
+func (r *captureRecorder) RecordModelDowngrade(provider, original, fallback string, remainingUSD float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.downgrades = append(r.downgrades, provider+"/"+original+"/"+fallback)
 }
 
 func (r *captureRecorder) loopsSnapshot() []string {
@@ -1318,6 +1350,18 @@ func (r *captureRecorder) tripsSnapshot() []budget.Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]budget.Snapshot(nil), r.trips...)
+}
+
+func (r *captureRecorder) downgradesSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.downgrades...)
+}
+
+func (r *captureRecorder) shadowSnapshot() ([]scanner.Finding, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]scanner.Finding(nil), r.shadowFindings...), append([]string(nil), r.shadowTrips...)
 }
 
 type proxyDailyMeter struct {
@@ -2034,5 +2078,169 @@ func TestHardStopBodyCarriesActionableAgentInstruction(t *testing.T) {
 	}
 	if preflightStopJSON != want {
 		t.Fatalf("preflight hard stop = %q", preflightStopJSON)
+	}
+}
+
+func TestModelAutoDowngradeRewritesJSONAndSetsHeader(t *testing.T) {
+	seen := make(chan string, 1)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	tracker, err := budget.NewTracker(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracker.ChargeUSD(budget.ProviderOpenAI, "gpt-5.4", 81) {
+		t.Fatal("pre-test charge tripped the tracker")
+	}
+	recorder := &captureRecorder{}
+	f := newTrackerFixtureWithConfig(t, scanner.ModeRedact, tracker, upstream, recorder, nil,
+		func(cfg *Config) {
+			cfg.DowngradeAt = 0.80
+			cfg.FallbackModel = "gpt-4o-mini"
+		})
+
+	requestBody := `{"model":"gpt-5.4","messages":[{"role":"user","content":"keep going"}]}`
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get(modelDowngradedHeader); got != "gpt-4o-mini" {
+		t.Fatalf("%s = %q", modelDowngradedHeader, got)
+	}
+	got := <-seen
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Model != "gpt-4o-mini" {
+		t.Fatalf("upstream model = %q", payload.Model)
+	}
+	downgrades := recorder.downgradesSnapshot()
+	if len(downgrades) != 1 || downgrades[0] != "openai/gpt-5.4/gpt-4o-mini" {
+		t.Fatalf("downgrade events = %v", downgrades)
+	}
+}
+
+func TestRewriteJSONModelTable(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		fallback string
+		want     string
+		original string
+		changed  bool
+	}{
+		{
+			name:     "replaces top-level model",
+			body:     `{"model":"gpt-5.4","messages":[]}`,
+			fallback: "gpt-4o-mini",
+			want:     `{"messages":[],"model":"gpt-4o-mini"}`,
+			original: "gpt-5.4",
+			changed:  true,
+		},
+		{
+			name:     "already fallback",
+			body:     `{"model":"gpt-4o-mini"}`,
+			fallback: "gpt-4o-mini",
+			want:     `{"model":"gpt-4o-mini"}`,
+		},
+		{
+			name:     "missing model",
+			body:     `{"messages":[]}`,
+			fallback: "gpt-4o-mini",
+			want:     `{"messages":[]}`,
+		},
+		{
+			name:     "malformed JSON",
+			body:     `{"model":`,
+			fallback: "gpt-4o-mini",
+			want:     `{"model":`,
+		},
+		{
+			name:     "empty fallback",
+			body:     `{"model":"gpt-5.4"}`,
+			fallback: " ",
+			want:     `{"model":"gpt-5.4"}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, original, changed := rewriteJSONModel([]byte(test.body), test.fallback)
+			if string(got) != test.want || original != test.original || changed != test.changed {
+				t.Fatalf("rewrite = %s, original=%q, changed=%t; want %s, %q, %t",
+					got, original, changed, test.want, test.original, test.changed)
+			}
+		})
+	}
+}
+
+func TestShadowModePassesThroughSecretLoopBudgetAndStreamMutation(t *testing.T) {
+	seen := make(chan string, 1)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- string(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"model\":\"gpt-5.4\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":0}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	tracker, err := budget.NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tracker.ChargeUSD(budget.ProviderOpenAI, "gpt-5.4", 0.6) {
+		t.Fatal("pre-test charge tripped the tracker")
+	}
+	tracker.SetShadow(true)
+	loop := guard.New(guard.Config{Threshold: 1, Window: time.Minute})
+	recorder := &captureRecorder{}
+	f := newTrackerFixtureWithConfig(t, scanner.ModeShadow, tracker, upstream, recorder, loop,
+		func(cfg *Config) {
+			cfg.DowngradeAt = 0.5
+			cfg.FallbackModel = "gpt-4o-mini"
+		})
+
+	requestBody := `{"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"OPENAI_API_KEY=sk-proj-AbCdEf0123456789AbCdEf"}]}`
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	gotResponse, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		t.Fatalf("shadow stream aborted: %v", readErr)
+	}
+	if !strings.Contains(string(gotResponse), "[DONE]") {
+		t.Fatalf("shadow stream incomplete: %s", gotResponse)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get(modelDowngradedHeader); got != "" {
+		t.Fatalf("shadow mode set downgrade header %q", got)
+	}
+	if got := <-seen; got != requestBody {
+		t.Fatalf("shadow request was mutated:\n got %s\nwant %s", got, requestBody)
+	}
+	stats := f.proxy.Stats()
+	if stats.ShadowWouldBlock == 0 || stats.ShadowWouldTrip == 0 || stats.ShadowSavedUSD <= 0 {
+		t.Fatalf("shadow stats = %+v", stats)
+	}
+	if !tracker.WouldTrip() || tracker.Tripped() {
+		t.Fatalf("tracker shadow state: tripped=%t wouldTrip=%t", tracker.Tripped(), tracker.WouldTrip())
+	}
+	findings, trips := recorder.shadowSnapshot()
+	if len(findings) != 1 || findings[0].Type != scanner.TypeOpenAI || len(trips) == 0 {
+		t.Fatalf("shadow recorder findings=%+v trips=%v", findings, trips)
 	}
 }

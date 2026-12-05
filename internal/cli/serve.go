@@ -32,6 +32,9 @@ type ServeOptions struct {
 	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
+	DowngradeAt        float64
+	FallbackModel      string
+	RulesDir           string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// Pricing cache controls. Empty path/URL/client use production defaults.
@@ -65,6 +68,9 @@ type ServeSummary struct {
 	BlockedRequests  int64
 	BudgetRejected   int64
 	LoopRejected     int64
+	ShadowWouldBlock int64
+	ShadowWouldTrip  int64
+	ShadowSavedUSD   float64
 	Requests         int64
 	LogPath          string
 	LogErr           string
@@ -94,6 +100,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	if opts.DailyBudgetUSD < 0 || math.IsNaN(opts.DailyBudgetUSD) || math.IsInf(opts.DailyBudgetUSD, 0) {
 		return ServeSummary{}, fmt.Errorf("daily budget must be a non-negative finite USD amount")
 	}
+	if opts.DowngradeAt < 0 || opts.DowngradeAt > 1 || math.IsNaN(opts.DowngradeAt) || math.IsInf(opts.DowngradeAt, 0) {
+		return ServeSummary{}, fmt.Errorf("downgrade ratio must be between 0 and 1")
+	}
 	if opts.Port < 0 || opts.Port > 65535 {
 		return ServeSummary{}, fmt.Errorf("port must be between 0 and 65535")
 	}
@@ -116,6 +125,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		GrokUpstream:       opts.GrokUpstream,
 		CustomUpstreams:    opts.CustomUpstreams,
 		Allowlist:          opts.Allowlist,
+		DowngradeAt:        opts.DowngradeAt,
+		FallbackModel:      opts.FallbackModel,
+		RulesDir:           opts.RulesDir,
 		ModelPricing:       opts.ModelPricing,
 		PricingCachePath:   opts.PricingCachePath,
 		PricingURL:         opts.PricingURL,
@@ -182,6 +194,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		BlockedRequests:  stats.BlockedRequests,
 		BudgetRejected:   stats.BudgetRejected,
 		LoopRejected:     stats.LoopRejected,
+		ShadowWouldBlock: stats.ShadowWouldBlock,
+		ShadowWouldTrip:  stats.ShadowWouldTrip,
+		ShadowSavedUSD:   stats.ShadowSavedUSD,
 		Requests:         stats.Requests,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
@@ -216,6 +231,10 @@ func printServeBanner(sess *session, addr string, opts ServeOptions) {
 			opts.BudgetUSD, opts.DailyBudgetUSD, opts.Mode)
 	} else {
 		fmt.Fprintf(sess.ui, "[KFUSE] budget      : $%.2f (mode %s)\n", opts.BudgetUSD, opts.Mode)
+	}
+	if opts.DowngradeAt > 0 && strings.TrimSpace(opts.FallbackModel) != "" {
+		fmt.Fprintf(sess.ui, "[KFUSE] downgrade   : at %.0f%% -> %s\n",
+			opts.DowngradeAt*100, opts.FallbackModel)
 	}
 	if opts.ControlPlaneURL != "" {
 		fmt.Fprintln(sess.ui, "[KFUSE] policy sync : enabled")
@@ -271,6 +290,10 @@ func printServeSummary(w io.Writer, summary ServeSummary) {
 	}
 	if summary.LoopRejected > 0 {
 		fmt.Fprintf(w, "[KFUSE] requests stopped by loop breaker: %d\n", summary.LoopRejected)
+	}
+	if summary.ShadowWouldBlock > 0 || summary.ShadowWouldTrip > 0 || summary.ShadowSavedUSD > 0 {
+		fmt.Fprintf(w, "[KFUSE] SHADOW DRY-RUN: would block %d secret leak(s), would trip %d time(s), estimated savings $%.6f\n",
+			summary.ShadowWouldBlock, summary.ShadowWouldTrip, summary.ShadowSavedUSD)
 	}
 	switch {
 	case summary.LogPath != "" && summary.LogErr == "":

@@ -16,6 +16,7 @@ import (
 	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/pricing"
 	"github.com/sambaram/kfuse/internal/proxy"
+	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
 )
@@ -33,6 +34,9 @@ type sessionConfig struct {
 	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
+	DowngradeAt        float64
+	FallbackModel      string
+	RulesDir           string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// PricingCachePath defaults to ~/.kfuse/pricing.json. PricingURL and
@@ -67,9 +71,11 @@ type session struct {
 	logPath string
 	logErr  string
 	team    *enterprise.Client
+	lease   *enterprise.LeaseManager
 	policy  context.CancelFunc
 
 	state     *state.Store
+	ledger    *state.Ledger
 	statePath string
 	stateErr  string
 
@@ -133,7 +139,20 @@ func newSession(cfg sessionConfig) (*session, error) {
 
 	var meter budget.DailyMeter
 	if sess.state != nil {
-		meter = &warnedDailyMeter{meter: sess.state, warn: sess.warnState}
+		ledger, ledgerErr := state.NewLedger(sess.state, state.LedgerOptions{Warn: sess.warnState})
+		if ledgerErr != nil {
+			sess.stateErr = ledgerErr.Error()
+			if cfg.DailyBudgetUSD > 0 {
+				sess.closeLocalLogs()
+				return nil, fmt.Errorf("start in-memory accounting: %w", ledgerErr)
+			}
+			fmt.Fprintf(live, "[KFUSE] warning: in-memory accounting disabled: %v\n", ledgerErr)
+			meter = &warnedDailyMeter{meter: sess.state, warn: sess.warnState}
+		} else {
+			sess.ledger = ledger
+			ledger.Start()
+			meter = ledger
+		}
 	}
 	tracker, err := budget.NewTrackerWithDaily(cfg.BudgetUSD, meter, cfg.DailyBudgetUSD)
 	if err != nil {
@@ -141,10 +160,14 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.tracker = tracker
-	if sess.state != nil {
-		// Let a running session observe `kfuse topup` without a restart.
+	if sess.ledger != nil {
+		// Let a running session observe `kfuse topup` without a restart while
+		// keeping the hot path entirely in memory.
+		tracker.SetTopUpMeter(sess.ledger)
+	} else if sess.state != nil {
 		tracker.SetTopUpMeter(sess.state)
 	}
+	tracker.SetShadow(cfg.Mode == scanner.ModeShadow)
 	if err := tracker.SetPricingOverrides(cfg.ModelPricing); err != nil {
 		sess.closeLocalLogs()
 		return nil, err
@@ -173,6 +196,9 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.scanner = secretScanner
+	if _, err := secretScanner.LoadCustomRulesFromDir(cfg.RulesDir); err != nil {
+		fmt.Fprintf(live, "[KFUSE] warning: custom secret rules disabled: %v\n", err)
+	}
 
 	handler, err := proxy.New(proxy.Config{
 		AnthropicTarget:  cfg.AnthropicUpstream,
@@ -184,6 +210,8 @@ func newSession(cfg sessionConfig) (*session, error) {
 		Tracker:          tracker,
 		Scanner:          secretScanner,
 		Loop:             sess.loop,
+		DowngradeAt:      cfg.DowngradeAt,
+		FallbackModel:    cfg.FallbackModel,
 		Recorder:         sess,
 		Stderr:           live,
 	})
@@ -208,8 +236,57 @@ func newSession(cfg sessionConfig) (*session, error) {
 		ctx, cancel := context.WithCancel(context.Background())
 		sess.policy = cancel
 		go teamClient.RunPolicySync(ctx, sess.applyRemotePolicy)
+
+		lease := enterprise.NewLeaseManager(enterprise.LeaseOptions{
+			Client:       teamClient,
+			Spend:        tracker.SpentUSD,
+			RequestedUSD: cfg.BudgetUSD,
+			Warn:         live,
+		})
+		sess.lease = lease
+		meters := make([]budget.TopUpMeter, 0, 2)
+		if sess.ledger != nil {
+			meters = append(meters, sess.ledger)
+		} else if sess.state != nil {
+			meters = append(meters, sess.state)
+		}
+		meters = append(meters, lease)
+		tracker.SetTopUpMeter(combinedTopUpMeter{meters: meters})
+		lease.Start(context.Background())
 	}
 	return sess, nil
+}
+
+// combinedTopUpMeter layers local `kfuse topup` allowances with the active
+// quota lease without disk I/O on the request path.
+type combinedTopUpMeter struct {
+	meters []budget.TopUpMeter
+}
+
+func (m combinedTopUpMeter) TopUps() (sessionUSD, dailyUSD float64, err error) {
+	for _, meter := range m.meters {
+		if meter == nil {
+			continue
+		}
+		session, daily, meterErr := meter.TopUps()
+		sessionUSD += session
+		dailyUSD += daily
+		if meterErr != nil && err == nil {
+			err = meterErr
+		}
+	}
+	return sessionUSD, dailyUSD, err
+}
+
+func (m combinedTopUpMeter) RefreshTopUps() error {
+	for _, meter := range m.meters {
+		if refresher, ok := meter.(budget.TopUpRefresher); ok {
+			if err := refresher.RefreshTopUps(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // configurePricing applies the validated local catalog and, when enabled,
@@ -346,6 +423,14 @@ func (s *session) applyRemotePolicy(policy enterprise.Policy) error {
 // closeLocalLogs releases resources after a construction failure. It is safe
 // to call before the handler exists.
 func (s *session) closeLocalLogs() {
+	if s.ledger != nil {
+		_ = s.ledger.Close()
+		s.ledger = nil
+	}
+	if s.lease != nil {
+		s.lease.Close()
+		s.lease = nil
+	}
 	if s.policy != nil {
 		s.policy()
 		s.policy = nil
@@ -396,11 +481,13 @@ func (s *session) RecordSecrets(provider string, findings []scanner.Finding, blo
 	if len(findings) == 0 {
 		return
 	}
-	if s.state != nil {
-		converted := make([]state.SecretFinding, 0, len(findings))
-		for _, finding := range findings {
-			converted = append(converted, state.SecretFinding{Type: finding.Type, Count: finding.Count})
-		}
+	converted := make([]state.SecretFinding, 0, len(findings))
+	for _, finding := range findings {
+		converted = append(converted, state.SecretFinding{Type: finding.Type, Count: finding.Count})
+	}
+	if s.ledger != nil {
+		s.ledger.RecordSecrets(converted, blocked)
+	} else if s.state != nil {
 		if err := s.state.RecordSecrets(converted, blocked); err != nil {
 			s.warnState(err)
 		}
@@ -425,9 +512,74 @@ func (s *session) RecordSecrets(provider string, findings []scanner.Finding, blo
 	}
 }
 
+// RecordShadowSecrets persists hypothetical secret blocks without mutating or
+// rejecting the request.
+func (s *session) RecordShadowSecrets(provider string, findings []scanner.Finding) {
+	if len(findings) == 0 {
+		return
+	}
+	converted := make([]state.SecretFinding, 0, len(findings))
+	for _, finding := range findings {
+		converted = append(converted, state.SecretFinding{Type: finding.Type, Count: finding.Count})
+	}
+	if s.ledger != nil {
+		s.ledger.RecordShadowSecrets(converted)
+	} else if s.state != nil {
+		if err := s.state.RecordShadowSecrets(converted); err != nil {
+			s.warnState(err)
+		}
+	}
+	for _, finding := range findings {
+		for occurrence := 0; occurrence < finding.Count; occurrence++ {
+			s.logAudit(audit.Event{
+				EventType:   audit.EventShadowBlock,
+				Provider:    provider,
+				SecretType:  finding.Type,
+				ActionTaken: "would_block",
+			})
+		}
+	}
+}
+
+// RecordShadowTrip persists a hypothetical budget or loop trip.
+func (s *session) RecordShadowTrip(provider, model, reason string, snapshot budget.Snapshot) {
+	if s.ledger != nil {
+		s.ledger.RecordShadowTrip()
+	} else if s.state != nil {
+		if err := s.state.RecordShadowTrip(); err != nil {
+			s.warnState(err)
+		}
+	}
+	s.logAudit(audit.Event{
+		EventType:        audit.EventShadowTrip,
+		Provider:         provider,
+		Model:            model,
+		EstimatedCostUSD: snapshot.SpentUSD,
+		RemainingUSD:     budget.RemainingUSD(snapshot.LimitUSD, snapshot.SpentUSD),
+		ActionTaken:      reason,
+	})
+}
+
+// RecordModelDowngrade appends metadata for an active model switch.
+func (s *session) RecordModelDowngrade(provider, original, fallback string, remainingUSD float64) {
+	s.logAudit(audit.Event{
+		EventType:     audit.EventModelDowngrade,
+		Provider:      provider,
+		Model:         original,
+		FallbackModel: fallback,
+		RemainingUSD:  remainingUSD,
+		ActionTaken:   "downgraded",
+	})
+}
+
 // RecordBudgetTrip persists the hard-stop counter and audit event.
 func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
-	if s.state != nil {
+	if s.ledger != nil {
+		s.ledger.RecordBudgetTrip()
+		if err := s.ledger.Flush(); err != nil {
+			s.warnState(err)
+		}
+	} else if s.state != nil {
 		if err := s.state.RecordBudgetTrip(); err != nil {
 			s.warnState(err)
 		}
@@ -441,14 +593,101 @@ func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
 	})
 }
 
-// RecordLoopTrip appends the semantic-loop hard-stop event.
-func (s *session) RecordLoopTrip(provider, model string) {
+// RecordLoopTrip persists the loop counter and a conservative estimate of the
+// spend the hard stop avoided, then appends the sanitized audit event.
+func (s *session) RecordLoopTrip(provider, model, tool string, count int, estimatedCostUSD float64) {
+	saved := estimatedCostUSD
+	if saved <= 0 {
+		snapshot := s.tracker.Snapshot()
+		if snapshot.LastCostUSD > 0 {
+			saved = snapshot.LastCostUSD
+		} else if snapshot.ChargedEvents > 0 {
+			saved = snapshot.SpentUSD / float64(snapshot.ChargedEvents)
+		}
+	}
+	if s.ledger != nil {
+		s.ledger.RecordLoopTrip(tool, saved)
+		if err := s.ledger.Flush(); err != nil {
+			s.warnState(err)
+		}
+	} else if s.state != nil {
+		if err := s.state.RecordLoopTrip(tool, saved); err != nil {
+			s.warnState(err)
+		}
+	}
 	s.logAudit(audit.Event{
-		EventType:   audit.EventLoopTrip,
-		Provider:    provider,
-		Model:       model,
-		ActionTaken: "hard_stop",
+		EventType:        audit.EventLoopTrip,
+		Provider:         provider,
+		Model:            model,
+		EstimatedCostUSD: saved,
+		ActionTaken:      "hard_stop",
 	})
+}
+
+// RecordPreflightReject persists the conservative input-cost estimate that a
+// pre-flight hard stop prevented from reaching upstream.
+func (s *session) RecordPreflightReject(provider, model string, estimatedCostUSD float64) {
+	if estimatedCostUSD <= 0 {
+		return
+	}
+	if s.ledger != nil {
+		s.ledger.RecordSaved(estimatedCostUSD)
+		if err := s.ledger.Flush(); err != nil {
+			s.warnState(err)
+		}
+	} else if s.state != nil {
+		if err := s.state.RecordSaved(estimatedCostUSD); err != nil {
+			s.warnState(err)
+		}
+	}
+}
+
+// receiptData builds the sanitized end-of-session receipt from in-memory
+// accounting without reading or writing the state file.
+func (s *session) receiptData() receipt.Data {
+	snapshot := s.tracker.Snapshot()
+	data := receipt.Data{
+		SessionSpendUSD: snapshot.SpentUSD,
+		SessionLimitUSD: snapshot.LimitUSD,
+		DailySpendUSD:   snapshot.DailySpentUSD,
+		DailyLimitUSD:   snapshot.DailyLimitUSD,
+	}
+	if s.ledger != nil {
+		ledger := s.ledger.Snapshot()
+		data.DailySpendUSD = ledger.DailySpendUSD
+		data.EstimatedSavedUSD = ledger.EstimatedSavedUSD + snapshot.ShadowSavedUSD
+		data.LoopsBroken = ledger.DailyLoopTrips
+		data.BudgetTrips = ledger.BudgetTrips
+		data.SecretsRedacted = sumIntCounts(ledger.SecretRedacted)
+		data.SecretsBlocked = sumIntCounts(ledger.SecretBlocked)
+		data.ShadowWouldBlock = sumIntCounts(ledger.ShadowBlocked)
+		data.ShadowWouldTrip = ledger.ShadowTrips
+		data.Models = ledger.ModelCosts
+		data.Tools = ledger.ToolLoops
+		return data
+	}
+	if s.statePath != "" {
+		if stored, err := state.LoadAt(s.statePath, time.Now()); err == nil {
+			data.EstimatedSavedUSD = stored.EstimatedSavedUSD
+			data.LoopsBroken = stored.DailyLoopTrips
+			data.BudgetTrips = stored.BudgetTrips
+			data.SecretsRedacted = sumIntCounts(stored.SecretRedacted)
+			data.SecretsBlocked = sumIntCounts(stored.SecretBlocked)
+			data.ShadowWouldBlock = sumIntCounts(stored.ShadowBlocked)
+			data.ShadowWouldTrip = stored.ShadowTrips
+			data.Models = stored.DailyModelCosts
+			data.Tools = stored.DailyToolLoops
+		}
+	}
+	return data
+}
+
+func sumIntCounts(counts map[string]int) int {
+	total := 0
+	for _, count := range counts {
+		total += count
+	}
+	return total
 }
 
 // logAudit timestamps one sanitized event, fans it out to the enterprise
@@ -519,12 +758,25 @@ func (s *session) shutdown(endLine string) {
 		if s.tracker != nil {
 			snapshot = s.tracker.Snapshot()
 		}
+		if snapshot.ShadowSavedUSD > 0 {
+			if s.ledger != nil {
+				s.ledger.RecordSaved(snapshot.ShadowSavedUSD)
+			} else if s.state != nil {
+				if err := s.state.RecordShadowSavings(snapshot.ShadowSavedUSD); err != nil {
+					s.warnState(err)
+				}
+			}
+		}
 		if s.audit != nil || s.team != nil {
 			s.logAudit(audit.Event{
 				EventType:        audit.EventSessionSummary,
 				EstimatedCostUSD: snapshot.SpentUSD,
 				ActionTaken:      "session_end",
 			})
+		}
+		if s.lease != nil {
+			s.lease.Close()
+			s.lease = nil
 		}
 		if s.team != nil {
 			s.team.Close()
@@ -533,6 +785,12 @@ func (s *session) shutdown(endLine string) {
 		if s.audit != nil {
 			_ = s.audit.Close()
 			s.audit = nil
+		}
+		if s.ledger != nil {
+			if err := s.ledger.Close(); err != nil {
+				s.warnState(err)
+			}
+			s.ledger = nil
 		}
 		if s.state != nil {
 			if err := s.state.EndSession(); err != nil {

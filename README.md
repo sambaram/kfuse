@@ -73,6 +73,8 @@ compatible gateway.
 | Use a different session limit | `kfuse run --budget 1.50 -- claude` |
 | Add a persistent daily limit | `kfuse run --daily-budget 10.00 -- claude` |
 | Add budget without restarting | `kfuse topup 2.00` |
+| Print a spend/savings receipt | `kfuse receipt` |
+| Suppress the end-of-run receipt | `kfuse run --no-receipt -- claude` |
 | Configure workspace secret-file guards | `kfuse init --guard-files` |
 | Block instead of redact | `kfuse run --mode block -- claude` |
 | Run a fixed proxy for an IDE | `kfuse serve --port 8787` |
@@ -164,6 +166,21 @@ Normal 40-character Git commit SHAs and UUIDs are not treated as generic
 high-entropy secrets unless their variable name is credential-like, such as
 `API_KEY`.
 
+Custom secret rules can be dropped into `~/.kfuse/rules/*.yaml` without
+recompiling:
+
+```yaml
+rules:
+  - id: ACME_INTERNAL_TOKEN
+    pattern: 'acme_[A-Z0-9]{12,}'
+    severity: block
+    description: Internal ACME service credential
+```
+
+`severity: block` forces HTTP 403 even in redact mode. Invalid regexes, empty
+matches, and malformed rules are skipped with a sanitized warning in
+`~/.kfuse/latest.log`.
+
 ### Budgets and loops
 
 Streaming and non-streaming usage is priced as it arrives. Reaching either
@@ -196,6 +213,56 @@ fallback. A threshold crossing returns:
 ```
 
 Budget, pre-flight, and loop hard stops share this exact actionable body.
+
+For a softer budget transition, enable model auto-downgrade:
+
+```yaml
+downgrade_at: 0.80
+fallback_model: claude-haiku-4-5
+```
+
+Once session or daily spend reaches the configured ratio, kfuse rewrites the
+outbound JSON `model` field and adds
+`X-Kfuse-Model-Downgraded: claude-haiku-4-5` to the response. The switch is
+recorded as a metadata-only `model_downgraded` audit event.
+
+Shadow mode is a zero-risk dry run:
+
+```bash
+kfuse run --shadow -- claude
+kfuse serve --shadow
+```
+
+It never blocks requests, rewrites JSON, injects `stream_options`, or aborts
+SSE streams. Budget, loop, and secret checks still run passively and record
+`shadow_would_trip` / `shadow_would_block`. `kfuse status` and the end-of-session
+receipt show the hypothetical incident count and estimated saved spend.
+
+### Receipts
+
+`kfuse run` prints a compact ASCII receipt on exit unless `receipt: false` is
+configured or `--no-receipt` is passed; `--receipt` forces it on. `kfuse receipt`
+prints the same box for the current local state at any time.
+
+```text
++----------------------------------------------------------+
+|                      KFUSE RECEIPT                       |
++----------------------------------------------------------+
+| Session spend   $1.20 / $2.00                            |
+| Daily spend     $4.50 / $10.00                           |
+| Estimated saved ~$3.40                                   |
+| Loops broken    2                                        |
+| Budget stops    1                                        |
+| Secrets         4 redacted / 1 blocked                   |
++----------------------------------------------------------+
+| Top models                                               |
+|   gpt-4o                           $1.1000               |
++----------------------------------------------------------+
+```
+
+Estimated saved is deliberately conservative: one prevented turn for a loop
+stop, or the pre-flight input estimate for a blocked overrun. Receipts contain
+metadata only, never prompts or secret values.
 
 At 80% of an active limit, one numeric-only warning per session/day threshold is
 written to `~/.kfuse/latest.log` (shown by `kfuse watch`). Proxied responses
@@ -233,9 +300,12 @@ or `--guard-files=false` / `--no-guard-files` to skip the guard pass.
 ```yaml
 budget: 5.00
 daily_budget: 10.00          # 0 disables the cap; spend is still recorded
-mode: redact                 # redact or block
+mode: redact                 # redact, block, or shadow
 port: 8787
 auto_update_pricing: true    # false disables the background price refresh
+receipt: true                # print the end-of-session ASCII receipt
+downgrade_at: 0.80           # 0 disables automatic model downgrade
+fallback_model: claude-haiku-4-5
 
 loop_threshold: 3            # 0 disables loop detection
 loop_window_sec: 60
@@ -291,9 +361,14 @@ also select it explicitly with `kfuse init --shell zsh`.
 
 ## Team and enterprise
 
-Add organization policy sync, sanitized event uploads, and Slack/Discord alerts
-with `control_plane_url` and `team_token`. The standalone `kfuse-server` binary
-provides team reports, hot-reloaded policy, and authenticated API endpoints.
+Add organization policy sync, local quota leases, sanitized event uploads, and
+Slack/Discord alerts with `control_plane_url` and `team_token`. The client
+caches a time-bounded lease, enforces it entirely locally, and renews
+asynchronously at 80% utilization or before expiry. If the control plane is
+unreachable, kfuse fails open to the local `config.yaml` caps. Sanitized audit
+events ship in 5-second batches from a bounded drop-oldest buffer. The
+standalone `kfuse-server` binary provides team reports, hot-reloaded policy,
+leases, and authenticated API endpoints.
 See [docs/enterprise.md](docs/enterprise.md) for setup, policy, API, and reporting.
 
 ## Local files
@@ -301,24 +376,30 @@ See [docs/enterprise.md](docs/enterprise.md) for setup, policy, API, and reporti
 | File | Purpose |
 | --- | --- |
 | `~/.kfuse/latest.log` | Sanitized live alerts |
-| `~/.kfuse/state.json` | Daily/session spend, top-up allowances, and incident counts |
+| `~/.kfuse/state.json` | Daily/session spend, allowances, saved-spend estimates, and incident counts |
 | `~/.kfuse/audit.jsonl` | Append-only sanitized audit trail |
 | `~/.kfuse/pricing.json` | Validated provider pricing catalog (mode `0600`) |
 | `~/.kfuse/pricing.json.etag` | ETag validator for conditional refresh |
 
-`state.json` read-modify-write cycles are serialized across processes with an
-OS advisory lock (`flock` on Unix/macOS, `LockFileEx` on Windows) on
-`state.json.lock`, then published by atomic rename. `kfuse status` and
-`kfuse watch` are read-only. `kfuse topup` uses the same lock to add
+The request hot path accumulates spend and incident counters in memory using
+integer micro-USD. Dirty state is merged into disk every second; hard stops,
+`kfuse topup` detection, and graceful shutdown flush synchronously. Disk
+read-modify-write cycles are serialized across processes with an OS advisory
+lock (`flock` on Unix/macOS, `LockFileEx` on Windows) on `state.json.lock`, then
+published by atomic rename. `kfuse status` and `kfuse watch` are read-only.
+`kfuse topup` uses the same lock to add
 `topup_usd` to today's record and every active session; a running proxy
 re-reads those values at admission, and an unreadable state file grants no
 extra allowance. Audit records use these event types: `session_summary`,
-`budget_trip`, `loop_trip`, `secret_redacted`, `secret_blocked`, and
-`budget_topup`.
+`budget_trip`, `loop_trip`, `secret_redacted`, `secret_blocked`,
+`budget_topup`, `model_downgraded`, `shadow_would_block`, and
+`shadow_would_trip`. Events contain sanitized metadata only.
 
 ## Limitations
 
 - kfuse is not an OS sandbox; it protects one configured HTTP egress path.
+- Quota leases are enforced locally and fail open to local caps when the
+  control plane is unreachable; they are not a real-time server-side meter.
 - Workspace guard files rely on each agent honoring its own deny/ignore
   settings; they guide cooperating agents but do not enforce access.
 - Redaction cannot remove a secret the agent has already read; the agent's
@@ -329,6 +410,9 @@ extra allowance. Audit records use these event types: `session_summary`,
   scanning and forwarded uncompressed; other compressed requests and compressed
   SSE responses are not inspected.
 - Pricing is an estimate and can undercount unsupported billing modes.
+- Shadow `estimated_saved_usd` counts spend incurred after a hypothetical stop
+  and is a conservative estimate, not a provider invoice adjustment.
+- Custom rule files are loaded at startup; restart kfuse after editing them.
 - Pricing refreshes are best-effort and never block the proxy; a stale cache or
   the built-in table is used when the network is unavailable.
 - Remote policy and webhooks are best-effort; local enforcement continues when

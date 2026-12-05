@@ -26,6 +26,9 @@ const (
 	EventLoopTrip       = "loop_trip"
 	EventSecretRedacted = "secret_redacted"
 	EventSecretBlocked  = "secret_blocked"
+	EventModelDowngrade = "model_downgraded"
+	EventShadowBlock    = "shadow_would_block"
+	EventShadowTrip     = "shadow_would_trip"
 	// EventBudgetTopUp records an explicit allowance increase applied through
 	// `kfuse topup`. EstimatedCostUSD carries the top-up amount; no body,
 	// prompt, or credential value is ever recorded.
@@ -46,6 +49,8 @@ type Event struct {
 	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
 	SecretType       string  `json:"secret_type"`
 	ActionTaken      string  `json:"action_taken"`
+	FallbackModel    string  `json:"fallback_model,omitempty"`
+	RemainingUSD     float64 `json:"remaining_budget_usd,omitempty"`
 }
 
 // DefaultPath returns ~/.kfuse/audit.jsonl.
@@ -92,7 +97,8 @@ func (l *Logger) Path() string { return l.path }
 // Log appends one sanitized event. Timestamp is filled in when empty.
 func (l *Logger) Log(event Event) error {
 	switch event.EventType {
-	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted, EventSecretBlocked, EventBudgetTopUp:
+	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted, EventSecretBlocked,
+		EventBudgetTopUp, EventModelDowngrade, EventShadowBlock, EventShadowTrip:
 	default:
 		return fmt.Errorf("unknown audit event type %q", event.EventType)
 	}
@@ -196,6 +202,9 @@ type Summary struct {
 	Blocked        map[string]int
 	BudgetTrips    int
 	LoopTrips      int
+	Downgrades     int
+	ShadowBlocks   map[string]int
+	ShadowTrips    int
 	BudgetTopUps   int
 	TopUpUSD       float64
 	FirstTimestamp string
@@ -205,8 +214,9 @@ type Summary struct {
 // Summarize aggregates a filtered event list.
 func Summarize(events []Event) Summary {
 	summary := Summary{
-		Redacted: make(map[string]int),
-		Blocked:  make(map[string]int),
+		Redacted:     make(map[string]int),
+		Blocked:      make(map[string]int),
+		ShadowBlocks: make(map[string]int),
 	}
 	for _, event := range events {
 		summary.Events++
@@ -221,6 +231,14 @@ func Summarize(events []Event) Summary {
 		case EventBudgetTopUp:
 			summary.BudgetTopUps++
 			summary.TopUpUSD += event.EstimatedCostUSD
+		case EventModelDowngrade:
+			summary.Downgrades++
+		case EventShadowBlock:
+			if event.SecretType != "" {
+				summary.ShadowBlocks[event.SecretType]++
+			}
+		case EventShadowTrip:
+			summary.ShadowTrips++
 		case EventSecretRedacted:
 			if event.SecretType != "" {
 				summary.Redacted[event.SecretType]++
@@ -260,6 +278,8 @@ var CSVHeader = []string{
 	"estimated_cost_usd",
 	"secret_type",
 	"action_taken",
+	"fallback_model",
+	"remaining_budget_usd",
 }
 
 // WriteCSV writes events with a header row.
@@ -277,6 +297,8 @@ func WriteCSV(w io.Writer, events []Event) error {
 			strconv.FormatFloat(event.EstimatedCostUSD, 'f', 6, 64),
 			event.SecretType,
 			event.ActionTaken,
+			event.FallbackModel,
+			strconv.FormatFloat(event.RemainingUSD, 'f', 6, 64),
 		}
 		if err := writer.Write(record); err != nil {
 			return fmt.Errorf("write CSV audit export: %w", err)

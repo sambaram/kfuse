@@ -29,7 +29,10 @@ const (
 	RequestTimeout = 3 * time.Second
 
 	maxPolicyBytes = 1 << 20
-	queueSize      = 64
+	// DefaultBatchInterval is how often sanitized events are flushed to the
+	// control plane.
+	DefaultBatchInterval = 5 * time.Second
+	defaultEventBuffer   = 512
 )
 
 // Options configures the optional enterprise client.
@@ -41,10 +44,14 @@ type Options struct {
 	// Client is a test seam. nil uses a 3s-timeout http.Client.
 	Client *http.Client
 	// Now, Hostname, and User are test seams and identity overrides.
-	Now          func() time.Time
-	Hostname     string
-	User         string
-	SyncInterval time.Duration
+	Now           func() time.Time
+	Hostname      string
+	User          string
+	SyncInterval  time.Duration
+	BatchInterval time.Duration
+	// EventBufferSize bounds the drop-oldest sanitized event ring. Zero uses
+	// the default 512 entries.
+	EventBufferSize int
 }
 
 // Policy is the org policy fetched from GET /v1/policy. CustomPatterns are
@@ -104,12 +111,14 @@ type Client struct {
 	user            string
 	syncInterval    time.Duration
 
-	queue chan audit.Event
-	done  chan struct{}
-
-	sendMu    sync.RWMutex
-	closed    bool
-	closeOnce sync.Once
+	batchInterval time.Duration
+	bufferMu      sync.Mutex
+	buffer        []audit.Event
+	maxBuffer     int
+	closed        bool
+	stop          chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
 
 	warnDropOnce  sync.Once
 	warnEventOnce sync.Once
@@ -147,6 +156,9 @@ func New(opts Options) (*Client, error) {
 	if opts.SyncInterval <= 0 {
 		opts.SyncInterval = DefaultSyncInterval
 	}
+	if opts.BatchInterval <= 0 {
+		opts.BatchInterval = DefaultBatchInterval
+	}
 	hostname := opts.Hostname
 	if hostname == "" {
 		hostname, _ = os.Hostname()
@@ -159,6 +171,10 @@ func New(opts Options) (*Client, error) {
 		}
 	}
 
+	maxBuffer := opts.EventBufferSize
+	if maxBuffer <= 0 {
+		maxBuffer = defaultEventBuffer
+	}
 	client := &Client{
 		controlPlaneURL: strings.TrimRight(opts.ControlPlaneURL, "/"),
 		teamToken:       opts.TeamToken,
@@ -170,7 +186,10 @@ func New(opts Options) (*Client, error) {
 		hostname:        hostname,
 		user:            user,
 		syncInterval:    opts.SyncInterval,
-		queue:           make(chan audit.Event, queueSize),
+		batchInterval:   opts.BatchInterval,
+		buffer:          make([]audit.Event, 0, maxBuffer),
+		maxBuffer:       maxBuffer,
+		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
 	go client.worker()
@@ -221,28 +240,54 @@ func (c *Client) Notify(event audit.Event) {
 		event.Timestamp = c.now().Format(time.RFC3339)
 	}
 
-	c.sendMu.RLock()
-	defer c.sendMu.RUnlock()
+	c.bufferMu.Lock()
+	defer c.bufferMu.Unlock()
 	if c.closed {
 		return
 	}
-	select {
-	case c.queue <- event:
-	default:
+	if len(c.buffer) >= c.maxBuffer {
+		copy(c.buffer, c.buffer[1:])
+		c.buffer = c.buffer[:len(c.buffer)-1]
 		c.warnDropOnce.Do(func() {
-			fmt.Fprintln(c.warn, "[KFUSE] warning: enterprise alert queue full; dropping sanitized events")
+			fmt.Fprintln(c.warn, "[KFUSE] warning: enterprise event buffer full; dropping oldest sanitized events")
 		})
 	}
+	c.buffer = append(c.buffer, event)
 }
 
 func (c *Client) worker() {
 	defer close(c.done)
-	for event := range c.queue {
-		if c.slackWebhookURL != "" && webhookEvent(event.EventType) {
-			c.postWebhook(event)
+	ticker := time.NewTicker(c.batchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stop:
+			c.flush()
+			return
+		case <-ticker.C:
+			c.flush()
 		}
-		if c.controlPlaneURL != "" {
-			c.postEvent(event)
+	}
+}
+
+func (c *Client) flush() {
+	c.bufferMu.Lock()
+	if len(c.buffer) == 0 {
+		c.bufferMu.Unlock()
+		return
+	}
+	batch := append([]audit.Event(nil), c.buffer...)
+	c.buffer = c.buffer[:0]
+	c.bufferMu.Unlock()
+
+	if c.controlPlaneURL != "" {
+		c.postEventBatch(batch)
+	}
+	if c.slackWebhookURL != "" {
+		for _, event := range batch {
+			if webhookEvent(event.EventType) {
+				c.postWebhook(event)
+			}
 		}
 	}
 }
@@ -318,8 +363,18 @@ func (c *Client) postWebhook(event audit.Event) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 }
 
-func (c *Client) postEvent(event audit.Event) {
-	body, err := json.Marshal(event)
+func (c *Client) postEventBatch(batch []audit.Event) {
+	if len(batch) == 0 {
+		return
+	}
+	var payload any = batch
+	if len(batch) == 1 {
+		// Preserve compatibility with single-event control planes.
+		payload = batch[0]
+	} else {
+		payload = map[string]any{"events": batch}
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
@@ -333,12 +388,17 @@ func (c *Client) postEvent(event audit.Event) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.warnEventOnce.Do(func() {
-			fmt.Fprintln(c.warn, "[KFUSE] warning: control plane event post failed")
+			fmt.Fprintln(c.warn, "[KFUSE] warning: control plane event batch failed")
 		})
 		return
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.warnEventOnce.Do(func() {
+			fmt.Fprintf(c.warn, "[KFUSE] warning: control plane rejected an event batch (HTTP %d)\n", resp.StatusCode)
+		})
+	}
 }
 
 // FetchPolicy retrieves and validates the current organization policy. Errors
@@ -430,10 +490,10 @@ func (c *Client) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
-		c.sendMu.Lock()
+		c.bufferMu.Lock()
 		c.closed = true
-		close(c.queue)
-		c.sendMu.Unlock()
+		close(c.stop)
+		c.bufferMu.Unlock()
 	})
 	select {
 	case <-c.done:

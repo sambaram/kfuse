@@ -21,6 +21,11 @@ cmd/kfuse/main.go       CLI parsing, config defaults, exit codes
 cmd/kfuse/init.go       kfuse init config creation + OS-tailored snippets
 cmd/kfuse/guard.go      workspace .claude deny / Cursor/Cline ignore rule merge
 cmd/kfuse/topup.go      kfuse topup locked session/daily allowance + audit event
+cmd/kfuse/receipt.go    kfuse receipt ASCII spend/savings summary
+internal/receipt/receipt.go  ASCII receipt renderer
+internal/state/ledger.go     In-memory micro-USD accounting + periodic flush
+internal/enterprise/lease.go Local-first quota lease cache + async renewal
+internal/server/lease.go     Control-plane lease issuer
 cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
 cmd/kfuse/watch.go      kfuse watch config/state/log wiring
 cmd/kfuse/audit.go      kfuse audit JSONL/CSV export + summary
@@ -62,7 +67,8 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 ## Request/response flow
 
 1. `cmd/kfuse` loads `~/.kfuse/config.yaml` (if present), then applies
-   `KFUSE_BUDGET`, `KFUSE_DAILY_BUDGET`, `KFUSE_MODE`, and `KFUSE_PORT`.
+   `KFUSE_BUDGET`, `KFUSE_DAILY_BUDGET`, `KFUSE_MODE` (including `shadow`),
+   and `KFUSE_PORT`.
    Precedence is CLI flags > environment > config file > defaults. `run` and
    `serve` apply explicit `--budget`, `--daily-budget`, `--mode`, and (serve)
    `--port` overrides; `init` creates the config file and merges workspace
@@ -70,11 +76,11 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
    and `audit` read local state/audit without starting the proxy;
    `update-pricing` performs a synchronous catalog refresh and exits.
 2. The shared session loads and validates `~/.kfuse/pricing.json` before
-   building the persistent daily meter, `budget.Tracker`, `scanner.Scanner`,
+   building the in-memory `state.Ledger`, `budget.Tracker`, `scanner.Scanner`,
    `guard.Detector`, sanitized `audit.Logger`, and `proxy.Server` with the
-   live-alert log. The tracker also receives the `state.Store` as its
-   `TopUpMeter` so a running process observes `kfuse topup` on its next
-   request. When `auto_update_pricing` is true, a missing, corrupt, or
+   live-alert log. The ledger is the tracker's daily meter and, together with
+   the enterprise lease manager, its composite `TopUpMeter`. The ledger flushes
+   dirty deltas every second and on hard stops/top-up detection/shutdown. When `auto_update_pricing` is true, a missing, corrupt, or
    12-hour-old cache starts a detached ETag-aware refresh; the proxy never
    waits for it. Optional enterprise policy sync starts in the background.
    Runner then binds `127.0.0.1:0` and starts `http.Server`.
@@ -101,6 +107,11 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
      then decode all strings, apply rules plus the in-memory workspace `.env`
      canary, append a sanitized banner to the session log, and either rewrite
      the body (redact) or return 403 (block);
+   - when non-shadow spends reach `downgrade_at`, rewrite a top-level JSON
+     `model` to `fallback_model`, emit a metadata-only `model_downgraded`
+     event, and return `X-Kfuse-Model-Downgraded` on the response;
+   - shadow mode skips all request mutation and hard-stop decisions while
+     retaining passive budget/loop/secret accounting;
    - for streaming OpenAI, OpenRouter, and Grok Chat Completions requests, inject
      `stream_options.include_usage=true` after scanning/redaction, preserving
      existing `stream_options` fields; Responses and custom routes are
@@ -142,6 +153,17 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     current spend is below the effective ceiling. One sanitized
     `budget_topup` event is appended to `audit.jsonl`; an audit failure is
     reported but does not roll back the applied allowance.
+11. `kfuse run` prints the ASCII receipt on exit when `receipt: true` (default)
+    and `--no-receipt` is absent. `kfuse receipt` renders the same metadata from
+    `state.json`. Estimated saved is conservative: one prevented loop turn or
+    the pre-flight input estimate for a blocked overrun. Receipts never contain
+    prompts or secret values.
+12. With `control_plane_url`, the client requests `POST /v1/lease`, caches the
+    time-bounded allowance in memory, and enforces it locally. Renewal is
+    asynchronous at 80% utilization or before expiry; any failure falls back
+    to local caps. Sanitized audit events sit in a bounded drop-oldest ring and
+    batch-upload every 5 seconds. `POST /v1/events` accepts one event, an
+    array, or `{"events":[...]}` up to 512 entries.
 
 ## Invariants — do not break these
 
@@ -231,7 +253,9 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     `timestamp` (RFC3339), `event_type`, `provider`, `model`,
     `estimated_cost_usd`, `secret_type`, and `action_taken`. Allowed event
     types include `session_summary`, `budget_trip`, `loop_trip`,
-    `secret_redacted`, `secret_blocked`, and `budget_topup`; a top-up USD
+    `secret_redacted`, `secret_blocked`, `budget_topup`, `model_downgraded`,
+    `shadow_would_block`, and `shadow_would_trip`; optional
+    `fallback_model` and `remaining_budget_usd` are metadata. A top-up USD
     amount uses `estimated_cost_usd`. Never add body, prompt, or secret-value
     fields.
 23. **`status` and `watch` are read-only.** Never mutate state or audit while
@@ -297,6 +321,32 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     `loopHardStopJSON`, and `preflightStopJSON` are identical and instruct the
     agent to stop executing tools and ask the user for approval or run
     `kfuse topup <amount>`.
+36. **In-memory accounting is the hot path.** Spend, incident, saved, and model
+    counters accumulate under `sync.RWMutex` in `int64` micro-USD; the request
+    path never reads or writes `state.json`. A 1-second ticker merges deltas
+    under the advisory lock; hard stops, top-up detection, and shutdown flush
+    synchronously. Failed batches are retained and fail closed for an active
+    daily cap. Cross-process top-ups and spend are refreshed through locked
+    reads.
+37. **Receipts are sanitized metadata only.** The receipt contains spend/limits,
+    a conservative saved estimate, loop/budget/secret counts, and model/tool
+    labels. `receipt: true` is the default; `--no-receipt` suppresses run
+    output; `kfuse receipt` is read-only. Never add prompts or secret values.
+38. **Quota leases are local-first and fail-open.** `POST /v1/lease`
+    authenticates the team token and returns only `lease_id`, `granted_usd`,
+    and `expires_at`. The client enforces the cached allowance locally, renews
+    asynchronously at 80% or near expiry, and falls back to local caps on any
+    control-plane failure. Batched event uploads are non-blocking, drop-oldest,
+    every 5 seconds, and sanitized only.
+36. **Shadow mode is passive and mutation-free.** It never blocks, aborts an
+    SSE reader, redacts/rewrites JSON, downgrades a model, or injects
+    `stream_options`. Tracker `Tripped` remains false for enforcement while
+    `WouldTrip` and sanitized shadow counters remain observable.
+37. **Custom rules are startup-only, bounded, and fail per rule.** Only
+    `~/.kfuse/rules/*.yaml`/`*.yml` are read; invalid regexes, empty matches,
+    unsafe IDs, and invalid severities are skipped with a live-log warning.
+    Rule IDs become sanitized finding labels; descriptions and patterns never
+    enter audit records.
 
 ## Pricing and rules
 
@@ -375,14 +425,18 @@ Current coverage is package-level:
 - state: lifecycle/snapshots, daily rollover with history retention, concurrent
   stores and concurrent child processes without lost updates, advisory lock
   release, missing/corrupt-file fail-closed behavior, atomic file modes, reset,
-  hot top-up increments/validation/concurrent writes.
+  hot top-up increments/validation/concurrent writes, in-memory ledger batching,
+  synchronous flush, saved/model/tool counters, and concurrent ledger charges.
+- receipt: ASCII rendering, no ANSI, sorted top models/tools, empty sections,
+  long-label truncation, and metadata-only contents.
 - audit: append/read JSONL, partial trailing line handling, corrupt-line
   rejection, `--since` filtering, summaries, concurrent writes, CSV/JSONL
   export, sanitized field set, `budget_topup` aggregation.
 - scanner: every family, entropy, recursive escaped tool payloads,
   large-payload raw fallback, Git SHA/UUID exclusions, base64 wrapping, URL
   query values, startup `.env` canary loading and exact redaction, source-code
-  false positives, block/redact, placeholder dedupe, malformed JSON fallback,
+  false positives, block/redact/shadow, custom YAML rule loading and per-rule
+  regex/severity validation, placeholder dedupe, malformed JSON fallback,
   warning redaction, allowlist validation.
 - guard: threshold tripping, timestamp/UUID/counter normalization, bounded
   observation ring, sliding-window expiry, failing tool-call signatures,
@@ -390,13 +444,15 @@ Current coverage is package-level:
   Anthropic, Responses, Gemini, and generic fallback fingerprints, disabled mode.
 - enterprise: sanitized webhook payload keys, Discord `content`, Bearer event
   upload, policy fetch/validation, fail-open unreachable policy, async
-  non-blocking notifications.
+  non-blocking notifications, quota lease request/parse, 80% renewal, expiry
+  fallback, and drop-oldest batch upload.
 - budget: concurrent pre-flight reservations, 80% session/daily soft warnings,
   custom pricing overrides, provider-reported cost precedence, and warning
   re-arming after rollover.
 - proxy: prefix stripping, OpenAI/Grok `/v1` normalization, OpenRouter `/api`
   mapping, Gemini query-auth exemption, custom route mapping, loop 429 with
   no upstream contact, pre-flight 429 before upstream, gzip decompression,
+  model auto-downgrade rewrite/header/audit metadata, shadow pass-through,
   env-canary redaction/blocking, malformed and oversized gzip rejection,
   reported-cost headers/JSON, 80% warning logs, remaining-USD headers on
   non-streaming and pre-stream SSE responses, content length,
@@ -413,14 +469,18 @@ Current coverage is package-level:
   filtering and rate normalization, stable `generated_at`, fallback
   preservation, ETag 304, atomic replacement, invalid-download rollback,
   non-blocking offline refresh, and fresh/stale boundaries.
+- server: lease endpoint auth/grant clamping/expiry, single/array/`events`
+  batch ingestion, loop_trip acceptance, and lease policy parsing.
 - config: defaults, missing file, flat YAML, allowlist list/repeated-key forms,
   daily budget, Gemini/OpenRouter/Grok upstreams, custom_upstreams
   mapping/merge, model_pricing two-level blocks/validation, `auto_update_pricing`
-  true/false/invalid, loop/enterprise fields, env override precedence and strict
-  validation, port defaults/validation, invalid values.
+  true/false/invalid, `receipt` true/false/invalid, loop/enterprise fields, env
+  override precedence and strict validation, port defaults/validation, invalid
+  values.
 - cmd: command routing/help, `init` config creation/idempotence, idempotent
   shell-profile aliases, OS-tailored snippets, workspace guard merge/context
-  gating/malformed-file safety, `topup` validation/audit/concurrency, status
+  gating/malformed-file safety, `topup` validation/audit/concurrency, `receipt`
+  home-state rendering, receipt config parsing, `--no-receipt`, status
   snapshot/top-up rendering, audit export/summary/filtering, watch endpoint
   discovery, `update-pricing` refresh/304 output, sync-pricing
   generation/unchanged detection, invalid flags.

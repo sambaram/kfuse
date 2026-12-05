@@ -31,6 +31,19 @@ type Rule struct {
 	Pattern     *regexp.Regexp
 	SecretGroup int
 	MinEntropy  float64
+	// Severity may force a block even when the scanner's base mode is redact.
+	// An empty severity follows the scanner mode.
+	Severity Mode
+	// Description is optional local metadata and is never written to alerts.
+	Description string
+}
+
+const forceBlockFindingKey = "\x00KFUSE_FORCE_BLOCK"
+
+func consumeForceBlock(counts map[string]int) bool {
+	blocked := counts[forceBlockFindingKey] > 0
+	delete(counts, forceBlockFindingKey)
+	return blocked
 }
 
 // Rules run in order. Earlier, more specific rules claim a credential before a

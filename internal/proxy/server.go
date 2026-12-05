@@ -35,12 +35,14 @@ const (
 	budgetRemainingHeader = "X-Kfuse-Budget-Remaining"
 	dailyRemainingHeader  = "X-Kfuse-Daily-Remaining"
 	openRouterCostHeader  = "X-OpenRouter-Cost"
+	modelDowngradedHeader = "X-Kfuse-Model-Downgraded"
 
 	maxCompressedRequestBytes   = 10 << 20
 	maxDecompressedRequestBytes = 10 << 20
 )
 
 type requestModelKey struct{}
+type requestDowngradeKey struct{}
 
 var requestModelPattern = regexp.MustCompile(`"model"[ \t]*:[ \t]*"([^"\\\x00-\x1f]{1,256})"`)
 
@@ -51,7 +53,11 @@ var errCompressedRequestLimit = errors.New("compressed request exceeds inspectio
 type Recorder interface {
 	RecordSecrets(provider string, findings []scanner.Finding, blocked bool)
 	RecordBudgetTrip(snapshot budget.Snapshot)
-	RecordLoopTrip(provider, model string)
+	RecordLoopTrip(provider, model, tool string, count int, estimatedCostUSD float64)
+	RecordPreflightReject(provider, model string, estimatedCostUSD float64)
+	RecordShadowSecrets(provider string, findings []scanner.Finding)
+	RecordShadowTrip(provider, model, reason string, snapshot budget.Snapshot)
+	RecordModelDowngrade(provider, original, fallback string, remainingUSD float64)
 }
 
 // Config configures the loopback proxy.
@@ -67,9 +73,13 @@ type Config struct {
 	Scanner         *scanner.Scanner
 	// Loop detects repeated identical outbound payloads. nil or disabled is
 	// allowed and leaves the proxy in budget-only mode.
-	Loop     *guard.Detector
-	Recorder Recorder
-	Stderr   io.Writer
+	Loop *guard.Detector
+	// DowngradeAt is a 0..1 session/daily spend ratio. Zero disables model
+	// auto-downgrade. FallbackModel must be non-empty for a rewrite.
+	DowngradeAt   float64
+	FallbackModel string
+	Recorder      Recorder
+	Stderr        io.Writer
 }
 
 // Stats is a sanitized snapshot of session counters.
@@ -82,25 +92,33 @@ type Stats struct {
 	BlockedRequests  int64
 	LoopRejected     int64
 	ScannerErrors    int64
+	ShadowWouldBlock int64
+	ShadowWouldTrip  int64
+	ShadowSavedUSD   float64
 }
 
 // Server is a loopback HTTP reverse proxy with secret scanning and a live
 // budget circuit breaker.
 type Server struct {
-	tracker   *budget.Tracker
-	scanner   *scanner.Scanner
-	router    *Router
-	proxies   map[string]*httputil.ReverseProxy
-	transport http.RoundTripper
-	stderr    io.Writer
-	recorder  Recorder
-	loop      *guard.Detector
+	tracker       *budget.Tracker
+	scanner       *scanner.Scanner
+	router        *Router
+	proxies       map[string]*httputil.ReverseProxy
+	transport     http.RoundTripper
+	stderr        io.Writer
+	recorder      Recorder
+	loop          *guard.Detector
+	downgradeAt   float64
+	fallbackModel string
+	shadow        bool
 
 	statsMu sync.Mutex
 	stats   Stats
 
-	tripMu       sync.Mutex
-	tripReported bool
+	tripMu             sync.Mutex
+	tripReported       bool
+	shadowTripMu       sync.Mutex
+	shadowTripReported bool
 }
 
 // New builds the proxy. Both upstream targets default to the official APIs.
@@ -113,6 +131,15 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Stderr == nil {
 		cfg.Stderr = io.Discard
+	}
+	if cfg.DowngradeAt < 0 || cfg.DowngradeAt > 1 || math.IsNaN(cfg.DowngradeAt) || math.IsInf(cfg.DowngradeAt, 0) {
+		return nil, fmt.Errorf("downgrade_at must be a ratio between 0 and 1")
+	}
+	cfg.FallbackModel = strings.TrimSpace(cfg.FallbackModel)
+	if strings.IndexFunc(cfg.FallbackModel, func(r rune) bool {
+		return r < 0x20 || r == 0x7f
+	}) >= 0 {
+		return nil, fmt.Errorf("fallback_model contains invalid control characters")
 	}
 
 	router, err := NewRouterWithConfig(RouterConfig{
@@ -133,14 +160,17 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		tracker:   cfg.Tracker,
-		scanner:   cfg.Scanner,
-		router:    router,
-		proxies:   make(map[string]*httputil.ReverseProxy),
-		transport: transport,
-		stderr:    cfg.Stderr,
-		recorder:  cfg.Recorder,
-		loop:      cfg.Loop,
+		tracker:       cfg.Tracker,
+		scanner:       cfg.Scanner,
+		router:        router,
+		proxies:       make(map[string]*httputil.ReverseProxy),
+		transport:     transport,
+		stderr:        cfg.Stderr,
+		recorder:      cfg.Recorder,
+		loop:          cfg.Loop,
+		downgradeAt:   cfg.DowngradeAt,
+		fallbackModel: cfg.FallbackModel,
+		shadow:        cfg.Scanner.Mode() == scanner.ModeShadow,
 	}
 	for _, route := range router.Routes() {
 		route := route
@@ -163,6 +193,9 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 		Transport:     s.transport,
 		ErrorLog:      log.New(s.stderr, "[kfuse proxy] ", 0),
 		ModifyResponse: func(resp *http.Response) error {
+			if fallback := requestDowngradeFromContext(resp.Request); fallback != "" {
+				resp.Header.Set(modelDowngradedHeader, fallback)
+			}
 			reportedCost, hasReportedCost := costFromHeader(resp.Header)
 			model := requestModelFromContext(resp.Request)
 			if model == "" && resp.Request != nil {
@@ -172,6 +205,7 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 				if reportedCost > 0 && s.tracker.ChargeUSD(route.Provider, model, reportedCost) {
 					s.reportTrip()
 				}
+				s.observeShadowBudget(route.Name, model)
 				s.reportSoftWarnings()
 			}
 			// Set pre-response values before any streaming body is forwarded.
@@ -190,10 +224,12 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 					parser = budget.NewStreamParserWithModel(route.Provider, s.tracker, model)
 				}
 				resp.Body = &trackedSSEBody{
-					body:    resp.Body,
-					parser:  parser,
-					tracker: s.tracker,
-					server:  s,
+					body:     resp.Body,
+					parser:   parser,
+					tracker:  s.tracker,
+					server:   s,
+					provider: route.Name,
+					model:    model,
 				}
 				return nil
 			}
@@ -221,6 +257,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.incRequest()
 	allowed := s.tracker.AllowRequest()
 	s.reportSoftWarnings()
+	s.observeShadowBudget(route.Name, "")
 	if !allowed {
 		s.rejectBudget(w)
 		return
@@ -237,6 +274,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// that trips the breaker. Re-check to keep the admission decision honest.
 	allowed = s.tracker.AllowRequest()
 	s.reportSoftWarnings()
+	s.observeShadowBudget(route.Name, requestModelFromContext(r))
 	if !allowed {
 		s.rejectBudget(w)
 		return
@@ -255,7 +293,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Route, upstreamPath string) (float64, bool) {
-	queryFindings, scanMode, ok := s.filterQuery(w, r, route)
+	queryFindings, scanMode, forceBlock, ok := s.filterQuery(w, r, route)
 	if !ok {
 		return 0, false
 	}
@@ -287,13 +325,18 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		// and error flag; generic traffic falls back to semantic content.
 		if s.loop != nil {
 			if signal, tripped := s.loop.Observe(body); tripped {
-				s.incLoopRejected()
-				if signal.First {
-					s.reportLoopTrip(route.Name, signal.Model)
+				if s.shadow {
+					s.observeShadowLoop(route.Name, signal.Model, signal.First)
+				} else {
+					s.incLoopRejected()
+					if signal.First {
+						estimated := s.tracker.EstimateInputUSD(route.Provider, signal.Model, estimateInputTokens(body))
+						s.reportLoopTrip(route.Name, signal.Model, signal.Tool, signal.Count, estimated)
+					}
+					s.setBudgetHeaders(w.Header())
+					writeLoopHardStop(w)
+					return 0, false
 				}
-				s.setBudgetHeaders(w.Header())
-				writeLoopHardStop(w)
-				return 0, false
 			}
 		}
 
@@ -305,6 +348,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 			return 0, false
 		}
 		scanMode = result.Mode
+		forceBlock = forceBlock || result.ForceBlock
 		findings = append(findings, result.Findings...)
 		bodyToForward = body
 		if result.Modified {
@@ -313,15 +357,20 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	}
 
 	if countFindings(findings) > 0 {
-		blocked := scanMode == scanner.ModeBlock
-		s.recordSecrets(route.Name, findings, blocked)
-		if blocked {
-			types := findingTypes(findings)
-			writeError(w, http.StatusForbidden, "kfuse_secret_blocked",
-				"outbound request blocked: detected "+strings.Join(types, ", ")+
-					"; remove the credential or use --mode redact",
-				types)
-			return 0, false
+		if s.shadow || scanMode == scanner.ModeShadow {
+			s.recordShadowSecrets(route.Name, findings)
+			s.tracker.StartShadowSavings()
+		} else {
+			blocked := scanMode == scanner.ModeBlock || forceBlock
+			s.recordSecrets(route.Name, findings, blocked)
+			if blocked {
+				types := findingTypes(findings)
+				writeError(w, http.StatusForbidden, "kfuse_secret_blocked",
+					"outbound request blocked: detected "+strings.Join(types, ", ")+
+						"; remove the credential or use --mode redact",
+					types)
+				return 0, false
+			}
 		}
 	}
 
@@ -334,11 +383,22 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		r.Header.Del("Content-Encoding")
 	}
 
+	if !s.shadow && s.downgradeAt > 0 && s.fallbackModel != "" {
+		if shouldDowngrade(s.tracker.BudgetStatus(), s.downgradeAt) {
+			if rewritten, original, changed := rewriteJSONModel(bodyToForward, s.fallbackModel); changed {
+				remaining := downgradeRemaining(s.tracker.BudgetStatus())
+				bodyToForward = rewritten
+				s.recordModelDowngrade(route.Name, original, s.fallbackModel, remaining)
+				*r = *r.WithContext(context.WithValue(r.Context(), requestDowngradeKey{}, s.fallbackModel))
+			}
+		}
+	}
+
 	// Streaming Chat Completions responses only carry a usage chunk when the
 	// client asks for it. Inject the option after scanning so the upstream
 	// receives the redacted, rewritten body. OpenRouter's Chat Completions
 	// endpoint accepts the same option.
-	if route.IsChatCompletionsPath(upstreamPath) {
+	if !s.shadow && route.IsChatCompletionsPath(upstreamPath) {
 		if rewritten, changed := ensureOpenAIStreamUsage(bodyToForward); changed {
 			bodyToForward = rewritten
 		}
@@ -356,12 +416,16 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	}
 	reservation, allowed := s.tracker.PreflightPrice(route.Provider, model, estimateInputTokens(bodyToForward))
 	if !allowed {
-		s.incBudgetRejected()
-		s.reportTrip()
-		s.reportSoftWarnings()
-		s.setBudgetHeaders(w.Header())
-		writePreflightHardStop(w)
-		return 0, false
+		if s.shadow {
+			s.observeShadowBudget(route.Name, model)
+		} else {
+			s.incBudgetRejected()
+			s.reportTrip()
+			s.reportSoftWarnings()
+			s.setBudgetHeaders(w.Header())
+			writePreflightHardStop(w)
+			return 0, false
+		}
 	}
 	if model != "" {
 		*r = *r.WithContext(context.WithValue(r.Context(), requestModelKey{}, model))
@@ -383,6 +447,77 @@ func (s *Server) recordSecrets(provider string, findings []scanner.Finding, bloc
 
 	if recorder != nil {
 		recorder.RecordSecrets(provider, findings, blocked)
+	}
+}
+
+func (s *Server) recordShadowSecrets(provider string, findings []scanner.Finding) {
+	if len(findings) == 0 {
+		return
+	}
+	count := int64(countFindings(findings))
+	s.statsMu.Lock()
+	s.stats.SecretRequests++
+	s.stats.SecretsCaught += count
+	s.stats.ShadowWouldBlock += count
+	recorder := s.recorder
+	s.statsMu.Unlock()
+	if recorder != nil {
+		recorder.RecordShadowSecrets(provider, findings)
+	}
+}
+
+func (s *Server) recordModelDowngrade(provider, original, fallback string, remainingUSD float64) {
+	fmt.Fprintf(s.stderr,
+		"[KFUSE] budget threshold reached: model downgraded from %q to %q (remaining $%.6f)\n",
+		original, fallback, remainingUSD)
+	if s.recorder != nil {
+		s.recorder.RecordModelDowngrade(provider, original, fallback, remainingUSD)
+	}
+}
+
+func (s *Server) observeShadowBudget(provider, model string) {
+	if !s.shadow || !s.tracker.WouldTrip() {
+		return
+	}
+	s.shadowTripMu.Lock()
+	if s.shadowTripReported {
+		s.shadowTripMu.Unlock()
+		return
+	}
+	s.shadowTripReported = true
+	s.shadowTripMu.Unlock()
+
+	snapshot := s.tracker.Snapshot()
+	if model == "" {
+		model = snapshot.LastModel
+	}
+	s.statsMu.Lock()
+	s.stats.ShadowWouldTrip++
+	recorder := s.recorder
+	s.statsMu.Unlock()
+	reason := snapshot.TripReason
+	if reason == "" {
+		reason = "budget"
+	}
+	fmt.Fprintf(s.stderr, "[KFUSE] shadow: budget would trip (%s); request allowed\n", reason)
+	if recorder != nil {
+		recorder.RecordShadowTrip(provider, model, reason, snapshot)
+	}
+}
+
+func (s *Server) observeShadowLoop(provider, model string, first bool) {
+	s.tracker.StartShadowSavings()
+	if !first {
+		return
+	}
+	snapshot := s.tracker.Snapshot()
+	s.statsMu.Lock()
+	s.stats.ShadowWouldTrip++
+	recorder := s.recorder
+	s.statsMu.Unlock()
+	fmt.Fprintf(s.stderr, "[KFUSE] shadow: retry loop would trip; request allowed\n")
+	if recorder != nil {
+		recorder.RecordShadowTrip(provider, model, "loop", snapshot)
 	}
 }
 
@@ -455,25 +590,32 @@ func (s *Server) incLoopRejected() {
 
 // reportLoopTrip emits a sanitized live alert and one audit event when a
 // fingerprint crosses the loop threshold. No payload content is included.
-func (s *Server) reportLoopTrip(provider, model string) {
+func (s *Server) reportLoopTrip(provider, model, tool string, count int, estimatedCostUSD float64) {
 	fmt.Fprintf(s.stderr,
 		"\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"+
 			"[KFUSE] INFINITE AGENT LOOP DETECTED - HARD STOP\n"+
 			"  provider: %q\n"+
-			"  model   : %q\n"+
-			"  action  : request aborted with HTTP 429\n"+
-			"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n",
+			"  model   : %q\n",
 		provider, model)
+	if tool != "" {
+		fmt.Fprintf(s.stderr, "  tool    : %q\n", tool)
+	}
+	fmt.Fprint(s.stderr,
+		"  action  : request aborted with HTTP 429\n"+
+			"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n")
 	if s.recorder != nil {
-		s.recorder.RecordLoopTrip(provider, model)
+		s.recorder.RecordLoopTrip(provider, model, tool, count, estimatedCostUSD)
 	}
 }
 
 // Stats returns a consistent counter snapshot.
 func (s *Server) Stats() Stats {
+	shadowSaved := s.tracker.Snapshot().ShadowSavedUSD
 	s.statsMu.Lock()
 	defer s.statsMu.Unlock()
-	return s.stats
+	stats := s.stats
+	stats.ShadowSavedUSD = shadowSaved
+	return stats
 }
 
 // Routes returns the configured local route table for banners.
@@ -620,6 +762,80 @@ func requestModelFromContext(r *http.Request) string {
 	return model
 }
 
+func requestDowngradeFromContext(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	model, _ := r.Context().Value(requestDowngradeKey{}).(string)
+	return model
+}
+
+func shouldDowngrade(status budget.BudgetStatus, ratio float64) bool {
+	if ratio <= 0 {
+		return false
+	}
+	if status.LimitUSD > 0 &&
+		status.SpentUSD+status.ReservedUSD+1e-12 >= status.LimitUSD*ratio {
+		return true
+	}
+	return status.DailyLimitUSD > 0 &&
+		status.DailyError == "" &&
+		status.DailySpentUSD+1e-12 >= status.DailyLimitUSD*ratio
+}
+
+func downgradeRemaining(status budget.BudgetStatus) float64 {
+	remaining := math.Inf(1)
+	if status.LimitUSD > 0 {
+		remaining = budget.RemainingUSD(status.LimitUSD, status.SpentUSD+status.ReservedUSD)
+	}
+	if status.DailyLimitUSD > 0 && status.DailyError == "" {
+		daily := budget.RemainingUSD(status.DailyLimitUSD, status.DailySpentUSD)
+		if daily < remaining {
+			remaining = daily
+		}
+	}
+	if math.IsInf(remaining, 1) || remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func rewriteJSONModel(body []byte, fallback string) ([]byte, string, bool) {
+	fallback = strings.TrimSpace(fallback)
+	if fallback == "" {
+		return body, "", false
+	}
+	var payload map[string]json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if err := decoder.Decode(&payload); err != nil || payload == nil {
+		return body, "", false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return body, "", false
+	}
+	raw, ok := payload["model"]
+	if !ok {
+		return body, "", false
+	}
+	var original string
+	if json.Unmarshal(raw, &original) != nil || original == "" || original == fallback {
+		return body, "", false
+	}
+	replacement, err := json.Marshal(fallback)
+	if err != nil {
+		return body, "", false
+	}
+	payload["model"] = replacement
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(payload); err != nil {
+		return body, "", false
+	}
+	return bytes.TrimSuffix(encoded.Bytes(), []byte("\n")), original, true
+}
+
 func modelFromRequestBody(body []byte) string {
 	match := requestModelPattern.FindSubmatchIndex(body)
 	if len(match) < 4 || match[2] < 0 || match[3] < 0 {
@@ -653,9 +869,9 @@ func costFromHeader(header http.Header) (float64, bool) {
 // found. Gemini authenticates with ?key=..., which is treated exactly like an
 // authentication header: the built-in Gemini route excludes it from scanning
 // and restores it untouched.
-func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route) ([]scanner.Finding, scanner.Mode, bool) {
+func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route) ([]scanner.Finding, scanner.Mode, bool, bool) {
 	if r.URL.RawQuery == "" {
-		return nil, s.scanner.Mode(), true
+		return nil, s.scanner.Mode(), false, true
 	}
 	values := r.URL.Query()
 	var authKeys []string
@@ -665,24 +881,24 @@ func (s *Server) filterQuery(w http.ResponseWriter, r *http.Request, route Route
 	}
 	query := values.Encode()
 	if query == "" {
-		return nil, s.scanner.Mode(), true
+		return nil, s.scanner.Mode(), false, true
 	}
 	result := s.scanner.ScanText("?" + query)
 	if !result.Modified {
-		return result.Findings, result.Mode, true
+		return result.Findings, result.Mode, result.ForceBlock, true
 	}
 	redacted, err := url.ParseQuery(strings.TrimPrefix(string(result.Body), "?"))
 	if err != nil {
 		s.incScannerError()
 		writeError(w, http.StatusInternalServerError, "kfuse_scanner_error",
 			"could not rewrite inspected request; refusing to forward it", nil)
-		return nil, result.Mode, false
+		return nil, result.Mode, result.ForceBlock, false
 	}
 	for _, key := range authKeys {
 		redacted.Add("key", key)
 	}
 	r.URL.RawQuery = redacted.Encode()
-	return result.Findings, result.Mode, true
+	return result.Findings, result.Mode, result.ForceBlock, true
 }
 
 // ensureOpenAIStreamUsage adds stream_options.include_usage=true to a
@@ -764,6 +980,7 @@ func (s *Server) trackJSONResponse(route Route, resp *http.Response) error {
 	if s.tracker.ChargeJSONResponseWithModel(route.Provider, modelHint, body) {
 		s.reportTrip()
 	}
+	s.observeShadowBudget(route.Name, "")
 	s.reportSoftWarnings()
 	s.setBudgetHeaders(resp.Header)
 	return nil
@@ -781,11 +998,13 @@ func (b *replacedBody) Close() error {
 }
 
 type trackedSSEBody struct {
-	body    io.ReadCloser
-	parser  *budget.StreamParser
-	tracker *budget.Tracker
-	server  *Server
-	done    bool
+	body     io.ReadCloser
+	parser   *budget.StreamParser
+	tracker  *budget.Tracker
+	server   *Server
+	provider string
+	model    string
+	done     bool
 }
 
 func (b *trackedSSEBody) Read(p []byte) (int, error) {
@@ -806,7 +1025,11 @@ func (b *trackedSSEBody) Read(p []byte) (int, error) {
 		tripped := b.tracker.Tripped()
 		if b.parser != nil {
 			tripped = b.parser.Feed(p[:n])
+			if learned := b.parser.Model(); learned != "" {
+				b.model = learned
+			}
 		}
+		b.server.observeShadowBudget(b.provider, b.model)
 		b.server.reportSoftWarnings()
 		if tripped {
 			b.done = true

@@ -49,7 +49,7 @@ func TestAuditCommandExportsAndSummarizes(t *testing.T) {
 		t.Fatalf("audit csv = %d, stderr: %s", code, stderr.String())
 	}
 	csvText := stdout.String()
-	if !strings.HasPrefix(csvText, "timestamp,event_type,provider,model,estimated_cost_usd,secret_type,action_taken\n") {
+	if !strings.HasPrefix(csvText, "timestamp,event_type,provider,model,estimated_cost_usd,secret_type,action_taken,fallback_model,remaining_budget_usd\n") {
 		t.Fatalf("CSV header missing:\n%s", csvText)
 	}
 	if !strings.Contains(csvText, "secret_redacted") || strings.Count(csvText, "\n") != len(events)+1 {

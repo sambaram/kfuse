@@ -146,3 +146,41 @@ func TestPrintStatusShowsTopUps(t *testing.T) {
 		}
 	}
 }
+
+func TestPrintStatusShowsShadowDryRunSavings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	store, err := state.New(state.Options{
+		Path:      path,
+		LimitUSD:  2,
+		SessionID: "shadow-session",
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordShadowSecrets([]state.SecretFinding{{Type: "OPENAI_API_KEY", Count: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordShadowTrip(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordShadowSavings(0.42); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if code := printStatus(&out, config.Config{DailyBudgetUSD: 2}, path, now); code != 0 {
+		t.Fatalf("printStatus = %d", code)
+	}
+	text := out.String()
+	if !strings.Contains(text, "SHADOW") ||
+		!strings.Contains(text, "would block 2 secret leak(s)") ||
+		!strings.Contains(text, "would trip 1 time(s)") ||
+		!strings.Contains(text, "estimated savings $0.420000") {
+		t.Fatalf("shadow callout missing:\n%s", text)
+	}
+}

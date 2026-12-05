@@ -1384,3 +1384,46 @@ func TestTopUpAndAdmissionAreRaceSafe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestShadowTrackerRecordsWouldTripAndSavedSpend(t *testing.T) {
+	tracker, err := NewTracker(1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetShadow(true)
+
+	if tripped := tracker.ChargeUSD(ProviderCustom, "shadow-model", 1.1); tripped {
+		t.Fatal("shadow charge returned an enforcing trip")
+	}
+	if !tracker.WouldTrip() || tracker.Tripped() {
+		t.Fatalf("wouldTrip=%t tripped=%t", tracker.WouldTrip(), tracker.Tripped())
+	}
+	if !tracker.AllowRequest() {
+		t.Fatal("shadow mode rejected admission")
+	}
+	if tripped := tracker.ChargeUSD(ProviderCustom, "shadow-model", 0.2); tripped {
+		t.Fatal("post-trip shadow charge aborted")
+	}
+	snapshot := tracker.Snapshot()
+	if snapshot.Tripped || !snapshot.WouldTrip {
+		t.Fatalf("snapshot trip state = %+v", snapshot)
+	}
+	if snapshot.SpentUSD != 1.3 || snapshot.ShadowSavedUSD != 0.2 {
+		t.Fatalf("shadow accounting = %+v, want spend 1.3 saved 0.2", snapshot)
+	}
+}
+
+func TestShadowStartSavingsCountsFollowingCharge(t *testing.T) {
+	tracker, err := NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetShadow(true)
+	tracker.StartShadowSavings()
+	if tracker.ChargeUSD(ProviderAnthropic, "claude-test", 0.25) {
+		t.Fatal("shadow charge tripped")
+	}
+	if got := tracker.Snapshot().ShadowSavedUSD; got != 0.25 {
+		t.Fatalf("shadow saved = %v, want 0.25", got)
+	}
+}

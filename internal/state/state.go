@@ -41,7 +41,17 @@ type Day struct {
 	// SecretRedacted and SecretBlocked count sanitized findings by type.
 	SecretRedacted map[string]int `json:"secret_redacted,omitempty"`
 	SecretBlocked  map[string]int `json:"secret_blocked,omitempty"`
+	ShadowBlocked  map[string]int `json:"shadow_would_block,omitempty"`
 	BudgetTrips    int            `json:"budget_trips,omitempty"`
+	ShadowTrips    int            `json:"shadow_would_trip,omitempty"`
+	LoopTrips      int            `json:"loop_trips,omitempty"`
+	// EstimatedSavedUSD is a conservative estimate of spend avoided by loop
+	// and pre-flight hard stops on this date.
+	EstimatedSavedUSD float64 `json:"estimated_saved_usd,omitempty"`
+	// ModelCosts and ToolLoops are sanitized metadata for the receipt. They
+	// contain model/tool labels only, never prompts or secret values.
+	ModelCosts map[string]float64 `json:"model_costs,omitempty"`
+	ToolLoops  map[string]int     `json:"tool_loops,omitempty"`
 	// TopUpUSD is extra daily allowance granted through `kfuse topup` for this
 	// date. Running trackers add it to the configured daily cap.
 	TopUpUSD float64 `json:"topup_usd,omitempty"`
@@ -61,6 +71,11 @@ type Session struct {
 	// TopUpUSD is extra session allowance granted while this session is
 	// active. It is layered on top of the limit passed at startup.
 	TopUpUSD float64 `json:"topup_usd,omitempty"`
+	// Receipt metadata for the active session.
+	EstimatedSavedUSD float64            `json:"estimated_saved_usd,omitempty"`
+	LoopTrips         int                `json:"loop_trips,omitempty"`
+	ModelCosts        map[string]float64 `json:"model_costs,omitempty"`
+	ToolLoops         map[string]int     `json:"tool_loops,omitempty"`
 }
 
 type fileState struct {
@@ -82,13 +97,50 @@ type Snapshot struct {
 	Date                string
 	DailySpendUSD       float64
 	DailyTopUpUSD       float64
+	DailyLoopTrips      int
+	DailyModelCosts     map[string]float64
+	DailyToolLoops      map[string]int
 	SecretRedacted      map[string]int
 	SecretBlocked       map[string]int
+	ShadowBlocked       map[string]int
 	BudgetTrips         int
+	ShadowTrips         int
+	EstimatedSavedUSD   float64
 	ActiveSessions      []Session
 	LastSessionSpendUSD float64
 	LastSessionEndedAt  string
 	StatePath           string
+}
+
+// Delta is one in-memory accounting batch merged into state.json under the
+// advisory lock. Money uses integer micro-USD to avoid hot-path float drift.
+type Delta struct {
+	Day            string
+	SpendMicros    int64
+	SavedMicros    int64
+	BudgetTrips    int
+	LoopTrips      int
+	ShadowTrips    int
+	SecretRedacted map[string]int
+	SecretBlocked  map[string]int
+	ShadowBlocked  map[string]int
+	ModelMicros    map[string]int64
+	ToolLoops      map[string]int
+
+	SessionID          string
+	SessionSpendMicros int64
+	SessionSavedMicros int64
+	SessionLoopTrips   int
+	SessionModelMicros map[string]int64
+	SessionToolLoops   map[string]int
+}
+
+// MergeResult returns the post-merge persisted totals.
+type MergeResult struct {
+	DailySpendUSD   float64
+	DailyTopUpUSD   float64
+	SessionSpendUSD float64
+	SessionTopUpUSD float64
 }
 
 // TopUpResult describes a hot budget top-up. AmountUSD is the requested
@@ -280,6 +332,95 @@ func (s *Store) RecordSecrets(findings []SecretFinding, blocked bool) error {
 	})
 }
 
+// RecordShadowSecrets adds sanitized counts for requests that shadow mode
+// allowed through even though active protection would have blocked them.
+func (s *Store) RecordShadowSecrets(findings []SecretFinding) error {
+	if len(findings) == 0 {
+		return nil
+	}
+	return s.update(func(st *fileState, now time.Time) error {
+		day := dayFor(st, now)
+		if day.ShadowBlocked == nil {
+			day.ShadowBlocked = make(map[string]int)
+		}
+		for _, finding := range findings {
+			if finding.Type == "" || finding.Count <= 0 {
+				continue
+			}
+			day.ShadowBlocked[finding.Type] += finding.Count
+		}
+		return nil
+	})
+}
+
+// RecordShadowTrip increments the hypothetical trip count.
+func (s *Store) RecordShadowTrip() error {
+	return s.update(func(st *fileState, now time.Time) error {
+		dayFor(st, now).ShadowTrips++
+		return nil
+	})
+}
+
+// RecordShadowSavings persists an estimated amount that active protection
+// would have saved. It is called once when a shadow session ends.
+func (s *Store) RecordShadowSavings(amountUSD float64) error {
+	if amountUSD <= 0 || math.IsNaN(amountUSD) || math.IsInf(amountUSD, 0) {
+		return nil
+	}
+	return s.update(func(st *fileState, now time.Time) error {
+		dayFor(st, now).EstimatedSavedUSD += amountUSD
+		return nil
+	})
+}
+
+// RecordLoopTrip persists loop metadata and a conservative estimated saving.
+// It is the direct-write fallback when the in-memory ledger is unavailable.
+func (s *Store) RecordLoopTrip(tool string, savedUSD float64) error {
+	if savedUSD < 0 || math.IsNaN(savedUSD) || math.IsInf(savedUSD, 0) {
+		savedUSD = 0
+	}
+	return s.update(func(st *fileState, now time.Time) error {
+		day := dayFor(st, now)
+		day.LoopTrips++
+		day.EstimatedSavedUSD += savedUSD
+		if tool != "" {
+			if day.ToolLoops == nil {
+				day.ToolLoops = make(map[string]int)
+			}
+			day.ToolLoops[tool]++
+		}
+		if session := st.Sessions[s.id]; session != nil {
+			session.LoopTrips++
+			session.EstimatedSavedUSD += savedUSD
+			if tool != "" {
+				if session.ToolLoops == nil {
+					session.ToolLoops = make(map[string]int)
+				}
+				session.ToolLoops[tool]++
+			}
+			session.UpdatedAt = now.Format(time.RFC3339)
+		}
+		return nil
+	})
+}
+
+// RecordSaved persists a conservative avoided-spend estimate, such as a
+// pre-flight request stopped before egress.
+func (s *Store) RecordSaved(savedUSD float64) error {
+	if savedUSD <= 0 || math.IsNaN(savedUSD) || math.IsInf(savedUSD, 0) {
+		return nil
+	}
+	return s.update(func(st *fileState, now time.Time) error {
+		day := dayFor(st, now)
+		day.EstimatedSavedUSD += savedUSD
+		if session := st.Sessions[s.id]; session != nil {
+			session.EstimatedSavedUSD += savedUSD
+			session.UpdatedAt = now.Format(time.RFC3339)
+		}
+		return nil
+	})
+}
+
 // RecordBudgetTrip increments today's hard-stop count.
 func (s *Store) RecordBudgetTrip() error {
 	return s.update(func(st *fileState, now time.Time) error {
@@ -316,17 +457,138 @@ func (s *Store) TopUp(amountUSD float64) (TopUpResult, error) {
 // records report zero. The tracker polls this so a running proxy picks up a
 // top-up on its next request without a restart.
 func (s *Store) TopUps() (sessionUSD, dailyUSD float64, err error) {
-	st, err := s.load()
-	if err != nil {
-		return 0, 0, err
+	_, sessionUSD, dailyUSD, err = s.ReadState(s.now())
+	return sessionUSD, dailyUSD, err
+}
+
+// ReadState returns today's snapshot and this session's/day's top-ups under
+// the advisory lock. The ledger uses it to initialize and refresh without
+// racing a flush or an external `kfuse topup`.
+func (s *Store) ReadState(now time.Time) (Snapshot, float64, float64, error) {
+	s.pathMu.Lock()
+	defer s.pathMu.Unlock()
+
+	var snapshot Snapshot
+	var sessionTopUp, dailyTopUp float64
+	err := s.withFileLock(func() error {
+		st, err := s.load()
+		if err != nil {
+			return err
+		}
+		snapshot = snapshotFrom(st, s.path, now)
+		if day := st.Days[now.Format(dateLayout)]; day != nil {
+			dailyTopUp = day.TopUpUSD
+		}
+		if session := st.Sessions[s.id]; session != nil {
+			sessionTopUp = session.TopUpUSD
+		}
+		return nil
+	})
+	return snapshot, sessionTopUp, dailyTopUp, err
+}
+
+// MergeDelta adds one in-memory accounting batch to state.json under the same
+// advisory lock and atomic rename as direct writes. A concurrent top-up or
+// another process's spend is preserved because only deltas are added.
+func (s *Store) MergeDelta(d Delta, now time.Time) (MergeResult, error) {
+	s.pathMu.Lock()
+	defer s.pathMu.Unlock()
+
+	var result MergeResult
+	err := s.withFileLock(func() error {
+		st, err := s.load()
+		if err != nil {
+			return err
+		}
+		prune(st, now)
+		key := d.Day
+		if key == "" {
+			key = now.Format(dateLayout)
+		}
+		day := dayByKey(st, key)
+		day.SpendUSD += MicrosToUSD(d.SpendMicros)
+		day.EstimatedSavedUSD += MicrosToUSD(d.SavedMicros)
+		day.BudgetTrips += d.BudgetTrips
+		day.LoopTrips += d.LoopTrips
+		day.ShadowTrips += d.ShadowTrips
+		mergeCounts(&day.SecretRedacted, d.SecretRedacted)
+		mergeCounts(&day.SecretBlocked, d.SecretBlocked)
+		mergeCounts(&day.ShadowBlocked, d.ShadowBlocked)
+		mergeMicros(&day.ModelCosts, d.ModelMicros)
+		mergeInts(&day.ToolLoops, d.ToolLoops)
+		result.DailySpendUSD = day.SpendUSD
+		result.DailyTopUpUSD = day.TopUpUSD
+
+		if d.SessionID != "" {
+			stamp := now.Format(time.RFC3339)
+			session, ok := st.Sessions[d.SessionID]
+			if !ok {
+				session = &Session{ID: d.SessionID, StartedAt: stamp, LimitUSD: s.limit}
+				st.Sessions[d.SessionID] = session
+			}
+			session.SpendUSD += MicrosToUSD(d.SessionSpendMicros)
+			session.EstimatedSavedUSD += MicrosToUSD(d.SessionSavedMicros)
+			session.LoopTrips += d.SessionLoopTrips
+			mergeMicros(&session.ModelCosts, d.SessionModelMicros)
+			mergeInts(&session.ToolLoops, d.SessionToolLoops)
+			session.UpdatedAt = stamp
+			result.SessionSpendUSD = session.SpendUSD
+			result.SessionTopUpUSD = session.TopUpUSD
+		}
+		return saveFile(s.path, st, now)
+	})
+	return result, err
+}
+
+// USDToMicros converts USD to integer micro-dollars with rounding.
+func USDToMicros(value float64) int64 {
+	return int64(math.Round(value * 1_000_000))
+}
+
+// MicrosToUSD converts integer micro-dollars back to USD.
+func MicrosToUSD(micros int64) float64 {
+	return float64(micros) / 1_000_000
+}
+
+func dayByKey(st *fileState, key string) *Day {
+	day := st.Days[key]
+	if day == nil {
+		day = &Day{}
+		st.Days[key] = day
 	}
-	if day := st.Days[s.now().Format(dateLayout)]; day != nil {
-		dailyUSD = day.TopUpUSD
+	return day
+}
+
+func mergeCounts(target *map[string]int, source map[string]int) {
+	if len(source) == 0 {
+		return
 	}
-	if session := st.Sessions[s.id]; session != nil {
-		sessionUSD = session.TopUpUSD
+	if *target == nil {
+		*target = make(map[string]int)
 	}
-	return sessionUSD, dailyUSD, nil
+	for key, value := range source {
+		if key != "" && value > 0 {
+			(*target)[key] += value
+		}
+	}
+}
+
+func mergeInts(target *map[string]int, source map[string]int) {
+	mergeCounts(target, source)
+}
+
+func mergeMicros(target *map[string]float64, source map[string]int64) {
+	if len(source) == 0 {
+		return
+	}
+	if *target == nil {
+		*target = make(map[string]float64)
+	}
+	for key, micros := range source {
+		if key != "" && micros > 0 {
+			(*target)[key] += MicrosToUSD(micros)
+		}
+	}
 }
 
 // EndSession removes the active session and records its final spend.
@@ -359,6 +621,10 @@ func LoadAt(path string, now time.Time) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	return snapshotFrom(st, path, now), nil
+}
+
+func snapshotFrom(st *fileState, path string, now time.Time) Snapshot {
 	today := now.Format(dateLayout)
 	snapshot := Snapshot{
 		Date:      today,
@@ -367,19 +633,39 @@ func LoadAt(path string, now time.Time) (Snapshot, error) {
 	if day := st.Days[today]; day != nil {
 		snapshot.DailySpendUSD = day.SpendUSD
 		snapshot.DailyTopUpUSD = day.TopUpUSD
+		snapshot.DailyLoopTrips = day.LoopTrips
+		snapshot.DailyModelCosts = cloneCosts(day.ModelCosts)
+		snapshot.DailyToolLoops = cloneCounts(day.ToolLoops)
 		snapshot.SecretRedacted = cloneCounts(day.SecretRedacted)
 		snapshot.SecretBlocked = cloneCounts(day.SecretBlocked)
+		snapshot.ShadowBlocked = cloneCounts(day.ShadowBlocked)
 		snapshot.BudgetTrips = day.BudgetTrips
+		snapshot.ShadowTrips = day.ShadowTrips
+		snapshot.EstimatedSavedUSD = day.EstimatedSavedUSD
 		snapshot.LastSessionSpendUSD = day.LastSessionSpendUSD
 		snapshot.LastSessionEndedAt = day.LastSessionEndedAt
 	}
 	for _, session := range st.Sessions {
-		snapshot.ActiveSessions = append(snapshot.ActiveSessions, *session)
+		clone := *session
+		clone.ModelCosts = cloneCosts(session.ModelCosts)
+		clone.ToolLoops = cloneCounts(session.ToolLoops)
+		snapshot.ActiveSessions = append(snapshot.ActiveSessions, clone)
 	}
 	sort.Slice(snapshot.ActiveSessions, func(i, j int) bool {
 		return snapshot.ActiveSessions[i].StartedAt < snapshot.ActiveSessions[j].StartedAt
 	})
-	return snapshot, nil
+	return snapshot
+}
+
+func cloneCosts(source map[string]float64) map[string]float64 {
+	if len(source) == 0 {
+		return nil
+	}
+	out := make(map[string]float64, len(source))
+	for key, value := range source {
+		out[key] = value
+	}
+	return out
 }
 
 func cloneCounts(source map[string]int) map[string]int {

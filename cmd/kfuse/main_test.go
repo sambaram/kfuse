@@ -22,6 +22,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"serve", "--help"}, "kfuse serve"},
 		{[]string{"init", "--help"}, "kfuse init"},
 		{[]string{"topup", "--help"}, "kfuse topup"},
+		{[]string{"receipt", "--help"}, "kfuse receipt"},
 		{[]string{"status", "--help"}, "kfuse status"},
 		{[]string{"watch", "--help"}, "kfuse watch"},
 		{[]string{"audit", "--help"}, "kfuse audit"},
@@ -104,8 +105,11 @@ func TestServeRejectsInvalidOptions(t *testing.T) {
 		{"serve", "--daily-budget", "-1"},
 		{"serve", "--daily-budget", "NaN"},
 		{"serve", "--mode", "allow"},
+		{"serve", "--downgrade-at", "-0.1"},
+		{"serve", "--downgrade-at", "1.1"},
 		{"serve", "extra"},
 		{"run", "--daily-budget", "-1", "--", "does-not-matter"},
+		{"run", "--downgrade-at", "2", "--", "does-not-matter"},
 	}
 	for _, args := range tests {
 		var stdout, stderr bytes.Buffer

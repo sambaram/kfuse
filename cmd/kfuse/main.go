@@ -23,10 +23,11 @@ var version = "0.1.7"
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
 Usage:
-  kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block] -- <command> [args...]
-  kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block]
+  kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] -- <command> [args...]
+  kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false]
   kfuse topup <usd_amount>
+  kfuse receipt
   kfuse status
   kfuse watch
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
@@ -39,6 +40,7 @@ Examples:
   kfuse init --shell
   kfuse serve --port 8787 --daily-budget 10.00
   kfuse topup 2.00
+  kfuse receipt
   kfuse status
   kfuse watch
   kfuse audit --since 2026-12-01 --summary
@@ -59,6 +61,8 @@ Optional config (~/.kfuse/config.yaml):
   budget: 2.00
   daily_budget: 0.00               # 0 disables the persistent daily cap
   mode: redact
+  downgrade_at: 0.00               # 0-1 ratio; 0 disables auto-downgrade
+  fallback_model: ""               # cheaper model used after the threshold
   port: 8787
   auto_update_pricing: true        # background refresh every 12h; false=offline
   loop_threshold: 3                # identical payloads before a loop hard stop
@@ -84,7 +88,7 @@ Local state and audit:
 `
 
 const runUsage = `Usage:
-  kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block] -- <command> [args...]
+  kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] [--no-receipt] -- <command> [args...]
 
 Flags:
   --budget USD        hard session spend limit (config default: 2.00)
@@ -92,12 +96,18 @@ Flags:
                       (0 disables; config default: 0)
   --mode redact       replace secrets and allow the request (default)
   --mode block        refuse requests containing secrets with HTTP 403
+  --mode shadow       passive dry-run; never blocks or rewrites requests
+  --shadow            shorthand for --mode shadow
+  --downgrade-at N    switch models at a 0.0-1.0 budget ratio (0 disables)
+  --fallback-model M  cheaper model used after the downgrade threshold
+  --receipt           force the end-of-session ASCII receipt
+  --no-receipt        suppress the end-of-session ASCII receipt
 
 Everything after -- is executed as the child agent command.
 `
 
 const serveUsage = `Usage:
-  kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block]
+  kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
 
 Starts the loopback proxy for IDE extensions such as Cline, Roo Code, and
 Cursor. Point their custom base URL at:
@@ -115,6 +125,10 @@ Flags:
                       (0 disables; config default: 0)
   --mode redact       replace secrets and allow the request (default)
   --mode block        refuse requests containing secrets with HTTP 403
+  --mode shadow       passive dry-run; never blocks or rewrites requests
+  --shadow            shorthand for --mode shadow
+  --downgrade-at N    switch models at a 0.0-1.0 budget ratio (0 disables)
+  --fallback-model M  cheaper model used after the downgrade threshold
 
 Press Ctrl+C to stop and print the session summary.
 `
@@ -144,6 +158,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return initCommand(args[1:], stdout, stderr)
 	case "topup":
 		return topupCommand(args[1:], stdout, stderr)
+	case "receipt":
+		return receiptCommand(args[1:], stdout, stderr)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
 	case "watch":
@@ -184,7 +200,12 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	budget := fs.Float64("budget", cfg.BudgetUSD, "hard session spend limit in USD")
 	dailyBudget := fs.Float64("daily-budget", cfg.DailyBudgetUSD, "hard daily spend limit in USD; 0 disables")
-	modeText := fs.String("mode", cfg.Mode, "secret handling mode: redact or block")
+	modeText := fs.String("mode", cfg.Mode, "secret handling mode: redact, block, or shadow")
+	shadow := fs.Bool("shadow", cfg.Mode == "shadow", "passive dry-run; never block or rewrite")
+	downgradeAt := fs.Float64("downgrade-at", cfg.DowngradeAt, "budget ratio for automatic model downgrade; 0 disables")
+	fallbackModel := fs.String("fallback-model", cfg.FallbackModel, "fallback model after the downgrade threshold")
+	forceReceipt := fs.Bool("receipt", false, "force the end-of-session receipt")
+	noReceipt := fs.Bool("no-receipt", false, "suppress the end-of-session receipt")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -200,10 +221,17 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kfuse: --daily-budget must be a non-negative finite USD amount (0 disables)")
 		return 2
 	}
-	mode, err := scanner.ParseMode(*modeText)
-	if err != nil {
-		fmt.Fprintf(stderr, "kfuse: --%v\n", err)
+	if *downgradeAt < 0 || *downgradeAt > 1 || math.IsNaN(*downgradeAt) || math.IsInf(*downgradeAt, 0) {
+		fmt.Fprintln(stderr, "kfuse: --downgrade-at must be a ratio between 0 and 1")
 		return 2
+	}
+	mode := scanner.ModeShadow
+	if !*shadow {
+		mode, err = scanner.ParseMode(*modeText)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: --%v\n", err)
+			return 2
+		}
 	}
 	command := fs.Args()
 	if len(command) == 0 {
@@ -217,6 +245,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		DailyBudgetUSD:     *dailyBudget,
 		Mode:               mode,
 		Command:            command,
+		Receipt:            (cfg.Receipt || *forceReceipt) && !*noReceipt,
 		Stdin:              os.Stdin,
 		Stdout:             stdout,
 		Stderr:             stderr,
@@ -228,6 +257,8 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		GrokUpstream:       cfg.GrokUpstream,
 		CustomUpstreams:    cfg.CustomUpstreams,
 		Allowlist:          cfg.Allowlist,
+		DowngradeAt:        *downgradeAt,
+		FallbackModel:      *fallbackModel,
 		ModelPricing:       budgetPricingOverrides(cfg.ModelPricing),
 		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
@@ -288,7 +319,10 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	port := fs.Int("port", cfg.Port, "loopback port to listen on")
 	budget := fs.Float64("budget", cfg.BudgetUSD, "hard session spend limit in USD")
 	dailyBudget := fs.Float64("daily-budget", cfg.DailyBudgetUSD, "hard daily spend limit in USD; 0 disables")
-	modeText := fs.String("mode", cfg.Mode, "secret handling mode: redact or block")
+	modeText := fs.String("mode", cfg.Mode, "secret handling mode: redact, block, or shadow")
+	shadow := fs.Bool("shadow", cfg.Mode == "shadow", "passive dry-run; never block or rewrite")
+	downgradeAt := fs.Float64("downgrade-at", cfg.DowngradeAt, "budget ratio for automatic model downgrade; 0 disables")
+	fallbackModel := fs.String("fallback-model", cfg.FallbackModel, "fallback model after the downgrade threshold")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -308,10 +342,17 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kfuse: --daily-budget must be a non-negative finite USD amount (0 disables)")
 		return 2
 	}
-	mode, err := scanner.ParseMode(*modeText)
-	if err != nil {
-		fmt.Fprintf(stderr, "kfuse: --%v\n", err)
+	if *downgradeAt < 0 || *downgradeAt > 1 || math.IsNaN(*downgradeAt) || math.IsInf(*downgradeAt, 0) {
+		fmt.Fprintln(stderr, "kfuse: --downgrade-at must be a ratio between 0 and 1")
 		return 2
+	}
+	mode := scanner.ModeShadow
+	if !*shadow {
+		mode, err = scanner.ParseMode(*modeText)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: --%v\n", err)
+			return 2
+		}
 	}
 	if *port < 1 || *port > 65535 {
 		fmt.Fprintln(stderr, "kfuse: --port must be between 1 and 65535")
@@ -334,6 +375,8 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		GrokUpstream:       cfg.GrokUpstream,
 		CustomUpstreams:    cfg.CustomUpstreams,
 		Allowlist:          cfg.Allowlist,
+		DowngradeAt:        *downgradeAt,
+		FallbackModel:      *fallbackModel,
 		ModelPricing:       budgetPricingOverrides(cfg.ModelPricing),
 		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,

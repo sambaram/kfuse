@@ -113,6 +113,15 @@ func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time
 				typ, snapshot.SecretRedacted[typ], snapshot.SecretBlocked[typ])
 		}
 	}
+	shadowTypes := secretTypes(snapshot.ShadowBlocked, nil)
+	shadowCount := 0
+	for _, typ := range shadowTypes {
+		shadowCount += snapshot.ShadowBlocked[typ]
+	}
+	if snapshot.ShadowTrips > 0 || shadowCount > 0 {
+		fmt.Fprintf(w, "  SHADOW      : would block %d secret leak(s), would trip %d time(s), estimated savings $%.6f\n",
+			shadowCount, snapshot.ShadowTrips, snapshot.EstimatedSavedUSD)
+	}
 	fmt.Fprintf(w, "  budget trips: %d\n", snapshot.BudgetTrips)
 	fmt.Fprintf(w, "  state file  : %s\n", snapshot.StatePath)
 	return 0

@@ -23,6 +23,7 @@ type Mode string
 const (
 	ModeRedact Mode = "redact"
 	ModeBlock  Mode = "block"
+	ModeShadow Mode = "shadow"
 )
 
 // ParseMode validates a CLI/config mode.
@@ -32,8 +33,10 @@ func ParseMode(s string) (Mode, error) {
 		return ModeRedact, nil
 	case string(ModeBlock):
 		return ModeBlock, nil
+	case string(ModeShadow):
+		return ModeShadow, nil
 	default:
-		return "", fmt.Errorf("mode must be redact or block")
+		return "", fmt.Errorf("mode must be redact, block, or shadow")
 	}
 }
 
@@ -48,10 +51,11 @@ type Finding struct {
 // snapshot that produced this result, so a concurrent remote-policy update
 // cannot make the caller forward an unredacted body after a block decision.
 type Result struct {
-	Body     []byte
-	Findings []Finding
-	Modified bool
-	Mode     Mode
+	Body       []byte
+	Findings   []Finding
+	Modified   bool
+	ForceBlock bool
+	Mode       Mode
 }
 
 var findingOrder = []string{
@@ -76,6 +80,8 @@ const (
 type RuleSpec struct {
 	Type    string
 	Pattern string
+	// Severity may be left empty to follow the scanner's current mode.
+	Severity Mode
 }
 
 // PolicyOverride is the in-memory policy applied by an enterprise control
@@ -136,7 +142,7 @@ func New(mode Mode, warn io.Writer) (*Scanner, error) {
 // with "re:", in which case it is a regular expression. Invalid or empty
 // entries fail closed.
 func NewWithOptions(opts Options) (*Scanner, error) {
-	if opts.Mode != ModeRedact && opts.Mode != ModeBlock {
+	if opts.Mode != ModeRedact && opts.Mode != ModeBlock && opts.Mode != ModeShadow {
 		return nil, fmt.Errorf("unknown scanner mode %q", opts.Mode)
 	}
 	if opts.Warn == nil {
@@ -171,10 +177,12 @@ func NewWithOptions(opts Options) (*Scanner, error) {
 func (s *Scanner) SetPolicyOverride(override PolicyOverride) error {
 	mode := s.baseMode
 	if override.Mode != "" {
-		if override.Mode != ModeRedact && override.Mode != ModeBlock {
+		if override.Mode != ModeRedact && override.Mode != ModeBlock && override.Mode != ModeShadow {
 			return fmt.Errorf("unknown scanner mode %q", override.Mode)
 		}
-		mode = override.Mode
+		if s.baseMode != ModeShadow {
+			mode = override.Mode
+		}
 	}
 
 	entries := append([]string(nil), s.baseAllow...)
@@ -194,11 +202,14 @@ func (s *Scanner) SetPolicyOverride(override PolicyOverride) error {
 		if pattern == "" {
 			return fmt.Errorf("org secret pattern %q is empty", typ)
 		}
+		if spec.Severity != "" && spec.Severity != ModeRedact && spec.Severity != ModeBlock {
+			return fmt.Errorf("org secret pattern %q severity must be redact or block", typ)
+		}
 		re, err := regexp.Compile(pattern)
 		if err != nil {
 			return fmt.Errorf("org secret pattern %q is not a valid regular expression", typ)
 		}
-		extra = append(extra, Rule{Type: typ, Pattern: re})
+		extra = append(extra, Rule{Type: typ, Pattern: re, Severity: spec.Severity})
 	}
 	rules := mergeRules(s.baseRules, extra)
 
@@ -282,12 +293,13 @@ func (s *Scanner) ScanJSON(body []byte) (Result, error) {
 
 	counts := make(map[string]int)
 	redactedDocument := s.walk(policy, document, counts)
+	forceBlock := consumeForceBlock(counts)
 	findings := orderedFindings(counts)
 	if len(findings) == 0 {
 		return Result{Body: body, Mode: policy.mode}, nil
 	}
 
-	result := Result{Body: body, Findings: findings, Mode: policy.mode}
+	result := Result{Body: body, Findings: findings, ForceBlock: forceBlock, Mode: policy.mode}
 	if policy.mode == ModeRedact {
 		var buf bytes.Buffer
 		encoder := json.NewEncoder(&buf)
@@ -336,8 +348,9 @@ func (s *Scanner) walk(policy scanPolicy, value any, counts map[string]int) any 
 
 func (s *Scanner) scanRawText(policy scanPolicy, body []byte) Result {
 	redacted, counts := s.redactValue(policy, string(body))
+	forceBlock := consumeForceBlock(counts)
 	findings := orderedFindings(counts)
-	result := Result{Body: body, Findings: findings, Mode: policy.mode}
+	result := Result{Body: body, Findings: findings, ForceBlock: forceBlock, Mode: policy.mode}
 	if policy.mode == ModeRedact && len(findings) > 0 {
 		result.Body = []byte(redacted)
 		result.Modified = true
@@ -360,7 +373,7 @@ func (s *Scanner) redactValueWithCountsDepth(policy scanPolicy, value string, co
 	value, encodedCount := s.redactBase64WithCounts(policy, value, counts, 0)
 	value, plainCount := s.redactPlainValueWithCounts(policy, value, counts)
 	escapedInput := value
-	if policy.mode == ModeBlock && plainCount > 0 {
+	if policy.mode != ModeRedact && plainCount > 0 {
 		// Block mode intentionally leaves the source untouched. Mask
 		// already-counted plain matches for the recursive pass so the same
 		// occurrence is not counted again after unescaping.
@@ -431,6 +444,7 @@ func (s *Scanner) redactBase64WithCounts(policy scanPolicy, value string, counts
 			decodedText = nested
 		}
 		_, plainCount := s.redactPlainValueWithCounts(policy, decodedText, nestedCounts)
+		forceBlock := consumeForceBlock(nestedCounts)
 		findings := orderedFindings(nestedCounts)
 		if plainCount == 0 && len(findings) == 0 {
 			continue
@@ -445,6 +459,9 @@ func (s *Scanner) redactBase64WithCounts(policy scanPolicy, value string, counts
 		out.WriteByte(']')
 		last = end
 		counts[findings[0].Type]++
+		if forceBlock {
+			counts[forceBlockFindingKey]++
+		}
 		total++
 	}
 	if total == 0 {
@@ -510,6 +527,9 @@ func (s *Scanner) applyRule(policy scanPolicy, value string, rule Rule, counts m
 				continue
 			}
 		}
+		if rule.Severity == ModeBlock && policy.mode != ModeShadow {
+			counts[forceBlockFindingKey]++
+		}
 
 		out.WriteString(value[last:start])
 		out.WriteString(redactionPrefix)
@@ -535,8 +555,9 @@ func (s *Scanner) scanRawBytes(policy scanPolicy, body []byte) Result {
 	}
 	redacted, _ = s.applyRuleBytes(policy, redacted, QueryAssignmentRule, counts)
 	redacted, _ = s.applyRuleBytes(policy, redacted, EnvAssignmentRule, counts)
+	forceBlock := consumeForceBlock(counts)
 	findings := orderedFindings(counts)
-	result := Result{Body: body, Findings: findings, Mode: policy.mode}
+	result := Result{Body: body, Findings: findings, ForceBlock: forceBlock, Mode: policy.mode}
 	if len(findings) > 0 && policy.mode == ModeRedact {
 		result.Body = redacted
 		result.Modified = !bytes.Equal(body, redacted)
@@ -578,6 +599,9 @@ func (s *Scanner) applyRuleBytes(policy scanPolicy, value []byte, rule Rule, cou
 			if rule.Type != TypeEnvValue && ShannonEntropy(secret) < rule.MinEntropy {
 				continue
 			}
+		}
+		if rule.Severity == ModeBlock && policy.mode != ModeShadow {
+			counts[forceBlockFindingKey]++
 		}
 		out.Write(value[last:start])
 		out.WriteString(redactionPrefix)
@@ -727,7 +751,9 @@ func (s *Scanner) emit(mode Mode, findings []Finding) {
 	for _, finding := range findings {
 		fmt.Fprintf(&b, "  - %s x%d\n", finding.Type, finding.Count)
 	}
-	if mode == ModeBlock {
+	if mode == ModeShadow {
+		b.WriteString("  action: SHADOW - request stayed unchanged; protection would have blocked\n")
+	} else if mode == ModeBlock {
 		b.WriteString("  action: BLOCKED - request was not sent upstream\n")
 	} else {
 		b.WriteString("  action: REDACTED - request allowed; secret stayed local\n")

@@ -49,6 +49,23 @@ func TestEnvWithOverridesPreservesAndReplaces(t *testing.T) {
 	}
 }
 
+func TestPrintSummaryShowsShadowDryRunSavings(t *testing.T) {
+	var out bytes.Buffer
+	printSummary(&out, Summary{
+		BudgetUSD:        2,
+		ShadowWouldBlock: 3,
+		ShadowWouldTrip:  2,
+		ShadowSavedUSD:   0.75,
+	})
+	text := out.String()
+	if !strings.Contains(text, "SHADOW DRY-RUN") ||
+		!strings.Contains(text, "would block 3 secret leak(s)") ||
+		!strings.Contains(text, "would trip 2 time(s)") ||
+		!strings.Contains(text, "estimated savings $0.750000") {
+		t.Fatalf("shadow summary missing:\n%s", text)
+	}
+}
+
 func TestRunnerInjectsEnvironmentAndPrintsSummary(t *testing.T) {
 	if os.Getenv("GO_WANT_KFUSE_HELPER") == "1" {
 		fmt.Println("ANTHROPIC=" + os.Getenv("ANTHROPIC_BASE_URL"))

@@ -43,6 +43,7 @@ type Snapshot struct {
 	LimitUSD      float64
 	SpentUSD      float64
 	Tripped       bool
+	WouldTrip     bool
 	ChargedEvents int64
 	// DailyLimitUSD is zero when the daily cap is disabled.
 	DailyLimitUSD float64
@@ -55,6 +56,9 @@ type Snapshot struct {
 	LastProvider Provider
 	LastModel    string
 	LastCostUSD  float64
+	// ShadowSavedUSD is the spend incurred after passive protection would
+	// have stopped or blocked the request. It is zero outside shadow mode.
+	ShadowSavedUSD float64
 }
 
 // SoftWarningRatio is the fraction of a configured limit that emits one
@@ -95,6 +99,19 @@ type TopUpMeter interface {
 	TopUps() (sessionUSD, dailyUSD float64, err error)
 }
 
+// TopUpRefresher is an optional TopUpMeter capability. The tracker calls it
+// when the breaker is tripped so a synchronous `kfuse topup` is visible
+// immediately without polling the state file on every request.
+type TopUpRefresher interface {
+	RefreshTopUps() error
+}
+
+// ChargeObserver is an optional DailyMeter capability used by the in-memory
+// ledger to attribute completed charges to sanitized model labels.
+type ChargeObserver interface {
+	ObserveCharge(provider Provider, model string, costUSD float64)
+}
+
 // Tracker is a concurrency-safe cumulative USD counter and circuit breaker.
 type Tracker struct {
 	mu             sync.Mutex
@@ -105,6 +122,9 @@ type Tracker struct {
 	chargedEvents  int64
 	dailyMeter     DailyMeter
 	topUpMeter     TopUpMeter
+	shadow         bool
+	shadowSavings  bool
+	shadowSavedUSD float64
 	dailyLimitUSD  float64
 	tripReason     string
 	lastProvider   Provider
@@ -333,6 +353,37 @@ func (t *Tracker) SetTopUpMeter(meter TopUpMeter) {
 	t.mu.Unlock()
 }
 
+// SetShadow enables passive accounting. The tracker still records spend and
+// hypothetical trips, but Tripped and charge/parse return values remain false
+// so streams and requests continue.
+func (t *Tracker) SetShadow(enabled bool) {
+	t.mu.Lock()
+	t.shadow = enabled
+	t.mu.Unlock()
+}
+
+// StartShadowSavings marks the current request for saved-spend accounting.
+// The flag is consumed by its next charge unless a budget trip keeps shadow
+// savings active for all subsequent requests.
+func (t *Tracker) StartShadowSavings() {
+	t.mu.Lock()
+	t.shadowSavings = true
+	t.mu.Unlock()
+}
+
+// WouldTrip reports a hypothetical trip even in shadow mode.
+func (t *Tracker) WouldTrip() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.tripped
+}
+
+func (t *Tracker) shadowMode() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.shadow
+}
+
 // effectiveLimits layers persisted top-ups over the configured ceilings. A
 // top-up read failure leaves the configured limits in place so unreadable
 // state cannot grant extra allowance. Daily top-ups apply only while a daily
@@ -375,16 +426,26 @@ func (t *Tracker) AllowRequest() bool {
 	tripped := t.tripped
 	spent := t.spentUSD
 	meter := t.dailyMeter
+	shadow := t.shadow
+	refresher, _ := t.topUpMeter.(TopUpRefresher)
 	t.mu.Unlock()
+
+	if tripped && sessionTopUp <= 0 && dailyTopUp <= 0 && refresher != nil {
+		// A synchronous top-up should re-open the breaker on the very next
+		// request, not after the ledger's periodic refresh.
+		if err := refresher.RefreshTopUps(); err == nil {
+			sessionLimit, dailyLimit, sessionTopUp, dailyTopUp = t.effectiveLimits()
+		}
+	}
 
 	if tripped {
 		// Without a top-up, a trip is terminal for this process, matching the
 		// pre-flight and daily-state fail-closed behavior.
 		if sessionTopUp <= 0 && dailyTopUp <= 0 {
-			return false
+			return shadow
 		}
 		if spent+1e-12 >= sessionLimit {
-			return false
+			return shadow
 		}
 		checkDaily := meter != nil && dailyLimit > 0
 		dailySpent := 0.0
@@ -393,15 +454,15 @@ func (t *Tracker) AllowRequest() bool {
 			dailySpent, err = meter.DailySpent()
 			if err != nil {
 				t.trip("state_error")
-				return false
+				return shadow
 			}
 			t.observeDailySpend(dailySpent, dailyLimit)
 			if dailySpent+1e-12 >= dailyLimit {
 				t.trip("daily_budget")
-				return false
+				return shadow
 			}
 		}
-		return t.clearTrip(sessionLimit, dailyLimit, dailySpent, checkDaily)
+		return t.clearTrip(sessionLimit, dailyLimit, dailySpent, checkDaily) || shadow
 	}
 
 	if meter == nil || dailyLimit <= 0 {
@@ -410,12 +471,12 @@ func (t *Tracker) AllowRequest() bool {
 	spent, err := meter.DailySpent()
 	if err != nil {
 		t.trip("state_error")
-		return false
+		return shadow
 	}
 	t.observeDailySpend(spent, dailyLimit)
 	if spent+1e-12 >= dailyLimit {
 		t.trip("daily_budget")
-		return false
+		return shadow
 	}
 	return true
 }
@@ -453,16 +514,15 @@ func (t *Tracker) clearTrip(sessionLimit, dailyLimit, dailySpent float64, checkD
 func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens int64) (float64, bool) {
 	// A hot top-up can re-open a tripped breaker; let admission decide before
 	// estimating the next request.
-	if t.Tripped() && !t.AllowRequest() {
+	if t.WouldTrip() && !t.AllowRequest() {
 		return 0, false
 	}
 	if inputTokens <= 0 {
-		return 0, !t.Tripped()
+		return 0, !t.WouldTrip() || t.shadowMode()
 	}
-	price, _ := t.priceFor(provider, model)
-	cost := float64(inputTokens) * price.Input / tokensPerMillion
-	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
-		return 0, !t.Tripped()
+	cost := t.EstimateInputUSD(provider, model, inputTokens)
+	if cost <= 0 {
+		return 0, !t.WouldTrip() || t.shadowMode()
 	}
 
 	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
@@ -470,6 +530,9 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 	t.mu.Lock()
 	if t.tripped {
 		t.mu.Unlock()
+		if t.shadowMode() {
+			return 0, true
+		}
 		return 0, false
 	}
 	projected := t.spentUSD + t.reservedUSD + cost
@@ -479,6 +542,9 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 			t.tripReason = "session_budget"
 		}
 		t.mu.Unlock()
+		if t.shadowMode() {
+			return 0, true
+		}
 		return 0, false
 	}
 	meter := t.dailyMeter
@@ -488,29 +554,52 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 		spent, err := meter.DailySpent()
 		if err != nil {
 			t.trip("state_error")
-			return 0, false
+			return 0, t.shadowMode()
 		}
 		t.observeDailySpend(spent, dailyLimit)
 		if spent+cost > dailyLimit+1e-12 {
 			t.trip("daily_budget")
-			return 0, false
+			return 0, t.shadowMode()
 		}
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.tripped {
-		return 0, false
+		return 0, t.shadow
 	}
 	if t.spentUSD+t.reservedUSD+cost > sessionLimit+1e-12 {
 		t.tripped = true
 		if t.tripReason == "" {
 			t.tripReason = "session_budget"
 		}
-		return 0, false
+		return 0, t.shadow
 	}
 	t.reservedUSD += cost
 	return cost, true
+}
+
+// EstimateInputUSD prices an input-token estimate without reserving budget or
+// mutating breaker state. The proxy uses it to quantify a pre-flight stop.
+func (t *Tracker) EstimateInputUSD(provider Provider, model string, inputTokens int64) float64 {
+	if inputTokens <= 0 {
+		return 0
+	}
+	price, _ := t.priceFor(provider, model)
+	cost := float64(inputTokens) * price.Input / tokensPerMillion
+	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return 0
+	}
+	return cost
+}
+
+// SpentUSD returns the in-memory session spend without consulting daily state.
+// It is used by the quota-lease manager to measure utilization without
+// re-entering the top-up provider.
+func (t *Tracker) SpentUSD() float64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.spentUSD
 }
 
 // ReleasePreflight returns an unused input-cost reservation. Some or all of
@@ -591,7 +680,7 @@ func (t *Tracker) TakeSoftWarnings() []SoftWarning {
 func (t *Tracker) Tripped() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.tripped
+	return t.tripped && !t.shadow
 }
 
 func (t *Tracker) trip(reason string) {
@@ -634,12 +723,13 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.tripped {
+	if t.tripped && !t.shadow {
 		// A concurrent stream may already have observed usage and reached this
 		// point before another charge tripped the breaker. Never move the local
 		// accounting past the hard limit after the stop decision is made.
 		return true
 	}
+	countAsSaved := t.shadow && (t.tripped || t.shadowSavings)
 
 	dailyTrip := false
 	stateError := false
@@ -662,6 +752,13 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	}
 
 	t.spentUSD += cost
+	if countAsSaved {
+		t.shadowSavedUSD += cost
+	}
+	if t.shadowSavings && !t.tripped {
+		// A secret/loop shadow stop applies to the current request only.
+		t.shadowSavings = false
+	}
 	if t.reservedUSD > 0 {
 		consumed := cost
 		if consumed > t.reservedUSD {
@@ -674,6 +771,9 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	t.lastModel = model
 	t.lastCostUSD = cost
 	t.recordSessionWarningLocked(sessionLimit)
+	if observer, ok := t.dailyMeter.(ChargeObserver); ok {
+		observer.ObserveCharge(provider, model, cost)
+	}
 
 	reason := ""
 	if t.spentUSD+1e-12 >= sessionLimit {
@@ -692,7 +792,7 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 			t.tripReason = reason
 		}
 	}
-	return t.tripped
+	return t.tripped && !t.shadow
 }
 
 // ChargeJSONResponse prices usage reported in a complete, non-streaming
@@ -761,15 +861,17 @@ func (t *Tracker) Snapshot() Snapshot {
 	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
 	t.mu.Lock()
 	snapshot := Snapshot{
-		LimitUSD:      sessionLimit,
-		SpentUSD:      t.spentUSD,
-		Tripped:       t.tripped,
-		ChargedEvents: t.chargedEvents,
-		DailyLimitUSD: dailyLimit,
-		TripReason:    t.tripReason,
-		LastProvider:  t.lastProvider,
-		LastModel:     t.lastModel,
-		LastCostUSD:   t.lastCostUSD,
+		LimitUSD:       sessionLimit,
+		SpentUSD:       t.spentUSD,
+		Tripped:        t.tripped && !t.shadow,
+		WouldTrip:      t.tripped,
+		ChargedEvents:  t.chargedEvents,
+		DailyLimitUSD:  dailyLimit,
+		TripReason:     t.tripReason,
+		LastProvider:   t.lastProvider,
+		LastModel:      t.lastModel,
+		LastCostUSD:    t.lastCostUSD,
+		ShadowSavedUSD: t.shadowSavedUSD,
 	}
 	meter := t.dailyMeter
 	t.mu.Unlock()

@@ -41,6 +41,40 @@ func TestDefaultConfig(t *testing.T) {
 	if !cfg.AutoUpdatePricing {
 		t.Fatal("auto_update_pricing must default to true")
 	}
+	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
+		t.Fatalf("default downgrade config = %+v", cfg)
+	}
+}
+
+func TestShadowAndDowngradeConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(
+		"mode: shadow\ndowngrade_at: 0.80\nfallback_model: gpt-4o-mini\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mode != "shadow" || cfg.DowngradeAt != 0.80 || cfg.FallbackModel != "gpt-4o-mini" {
+		t.Fatalf("shadow/downgrade config = %+v", cfg)
+	}
+
+	for _, content := range []string{
+		"downgrade_at: -0.1\n",
+		"downgrade_at: 1.1\n",
+		"downgrade_at: NaN\n",
+		"mode: observe\n",
+	} {
+		invalid := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(invalid, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFile(invalid); err == nil {
+			t.Fatalf("invalid config accepted: %q", content)
+		}
+	}
 }
 
 func TestAutoUpdatePricingCanBeDisabled(t *testing.T) {
@@ -406,6 +440,14 @@ func TestApplyEnvOverridesConfigValues(t *testing.T) {
 	}
 	if got.Mode != "redact" || got.Port != 9090 {
 		t.Fatalf("env mode/port = %q/%d", got.Mode, got.Port)
+	}
+
+	got, err = applyEnv(cfg, lookupEnv(map[string]string{EnvMode: "shadow"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode != "shadow" {
+		t.Fatalf("shadow env mode = %q", got.Mode)
 	}
 }
 

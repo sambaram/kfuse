@@ -17,7 +17,8 @@ const initUsage = `Usage:
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false]
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
-port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60)
+port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
+model auto-downgrade disabled)
 if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 
@@ -308,16 +309,24 @@ func writeDefaultConfig(path string) (bool, error) {
 budget: %s
 daily_budget: 0.00
 mode: redact
+# mode: shadow runs every guard passively without blocking or rewriting.
 port: %d
 
 # Refresh the provider pricing catalog in the background when it is missing
 # or older than 12 hours. Set false in strict air-gapped environments.
 auto_update_pricing: true
 
+# Print a compact end-of-session receipt from "kfuse run". The standalone
+# "kfuse receipt" command works regardless of this setting.
+receipt: true
+
 # Semantic loop breaker: identical model + last user/tool_result payloads.
 # Set loop_threshold to 0 (or loop_window_sec to 0) to disable detection.
 loop_threshold: 3
 loop_window_sec: 60
+# Switch to a cheaper model when session or daily spend reaches this ratio.
+# downgrade_at: 0.80
+# fallback_model: claude-haiku-4-5
 
 # Upstream origins (defaults shown). Override for a proxy, a regional
 # endpoint, or a local gateway. They must be http(s) origins without a path.

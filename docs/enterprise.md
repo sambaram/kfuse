@@ -3,7 +3,8 @@
 This guide covers the optional team features:
 
 - organization policy sync from `kfuse-server`;
-- sanitized audit-event uploads;
+- local-first dynamic quota leases;
+- sanitized audit-event batch uploads;
 - Slack or Discord hard-stop alerts;
 - the standalone `kfuse-server` control plane and organization reports.
 
@@ -33,9 +34,17 @@ seconds. A successful response can override:
 An unreachable service or invalid response is ignored. kfuse keeps the last
 known-good policy and continues enforcing local limits.
 
-Sanitized audit events are posted asynchronously to `POST /v1/events`.
-Webhooks receive only event metadata, hostname, user, and timestamp. They never
-include prompts, request bodies, or matched secret values.
+Sanitized audit events are buffered in a bounded, drop-oldest in-memory ring
+and posted in batches to `POST /v1/events` every 5 seconds. `kfuse` never
+blocks the proxy on the control plane; a failed upload is best-effort. Webhooks
+receive only event metadata, hostname, user, and timestamp. They never include
+prompts, request bodies, or matched secret values.
+
+The client also requests a time-bounded quota lease from `POST /v1/lease`. The
+lease is cached in memory and enforced locally at request speed. A renewal is
+requested asynchronously at 80% utilization or shortly before expiry. If the
+control plane is unreachable, kfuse keeps enforcing the local `config.yaml`
+caps and never blocks developer traffic.
 
 ## Build and run `kfuse-server`
 
@@ -60,6 +69,8 @@ Create `org-policy.yaml` in the directory where the server will run:
 ```yaml
 default_daily_budget: 25.00
 enforce_mode: block
+lease_grant_usd: 5.00
+lease_ttl_sec: 3600
 
 custom_patterns:
   - "^CORP-[A-Z0-9]{20}$"
@@ -78,6 +89,8 @@ The policy supports:
 | --- | --- |
 | `default_daily_budget` | Organization daily spending cap in USD |
 | `enforce_mode` | `redact` or `block` |
+| `lease_grant_usd` | Local spend allowance per lease; defaults to the daily budget |
+| `lease_ttl_sec` | Lease lifetime in seconds (1–604800; default 3600) |
 | `custom_patterns` | List of company-secret regular expressions |
 | `allowlist` | List of allowed strings or `re:` regular expressions |
 | `tokens` | Team bearer token mapped to a developer or team label |
@@ -126,12 +139,24 @@ Policy updates require no restart:
 | Endpoint | Authentication | Purpose |
 | --- | --- | --- |
 | `GET /v1/policy` | Team token | Return active policy without token assignments |
-| `POST /v1/events` | Team token | Append a sanitized event |
+| `POST /v1/lease` | Team token | Issue a time-bounded local spend allowance |
+| `POST /v1/events` | Team token | Append one or a batch of sanitized events |
 | `GET /v1/summary` | Admin key | Return today and all-time totals |
 
-Event request bodies are limited to 64 KiB. The server assigns the developer
-label from the bearer token, so clients cannot forge another developer
-identity. Data is appended to:
+`POST /v1/lease` accepts an optional `{"requested_usd": N}` and returns:
+
+```json
+{"lease_id":"...","granted_usd":5,"expires_at":"2026-12-04T13:00:00Z"}
+```
+
+The grant is clamped to the policy lease grant (or daily budget), and the
+client keeps enforcing locally after expiry. The request path never waits for
+the control plane.
+
+Event request bodies are limited to 64 KiB and may contain a single event, a
+JSON array, or `{"events":[...]}` (up to 512 events). The server assigns the
+developer label from the bearer token, so clients cannot forge another
+developer identity. Data is appended to:
 
 ```text
 <data-dir>/org-audit.jsonl

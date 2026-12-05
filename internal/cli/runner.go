@@ -20,6 +20,7 @@ import (
 
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/proxy"
+	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
 
@@ -41,6 +42,11 @@ type Options struct {
 	CustomUpstreams    map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
+	// DowngradeAt and FallbackModel enable automatic model downgrading.
+	DowngradeAt   float64
+	FallbackModel string
+	// RulesDir overrides ~/.kfuse/rules for tests or embedders.
+	RulesDir string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// Pricing cache controls. Empty path/URL/client use production defaults.
@@ -62,6 +68,8 @@ type Options struct {
 	// locations. Empty means ~/.kfuse/state.json and ~/.kfuse/audit.jsonl.
 	StatePath string
 	AuditPath string
+	// Receipt prints the compact end-of-session ASCII receipt.
+	Receipt bool
 }
 
 // Summary is the concise post-session report printed to stderr.
@@ -78,6 +86,9 @@ type Summary struct {
 	BlockedRequests  int64
 	BudgetRejected   int64
 	LoopRejected     int64
+	ShadowWouldBlock int64
+	ShadowWouldTrip  int64
+	ShadowSavedUSD   float64
 	Requests         int64
 	LogPath          string
 	LogErr           string
@@ -129,6 +140,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	if opts.DailyBudgetUSD < 0 || math.IsNaN(opts.DailyBudgetUSD) || math.IsInf(opts.DailyBudgetUSD, 0) {
 		return Summary{}, fmt.Errorf("daily budget must be a non-negative finite USD amount")
 	}
+	if opts.DowngradeAt < 0 || opts.DowngradeAt > 1 || math.IsNaN(opts.DowngradeAt) || math.IsInf(opts.DowngradeAt, 0) {
+		return Summary{}, fmt.Errorf("downgrade ratio must be between 0 and 1")
+	}
 
 	// Live alerts must never touch the child's terminal: full-screen agents
 	// own stderr while they run. Sanitized alerts go to the session log and
@@ -145,6 +159,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		GrokUpstream:       opts.GrokUpstream,
 		CustomUpstreams:    opts.CustomUpstreams,
 		Allowlist:          opts.Allowlist,
+		DowngradeAt:        opts.DowngradeAt,
+		FallbackModel:      opts.FallbackModel,
+		RulesDir:           opts.RulesDir,
 		ModelPricing:       opts.ModelPricing,
 		PricingCachePath:   opts.PricingCachePath,
 		PricingURL:         opts.PricingURL,
@@ -201,6 +218,10 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	} else {
 		fmt.Fprintf(sess.ui, "[KFUSE] budget $%.2f | mode %s\n", opts.BudgetUSD, opts.Mode)
 	}
+	if opts.DowngradeAt > 0 && strings.TrimSpace(opts.FallbackModel) != "" {
+		fmt.Fprintf(sess.ui, "[KFUSE] downgrade: at %.0f%% -> %s\n",
+			opts.DowngradeAt*100, opts.FallbackModel)
+	}
 
 	child := exec.Command(opts.Command[0], opts.Command[1:]...)
 	child.Env = envWithOverrides(opts.Env,
@@ -254,6 +275,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	serverErr := shutdownServer(server, listener, serveErr)
 	stats := sess.handler.Stats()
 	snapshot := sess.tracker.Snapshot()
+	receiptData := sess.receiptData()
 	summary := Summary{
 		ExitCode:         exitCode,
 		SpentUSD:         snapshot.SpentUSD,
@@ -267,6 +289,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		BlockedRequests:  stats.BlockedRequests,
 		BudgetRejected:   stats.BudgetRejected,
 		LoopRejected:     stats.LoopRejected,
+		ShadowWouldBlock: stats.ShadowWouldBlock,
+		ShadowWouldTrip:  stats.ShadowWouldTrip,
+		ShadowSavedUSD:   stats.ShadowSavedUSD,
 		Requests:         stats.Requests,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
@@ -278,6 +303,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	sess.shutdown(fmt.Sprintf("[KFUSE] session ended: exit=%d spend=$%.6f tripped=%t secrets=%d",
 		exitCode, snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught))
 	printSummary(sess.ui, summary)
+	if opts.Receipt {
+		receipt.Render(sess.ui, receiptData)
+	}
 
 	if serverErr != nil {
 		return summary, serverErr
@@ -311,6 +339,10 @@ func printSummary(w io.Writer, summary Summary) {
 	}
 	if summary.LoopRejected > 0 {
 		fmt.Fprintf(w, "[KFUSE] requests stopped by loop breaker: %d\n", summary.LoopRejected)
+	}
+	if summary.ShadowWouldBlock > 0 || summary.ShadowWouldTrip > 0 || summary.ShadowSavedUSD > 0 {
+		fmt.Fprintf(w, "[KFUSE] SHADOW DRY-RUN: would block %d secret leak(s), would trip %d time(s), estimated savings $%.6f\n",
+			summary.ShadowWouldBlock, summary.ShadowWouldTrip, summary.ShadowSavedUSD)
 	}
 	switch {
 	case summary.LogPath != "" && summary.LogErr == "":

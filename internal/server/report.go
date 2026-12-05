@@ -90,10 +90,11 @@ func BuildReport(events []Event, since *time.Time) (Report, error) {
 			acc.spend += event.EstimatedCostUSD
 		case EventSecretBlocked:
 			acc.blocks++
-		case EventBudgetTrip:
+		case EventBudgetTrip, EventLoopTrip:
 			acc.trips++
 		}
-		if event.Model != "" && event.EventType != EventBudgetTrip && event.EstimatedCostUSD > 0 {
+		if event.Model != "" && event.EventType != EventBudgetTrip &&
+			event.EventType != EventLoopTrip && event.EstimatedCostUSD > 0 {
 			model := acc.models[event.Model]
 			if model == nil {
 				model = &ModelSpend{Model: event.Model}
@@ -157,10 +158,11 @@ func (p *periodAccumulator) add(event Event) {
 		p.spend += event.EstimatedCostUSD
 	case EventSecretBlocked:
 		p.blocks++
-	case EventBudgetTrip:
+	case EventBudgetTrip, EventLoopTrip:
 		p.trips++
 	}
-	if event.Model != "" && event.EventType != EventBudgetTrip && event.EstimatedCostUSD > 0 {
+	if event.Model != "" && event.EventType != EventBudgetTrip &&
+		event.EventType != EventLoopTrip && event.EstimatedCostUSD > 0 {
 		model := p.models[event.Model]
 		if model == nil {
 			model = &ModelSpend{Model: event.Model}

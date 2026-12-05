@@ -51,6 +51,9 @@ type Config struct {
 // crossed the threshold for the first time in the window.
 type Signal struct {
 	Model string
+	// Tool is the sanitized tool name for a repeated failing tool call. It is
+	// empty for generic semantic loops.
+	Tool  string
 	Count int
 	First bool
 }
@@ -111,7 +114,7 @@ func (d *Detector) Observe(body []byte) (Signal, bool) {
 	if !d.Enabled() {
 		return Signal{}, false
 	}
-	model, content, trippable, ok := fingerprintForLoop(body)
+	model, content, tool, trippable, ok := fingerprintForLoop(body)
 	if !ok {
 		return Signal{}, false
 	}
@@ -134,7 +137,7 @@ func (d *Detector) Observe(body []byte) (Signal, bool) {
 	d.size++
 	count := d.counts[sum]
 	tripped := trippable && count >= d.threshold
-	return Signal{Model: model, Count: count, First: count == d.threshold && trippable}, tripped
+	return Signal{Model: model, Tool: tool, Count: count, First: count == d.threshold && trippable}, tripped
 }
 
 func (d *Detector) expireOldest() {
@@ -186,7 +189,7 @@ func fingerprint(body []byte) (model, content string, ok bool) {
 // Successful tool calls are retained in the ring for accurate signatures but
 // cannot trip it; requests without a paired tool call retain the semantic
 // last-user/tool-result fallback for generic API traffic.
-func fingerprintForLoop(body []byte) (model, content string, trippable bool, ok bool) {
+func fingerprintForLoop(body []byte) (model, content, tool string, trippable bool, ok bool) {
 	var payload struct {
 		Model    string          `json:"model"`
 		Messages []message       `json:"messages"`
@@ -194,7 +197,7 @@ func fingerprintForLoop(body []byte) (model, content string, trippable bool, ok 
 		Input    json.RawMessage `json:"input"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", "", false, false
+		return "", "", "", false, false
 	}
 
 	messages := payload.Messages
@@ -206,6 +209,7 @@ func fingerprintForLoop(body []byte) (model, content string, trippable bool, ok 
 			"tool\x00" + outcome.name + "\x00" +
 				normalizeToolArguments(outcome.arguments) + "\x00" +
 				strconv.FormatBool(outcome.err),
+			outcome.name,
 			outcome.err,
 			true
 	}
@@ -215,9 +219,9 @@ func fingerprintForLoop(body []byte) (model, content string, trippable bool, ok 
 		content = inputContent(payload.Input)
 	}
 	if content == "" {
-		return "", "", false, false
+		return "", "", "", false, false
 	}
-	return payload.Model, "content\x00" + content, true, true
+	return payload.Model, "content\x00" + content, "", true, true
 }
 
 type message struct {

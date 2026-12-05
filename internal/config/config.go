@@ -34,6 +34,8 @@ const (
 	DefaultLoopThreshold = 3
 	// DefaultLoopWindowSec is the sliding window used by the loop breaker.
 	DefaultLoopWindowSec = 60
+	// DefaultReceipt prints the compact end-of-session receipt.
+	DefaultReceipt = true
 )
 
 // Environment overrides applied by Load after the config file is parsed. CLI
@@ -75,12 +77,20 @@ type Config struct {
 	// that suppress false-positive credential matches. The scanner always
 	// applies its built-in documentation-example allowlist in addition.
 	Allowlist []string
+	// DowngradeAt is the fraction of the session or daily budget at which
+	// outbound model IDs switch to FallbackModel. Zero disables downgrades.
+	DowngradeAt float64
+	// FallbackModel is an optional cheaper model ID. It is inactive unless
+	// DowngradeAt is positive.
+	FallbackModel string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]ModelPricing
 	// AutoUpdatePricing enables a best-effort background refresh of the local
 	// pricing catalog when it is missing or older than 12 hours. Set false in
 	// air-gapped environments; the existing cache is still used.
 	AutoUpdatePricing bool
+	// Receipt prints the compact end-of-session receipt for `kfuse run`.
+	Receipt bool
 }
 
 // ModelPricing is a user-supplied USD per million token rate set.
@@ -106,6 +116,7 @@ func Default() Config {
 		LoopThreshold:      DefaultLoopThreshold,
 		LoopWindowSec:      DefaultLoopWindowSec,
 		AutoUpdatePricing:  true,
+		Receipt:            DefaultReceipt,
 	}
 }
 
@@ -156,8 +167,8 @@ func applyEnv(cfg Config, lookup func(string) (string, bool)) (Config, error) {
 	}
 	if raw, ok := lookup(EnvMode); ok {
 		mode := strings.ToLower(strings.TrimSpace(raw))
-		if mode != "redact" && mode != "block" {
-			return cfg, fmt.Errorf("%s must be redact or block", EnvMode)
+		if mode != "redact" && mode != "block" && mode != "shadow" {
+			return cfg, fmt.Errorf("%s must be redact, block, or shadow", EnvMode)
 		}
 		cfg.Mode = mode
 	}
@@ -378,10 +389,18 @@ func LoadFile(path string) (Config, error) {
 			cfg.BudgetUSD = v
 		case "mode":
 			mode := strings.ToLower(raw)
-			if mode != "redact" && mode != "block" {
-				return cfg, fmt.Errorf("%s:%d: mode must be redact or block", path, lineNo)
+			if mode != "redact" && mode != "block" && mode != "shadow" {
+				return cfg, fmt.Errorf("%s:%d: mode must be redact, block, or shadow", path, lineNo)
 			}
 			cfg.Mode = mode
+		case "downgrade_at":
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+				return cfg, fmt.Errorf("%s:%d: downgrade_at must be a ratio between 0 and 1", path, lineNo)
+			}
+			cfg.DowngradeAt = v
+		case "fallback_model":
+			cfg.FallbackModel = strings.TrimSpace(raw)
 		case "port":
 			v, err := strconv.Atoi(raw)
 			if err != nil || v < 1 || v > 65535 {
@@ -467,6 +486,12 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: auto_update_pricing must be true or false", path, lineNo)
 			}
 			cfg.AutoUpdatePricing = value
+		case "receipt":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: receipt must be true or false", path, lineNo)
+			}
+			cfg.Receipt = value
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.

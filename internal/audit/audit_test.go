@@ -118,6 +118,57 @@ func TestLoggerRejectsUnknownEventType(t *testing.T) {
 	}
 }
 
+func TestDowngradeAndShadowEventMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []Event{
+		{
+			EventType:     EventModelDowngrade,
+			Provider:      "anthropic",
+			Model:         "claude-opus-5-5",
+			FallbackModel: "claude-haiku-4-5",
+			RemainingUSD:  0.42,
+			ActionTaken:   "downgraded",
+		},
+		{
+			EventType:   EventShadowBlock,
+			Provider:    "openai",
+			SecretType:  "OPENAI_API_KEY",
+			ActionTaken: "would_block",
+		},
+		{
+			EventType:   EventShadowTrip,
+			Provider:    "openai",
+			Model:       "gpt-5.4",
+			ActionTaken: "budget",
+		},
+	}
+	for _, event := range events {
+		if err := logger.Log(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	read, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(read) != 3 || read[0].FallbackModel != "claude-haiku-4-5" ||
+		read[0].RemainingUSD != 0.42 || read[1].SecretType != "OPENAI_API_KEY" {
+		t.Fatalf("metadata events = %+v", read)
+	}
+	summary := Summarize(read)
+	if summary.Downgrades != 1 || summary.ShadowTrips != 1 ||
+		summary.ShadowBlocks["OPENAI_API_KEY"] != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+}
+
 func TestReadIgnoresTrailingPartialLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	complete := `{"timestamp":"2026-12-04T10:00:00+07:00","event_type":"session_summary","provider":"","model":"","estimated_cost_usd":0.1,"secret_type":"","action_taken":"session_end"}` + "\n"

@@ -30,15 +30,21 @@ type Policy struct {
 	CustomPatterns []string
 	Allowlist      []string
 	Tokens         map[string]string
+	// LeaseGrantUSD and LeaseTTL configure local-first quota leases. When the
+	// grant is zero, the daily budget is used as the default grant.
+	LeaseGrantUSD float64
+	LeaseTTL      time.Duration
 }
 
 // PolicyView is the team-visible portion of a policy. Token assignments are
 // deliberately absent.
 type PolicyView struct {
-	DailyBudget    float64  `json:"daily_budget"`
-	Mode           string   `json:"mode"`
-	CustomPatterns []string `json:"custom_patterns"`
-	Allowlist      []string `json:"allowlist"`
+	DailyBudget     float64  `json:"daily_budget"`
+	Mode            string   `json:"mode"`
+	CustomPatterns  []string `json:"custom_patterns"`
+	Allowlist       []string `json:"allowlist"`
+	LeaseGrantUSD   float64  `json:"lease_grant_usd,omitempty"`
+	LeaseTTLSeconds int      `json:"lease_ttl_seconds,omitempty"`
 }
 
 // DefaultPolicy returns safe defaults used when optional keys are omitted.
@@ -48,16 +54,23 @@ func DefaultPolicy() Policy {
 		CustomPatterns: []string{},
 		Allowlist:      []string{},
 		Tokens:         make(map[string]string),
+		LeaseTTL:       time.Hour,
 	}
 }
 
 // View returns the token-free policy sent to authenticated clients.
 func (p Policy) View() PolicyView {
+	ttl := int(p.LeaseTTL.Seconds())
+	if ttl == 0 {
+		ttl = int(time.Hour.Seconds())
+	}
 	return PolicyView{
-		DailyBudget:    p.DailyBudget,
-		Mode:           p.Mode,
-		CustomPatterns: append([]string(nil), p.CustomPatterns...),
-		Allowlist:      append([]string(nil), p.Allowlist...),
+		DailyBudget:     p.DailyBudget,
+		Mode:            p.Mode,
+		CustomPatterns:  append([]string(nil), p.CustomPatterns...),
+		Allowlist:       append([]string(nil), p.Allowlist...),
+		LeaseGrantUSD:   p.LeaseGrantUSD,
+		LeaseTTLSeconds: ttl,
 	}
 }
 
@@ -115,6 +128,18 @@ func LoadPolicy(path string) (Policy, error) {
 				return defaultOnPolicyError(), fmt.Errorf("%s:%d: enforce_mode must be redact or block", path, lineNo)
 			}
 			policy.Mode = mode
+		case "lease_grant_usd":
+			grant, err := strconv.ParseFloat(value, 64)
+			if err != nil || math.IsNaN(grant) || math.IsInf(grant, 0) || grant < 0 {
+				return defaultOnPolicyError(), fmt.Errorf("%s:%d: lease_grant_usd must be a non-negative number", path, lineNo)
+			}
+			policy.LeaseGrantUSD = grant
+		case "lease_ttl_sec":
+			seconds, err := strconv.Atoi(value)
+			if err != nil || seconds < 1 || seconds > 7*24*60*60 {
+				return defaultOnPolicyError(), fmt.Errorf("%s:%d: lease_ttl_sec must be between 1 and 604800", path, lineNo)
+			}
+			policy.LeaseTTL = time.Duration(seconds) * time.Second
 		case "custom_patterns", "allowlist", "tokens":
 			if value != "" {
 				return defaultOnPolicyError(), fmt.Errorf("%s:%d: %s must be an indented block", path, lineNo, key)
