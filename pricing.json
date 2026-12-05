@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-04T16:46:55Z",
+  "generated_at": "2026-12-05T05:04:32Z",
   "source": "https://openrouter.ai/api/v1/models",
   "currency": "USD",
   "unit": "USD per 1M tokens",
@@ -35,6 +35,24 @@
         "output": 0.5,
         "cache_read": 0.01,
         "cache_write": 0.125
+      },
+      "claude-mythos-5": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 1,
+        "cache_write": 12.5
+      },
+      "claude-mythos-5-1": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 0.25,
+        "cache_write": 12.5
+      },
+      "claude-mythos-5-2": {
+        "input": 8,
+        "output": 40,
+        "cache_read": 0.2,
+        "cache_write": 10
       },
       "claude-opus-4-1": {
         "input": 15,
@@ -279,9 +297,9 @@
         "cache_write": 0
       },
       "gemma-4-26b-a4b-it": {
-        "input": 0.09,
-        "output": 0.3,
-        "cache_read": 0.05,
+        "input": 0.0675,
+        "output": 0.225,
+        "cache_read": 0.0375,
         "cache_write": 0
       },
       "gemma-4-31b-it": {
@@ -504,6 +522,12 @@
         "cache_read": 0,
         "cache_write": 0
       },
+      "gpt-5.6-cyber": {
+        "input": 12.5,
+        "output": 75,
+        "cache_read": 1.25,
+        "cache_write": 15.625
+      },
       "gpt-5.6-luna": {
         "input": 0.2,
         "output": 1.2,
@@ -643,9 +667,9 @@
         "cache_write": 0
       },
       "gpt-oss-120b": {
-        "input": 0.03,
-        "output": 0.187,
-        "cache_read": 0.03,
+        "input": 0.09,
+        "output": 0.36,
+        "cache_read": 0,
         "cache_write": 0
       },
       "gpt-oss-20b": {
