@@ -18,7 +18,7 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.1.7"
+var version = "0.1.8"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
@@ -29,6 +29,7 @@ Usage:
   kfuse topup <usd_amount>
   kfuse receipt
   kfuse status
+  kfuse share
   kfuse watch
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
   kfuse update-pricing
@@ -42,6 +43,7 @@ Examples:
   kfuse topup 2.00
   kfuse receipt
   kfuse status
+  kfuse share
   kfuse watch
   kfuse audit --since 2026-12-01 --summary
 
@@ -73,9 +75,6 @@ Optional config (~/.kfuse/config.yaml):
   custom_upstreams:                # /custom/<name>/... routes
     litellm: http://127.0.0.1:4000
   allowlist: AKIAIOSFODNN7EXAMPLE   # substring, or "re:<pattern>"; repeatable
-  # control_plane_url: https://kfuse.example.com
-  # team_token: <org token>
-  # slack_webhook_url: https://hooks.slack.com/services/...
 
 Environment overrides (explicit CLI flags still win):
   KFUSE_BUDGET, KFUSE_DAILY_BUDGET, KFUSE_MODE, KFUSE_PORT
@@ -162,6 +161,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return receiptCommand(args[1:], stdout, stderr)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
+	case "share":
+		return shareCommand(args[1:], stdout, stderr)
 	case "watch":
 		return watchCommand(args[1:], stdout, stderr)
 	case "audit":
@@ -263,9 +264,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
-		ControlPlaneURL:    cfg.ControlPlaneURL,
-		TeamToken:          cfg.TeamToken,
-		SlackWebhookURL:    cfg.SlackWebhookURL,
+		Telemetry:          cfg.Telemetry,
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -381,9 +380,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
-		ControlPlaneURL:    cfg.ControlPlaneURL,
-		TeamToken:          cfg.TeamToken,
-		SlackWebhookURL:    cfg.SlackWebhookURL,
+		Telemetry:          cfg.Telemetry,
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1

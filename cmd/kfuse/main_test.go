@@ -24,10 +24,11 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"topup", "--help"}, "kfuse topup"},
 		{[]string{"receipt", "--help"}, "kfuse receipt"},
 		{[]string{"status", "--help"}, "kfuse status"},
+		{[]string{"share", "--help"}, "kfuse share"},
 		{[]string{"watch", "--help"}, "kfuse watch"},
 		{[]string{"audit", "--help"}, "kfuse audit"},
 		{[]string{"update-pricing", "--help"}, "kfuse update-pricing"},
-		{[]string{"version"}, "kfuse 0.1.7"},
+		{[]string{"version"}, "kfuse 0.1.8"},
 	}
 	for _, test := range tests {
 		var stdout, stderr bytes.Buffer

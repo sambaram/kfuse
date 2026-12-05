@@ -6,8 +6,8 @@ credentials and enforces real-time session and persistent daily USD budgets on
 streamed and non-streamed usage. It routes Anthropic, OpenAI, Gemini,
 OpenRouter, xAI Grok, and user-defined custom upstreams, detects repeated
 agent retry payloads before forwarding, and writes sanitized state and audit
-records. Optional enterprise policy sync and Slack/Discord alerts emit only
-sanitized metadata. `kfuse run` launches a child process behind the proxy;
+records. Commercial control-plane code is isolated in a separate archived
+module and is not part of the OSS binary. `kfuse run` launches a child process behind the proxy;
 `kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse topup`
 raises running session and daily ceilings without a restart; `kfuse status`,
 `kfuse watch`, and `kfuse audit` inspect local accounting. A published
@@ -24,8 +24,9 @@ cmd/kfuse/topup.go      kfuse topup locked session/daily allowance + audit event
 cmd/kfuse/receipt.go    kfuse receipt ASCII spend/savings summary
 internal/receipt/receipt.go  ASCII receipt renderer
 internal/state/ledger.go     In-memory micro-USD accounting + periodic flush
-internal/enterprise/lease.go Local-first quota lease cache + async renewal
-internal/server/lease.go     Control-plane lease issuer
+internal/extensions/hooks.go Optional commercial extension boundary
+internal/telemetry/telemetry.go Opt-in aggregate impact upload
+internal/share/share.go      Sanitized social sharing card
 cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
 cmd/kfuse/watch.go      kfuse watch config/state/log wiring
 cmd/kfuse/audit.go      kfuse audit JSONL/CSV export + summary
@@ -48,7 +49,6 @@ internal/proxy/router.go  Multi-provider route matching + provider path mapping
 internal/proxy/server.go  ReverseProxy, loop + scan + stream_options injection,
                           SSE/JSON usage taps, recorder events, 403/429
 internal/guard/loop.go    Tool-call and semantic loop fingerprints + sliding window
-internal/enterprise/enterprise.go  Optional policy sync + sanitized alerts
 internal/scanner/rules.go     Credential regexes + Shannon entropy rule
 internal/scanner/allowlist.go Substring/regex allowlist + built-in doc examples
 internal/scanner/redactor.go  JSON walker, markers, session-log banners, block/redact result
@@ -62,6 +62,10 @@ scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
 scripts/install_test.sh     Offline installer matrix + local-release checksum tests
 demo.tape                   VHS recording of redaction + budget hard stop
 scripts/demo-agent/         Deterministic mock agent used only by the tape
+enterprise-archive/         Separate commercial control-plane module, not OSS
+docs/configuration.md       Deep configuration reference
+docs/architecture.md        OSS architecture and invariants
+launch/                     Enterprise and go-to-market blueprints
 ```
 
 ## Request/response flow
@@ -78,12 +82,11 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
 2. The shared session loads and validates `~/.kfuse/pricing.json` before
    building the in-memory `state.Ledger`, `budget.Tracker`, `scanner.Scanner`,
    `guard.Detector`, sanitized `audit.Logger`, and `proxy.Server` with the
-   live-alert log. The ledger is the tracker's daily meter and, together with
-   the enterprise lease manager, its composite `TopUpMeter`. The ledger flushes
+   live-alert log. The ledger is the tracker's daily meter. An optional
+   commercial extension may add in-memory quota leases. The ledger flushes
    dirty deltas every second and on hard stops/top-up detection/shutdown. When `auto_update_pricing` is true, a missing, corrupt, or
    12-hour-old cache starts a detached ETag-aware refresh; the proxy never
-   waits for it. Optional enterprise policy sync starts in the background.
-   Runner then binds `127.0.0.1:0` and starts `http.Server`.
+   waits for it. Runner then binds `127.0.0.1:0` and starts `http.Server`.
 3. Runner merges `os.Environ()` with overrides for:
    - `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/anthropic`
    - `OPENAI_BASE_URL=http://127.0.0.1:<port>/openai`
@@ -158,12 +161,10 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     `state.json`. Estimated saved is conservative: one prevented loop turn or
     the pre-flight input estimate for a blocked overrun. Receipts never contain
     prompts or secret values.
-12. With `control_plane_url`, the client requests `POST /v1/lease`, caches the
-    time-bounded allowance in memory, and enforces it locally. Renewal is
-    asynchronous at 80% utilization or before expiry; any failure falls back
-    to local caps. Sanitized audit events sit in a bounded drop-oldest ring and
-    batch-upload every 5 seconds. `POST /v1/events` accepts one event, an
-    array, or `{"events":[...]}` up to 512 entries.
+12. `kfuse receipt` renders the local receipt, while `kfuse share` or
+    `receipt --share` renders an aggregate-only social card. First-time
+    `kfuse init` may ask once for explicit anonymous impact telemetry consent;
+    Enter defaults to no.
 
 ## Invariants — do not break these
 
@@ -269,13 +270,15 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     detection. The trip body is exactly
     `{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}`
     and emits one `loop_trip` audit event per threshold crossing.
-25. **Enterprise payloads are sanitized metadata only.** Webhooks and
-    control-plane uploads contain no prompts, request bodies, or secret
-    values; the team token is sent only in `Authorization` and never logged.
-26. **Remote policy is fail-open.** Fetch/decode/validate/apply failures leave
-    the last local or successfully applied policy active. Policy updates are
-    atomic in memory and may only change `daily_budget`, `mode`, org
-    `allowlist`, and org `custom_patterns`.
+25. **Enterprise is a separate module.** The OSS build contains no
+    `kfuse-server`, lease issuer, remote policy client, SSO/RBAC, or Enterprise
+    dashboard. `internal/extensions` is the only optional commercial hook and
+    must degrade to local caps/audit when absent or failing.
+26. **Opt-in telemetry is aggregate-only.** `telemetry: false` is the default.
+    When explicitly enabled, only estimated saved USD, loop/secret-prevention
+    counts, and a normalized agent family are sent. No prompts, paths, project
+    names, models, hostnames, identity, IP fields, or secrets are included.
+    The request has a strict one-second timeout and runs off the proxy path.
 27. **Grok is an explicit OpenAI-compatible route.** `/grok/...` maps only to
     the configured `grok_upstream` origin (default `https://api.x.ai`) with a
     `/v1` path; it must never derive an upstream from the request path.
@@ -332,17 +335,15 @@ scripts/demo-agent/         Deterministic mock agent used only by the tape
     a conservative saved estimate, loop/budget/secret counts, and model/tool
     labels. `receipt: true` is the default; `--no-receipt` suppresses run
     output; `kfuse receipt` is read-only. Never add prompts or secret values.
-38. **Quota leases are local-first and fail-open.** `POST /v1/lease`
-    authenticates the team token and returns only `lease_id`, `granted_usd`,
-    and `expires_at`. The client enforces the cached allowance locally, renews
-    asynchronously at 80% or near expiry, and falls back to local caps on any
-    control-plane failure. Batched event uploads are non-blocking, drop-oldest,
-    every 5 seconds, and sanitized only.
-36. **Shadow mode is passive and mutation-free.** It never blocks, aborts an
+38. **Quota leases are optional extensions.** The OSS binary has no control
+    plane. An external extension may supply in-memory leases through
+    `extensions.Hook.TopUps`; network renewal must be asynchronous and any
+    failure falls back to local caps and local audit.
+39. **Shadow mode is passive and mutation-free.** It never blocks, aborts an
     SSE reader, redacts/rewrites JSON, downgrades a model, or injects
     `stream_options`. Tracker `Tripped` remains false for enforcement while
     `WouldTrip` and sanitized shadow counters remain observable.
-37. **Custom rules are startup-only, bounded, and fail per rule.** Only
+40. **Custom rules are startup-only, bounded, and fail per rule.** Only
     `~/.kfuse/rules/*.yaml`/`*.yml` are read; invalid regexes, empty matches,
     unsafe IDs, and invalid severities are skipped with a live-log warning.
     Rule IDs become sanitized finding labels; descriptions and patterns never
@@ -442,10 +443,10 @@ Current coverage is package-level:
   observation ring, sliding-window expiry, failing tool-call signatures,
   normalized arguments, successful/progressing calls, content/model separation,
   Anthropic, Responses, Gemini, and generic fallback fingerprints, disabled mode.
-- enterprise: sanitized webhook payload keys, Discord `content`, Bearer event
-  upload, policy fetch/validation, fail-open unreachable policy, async
-  non-blocking notifications, quota lease request/parse, 80% renewal, expiry
-  fallback, and drop-oldest batch upload.
+- extensions: optional top-up/event hook boundary and fail-open local fallback.
+- telemetry: strict payload schema, opt-in config, HTTPS validation, agent-name
+  normalization, asynchronous delivery, and one-second timeout.
+- share: sanitized aggregate card with no paths, prompts, models, or secrets.
 - budget: concurrent pre-flight reservations, 80% session/daily soft warnings,
   custom pricing overrides, provider-reported cost precedence, and warning
   re-arming after rollover.
@@ -469,15 +470,14 @@ Current coverage is package-level:
   filtering and rate normalization, stable `generated_at`, fallback
   preservation, ETag 304, atomic replacement, invalid-download rollback,
   non-blocking offline refresh, and fresh/stale boundaries.
-- server: lease endpoint auth/grant clamping/expiry, single/array/`events`
-  batch ingestion, loop_trip acceptance, and lease policy parsing.
 - config: defaults, missing file, flat YAML, allowlist list/repeated-key forms,
   daily budget, Gemini/OpenRouter/Grok upstreams, custom_upstreams
   mapping/merge, model_pricing two-level blocks/validation, `auto_update_pricing`
   true/false/invalid, `receipt` true/false/invalid, loop/enterprise fields, env
   override precedence and strict validation, port defaults/validation, invalid
   values.
-- cmd: command routing/help, `init` config creation/idempotence, idempotent
+- cmd: command routing/help, `init` config creation/idempotence, telemetry
+  consent prompt defaults, share/receipt output, idempotent
   shell-profile aliases, OS-tailored snippets, workspace guard merge/context
   gating/malformed-file safety, `topup` validation/audit/concurrency, `receipt`
   home-state rendering, receipt config parsing, `--no-receipt`, status

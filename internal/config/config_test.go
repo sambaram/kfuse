@@ -35,14 +35,14 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.GrokUpstream != DefaultGrok {
 		t.Fatalf("default grok upstream = %q", cfg.GrokUpstream)
 	}
-	if cfg.ControlPlaneURL != "" || cfg.TeamToken != "" || cfg.SlackWebhookURL != "" {
-		t.Fatalf("default enterprise config = %+v", cfg)
-	}
 	if !cfg.AutoUpdatePricing {
 		t.Fatal("auto_update_pricing must default to true")
 	}
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("default downgrade config = %+v", cfg)
+	}
+	if cfg.Telemetry {
+		t.Fatal("telemetry must be opt-in and default to false")
 	}
 }
 
@@ -74,6 +74,35 @@ func TestShadowAndDowngradeConfig(t *testing.T) {
 		if _, err := LoadFile(invalid); err == nil {
 			t.Fatalf("invalid config accepted: %q", content)
 		}
+	}
+}
+
+func TestTelemetryConfigIsOptIn(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		want  bool
+	}{
+		{"false", false},
+		{"true", true},
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("telemetry: "+test.value+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Telemetry != test.want {
+			t.Fatalf("telemetry=%t, want %t", cfg.Telemetry, test.want)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("telemetry: maybe\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(path); err == nil {
+		t.Fatal("invalid telemetry value was accepted")
 	}
 }
 
@@ -367,7 +396,7 @@ func TestQuotedCommentMarkerIsPreserved(t *testing.T) {
 	}
 }
 
-func TestLoadGrokLoopAndEnterpriseConfig(t *testing.T) {
+func TestLoadGrokLoopAndIgnoreEnterpriseKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	content := `grok_upstream: https://grok-proxy.example.com
 loop_threshold: 5
@@ -388,11 +417,6 @@ slack_webhook_url: https://hooks.slack.com/services/T000/B000/XXXX
 	}
 	if cfg.LoopThreshold != 5 || cfg.LoopWindowSec != 10 {
 		t.Fatalf("loop config = %d/%d", cfg.LoopThreshold, cfg.LoopWindowSec)
-	}
-	if cfg.ControlPlaneURL != "https://control.example.com" ||
-		cfg.TeamToken != "org-token-value" ||
-		cfg.SlackWebhookURL != "https://hooks.slack.com/services/T000/B000/XXXX" {
-		t.Fatalf("enterprise config = %+v", cfg)
 	}
 }
 
@@ -554,15 +578,8 @@ func TestConfigRejectsInvalidLoopAndEnterpriseValues(t *testing.T) {
 		{"non-numeric loop threshold", "loop_threshold: many\n"},
 		{"negative loop window", "loop_window_sec: -1\n"},
 		{"non-numeric loop window", "loop_window_sec: soon\n"},
-		{"control plane only", "control_plane_url: https://control.example.com\n"},
-		{"team token only", "team_token: org-token-value\n"},
-		{"empty team token", "control_plane_url: https://control.example.com\nteam_token: \"\"\n"},
-		{"control plane with path", "control_plane_url: https://control.example.com/api\nteam_token: t\n"},
 		{"invalid grok upstream", "grok_upstream: ftp://example.com\n"},
 		{"grok upstream with path", "grok_upstream: https://api.x.ai/v1\n"},
-		{"webhook with user info", "slack_webhook_url: https://user:pass@hooks.slack.com/x\n"},
-		{"webhook with fragment", "slack_webhook_url: https://hooks.slack.com/x#fragment\n"},
-		{"invalid webhook scheme", "slack_webhook_url: ftp://hooks.slack.com/x\n"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -61,12 +61,6 @@ type Config struct {
 	// LoopWindowSec that trips the loop breaker. Zero disables detection.
 	LoopThreshold int
 	LoopWindowSec int
-	// ControlPlaneURL and TeamToken enable remote policy sync. They must be
-	// configured together; the token is sent only in the Authorization header.
-	ControlPlaneURL string
-	TeamToken       string
-	// SlackWebhookURL enables sanitized Slack/Discord hard-stop alerts.
-	SlackWebhookURL string
 	// DailyBudgetUSD is the persistent local-day cap. Zero disables the cap
 	// while daily spend is still recorded for `kfuse status`.
 	DailyBudgetUSD float64
@@ -91,6 +85,9 @@ type Config struct {
 	AutoUpdatePricing bool
 	// Receipt prints the compact end-of-session receipt for `kfuse run`.
 	Receipt bool
+	// Telemetry enables explicitly opted-in, anonymous aggregate impact
+	// reporting. It is false by default.
+	Telemetry bool
 }
 
 // ModelPricing is a user-supplied USD per million token rate set.
@@ -115,8 +112,11 @@ func Default() Config {
 		GrokUpstream:       DefaultGrok,
 		LoopThreshold:      DefaultLoopThreshold,
 		LoopWindowSec:      DefaultLoopWindowSec,
+		DowngradeAt:        0,
+		FallbackModel:      "",
 		AutoUpdatePricing:  true,
 		Receipt:            DefaultReceipt,
+		Telemetry:          false,
 	}
 }
 
@@ -444,21 +444,6 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: loop_window_sec must be a non-negative integer (0 disables)", path, lineNo)
 			}
 			cfg.LoopWindowSec = v
-		case "control_plane_url":
-			if err := validateUpstream(raw); err != nil {
-				return cfg, fmt.Errorf("%s:%d: control_plane_url: %w", path, lineNo, err)
-			}
-			cfg.ControlPlaneURL = raw
-		case "team_token":
-			if raw == "" {
-				return cfg, fmt.Errorf("%s:%d: team_token must not be empty", path, lineNo)
-			}
-			cfg.TeamToken = raw
-		case "slack_webhook_url":
-			if err := validateWebhookURL(raw); err != nil {
-				return cfg, fmt.Errorf("%s:%d: slack_webhook_url: %w", path, lineNo, err)
-			}
-			cfg.SlackWebhookURL = raw
 		case "daily_budget", "daily_budget_usd":
 			v, err := strconv.ParseFloat(raw, 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
@@ -492,6 +477,12 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: receipt must be true or false", path, lineNo)
 			}
 			cfg.Receipt = value
+		case "telemetry":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: telemetry must be true or false", path, lineNo)
+			}
+			cfg.Telemetry = value
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.
@@ -512,9 +503,6 @@ func LoadFile(path string) (Config, error) {
 	}
 	if err := closePricingBlock(); err != nil {
 		return cfg, fmt.Errorf("%s: %w", path, err)
-	}
-	if (cfg.ControlPlaneURL == "") != (cfg.TeamToken == "") {
-		return cfg, fmt.Errorf("%s: control_plane_url and team_token must be set together", path)
 	}
 	return cfg, nil
 }

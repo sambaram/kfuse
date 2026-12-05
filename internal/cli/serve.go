@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/internal/telemetry"
 )
 
 // ServeOptions configures the standalone loopback proxy used by IDE agents.
@@ -38,18 +40,21 @@ type ServeOptions struct {
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// Pricing cache controls. Empty path/URL/client use production defaults.
-	PricingCachePath  string
-	PricingURL        string
-	PricingClient     *http.Client
-	AutoUpdatePricing bool
-	LoopThreshold     int
-	LoopWindowSec     int
-	ControlPlaneURL   string
-	TeamToken         string
-	SlackWebhookURL   string
-	LogPath           string
-	StatePath         string
-	AuditPath         string
+	PricingCachePath   string
+	PricingURL         string
+	PricingClient      *http.Client
+	AutoUpdatePricing  bool
+	LoopThreshold      int
+	LoopWindowSec      int
+	Extension          extensions.Hook
+	AgentType          string
+	Telemetry          bool
+	TelemetryEndpoint  string
+	TelemetryClient    *http.Client
+	TelemetryAllowHTTP bool
+	LogPath            string
+	StatePath          string
+	AuditPath          string
 	// Ready, if non-nil, receives the bound address once the listener is up.
 	// Tests use it to connect before cancelling the context.
 	Ready func(addr net.Addr)
@@ -93,6 +98,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	if opts.Stderr == nil {
 		opts.Stderr = os.Stderr
 	}
+	if opts.AgentType == "" {
+		opts.AgentType = "api"
+	}
 	// Reject invalid limits before binding or opening session files.
 	if opts.BudgetUSD <= 0 || math.IsNaN(opts.BudgetUSD) || math.IsInf(opts.BudgetUSD, 0) {
 		return ServeSummary{}, fmt.Errorf("budget must be a positive finite USD amount")
@@ -135,9 +143,12 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		AutoUpdatePricing:  opts.AutoUpdatePricing,
 		LoopThreshold:      opts.LoopThreshold,
 		LoopWindowSec:      opts.LoopWindowSec,
-		ControlPlaneURL:    opts.ControlPlaneURL,
-		TeamToken:          opts.TeamToken,
-		SlackWebhookURL:    opts.SlackWebhookURL,
+		Extension:          opts.Extension,
+		AgentType:          opts.AgentType,
+		Telemetry:          opts.Telemetry,
+		TelemetryEndpoint:  opts.TelemetryEndpoint,
+		TelemetryClient:    opts.TelemetryClient,
+		TelemetryAllowHTTP: opts.TelemetryAllowHTTP,
 		LogPath:            opts.LogPath,
 		StatePath:          opts.StatePath,
 		AuditPath:          opts.AuditPath,
@@ -182,6 +193,8 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 
 	stats := sess.handler.Stats()
 	snapshot := sess.tracker.Snapshot()
+	telemetryData := sess.receiptData()
+	telemetryDone := sess.sendTelemetry(telemetryData)
 	summary := ServeSummary{
 		SpentUSD:         snapshot.SpentUSD,
 		BudgetUSD:        snapshot.LimitUSD,
@@ -208,6 +221,12 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	sess.shutdown(fmt.Sprintf("[KFUSE] serve stopped: spend=$%.6f tripped=%t secrets=%d requests=%d",
 		snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught, stats.Requests))
 	printServeSummary(sess.ui, summary)
+	if telemetryDone != nil {
+		select {
+		case <-telemetryDone:
+		case <-time.After(telemetry.Timeout + 100*time.Millisecond):
+		}
+	}
 	return summary, serveFailure
 }
 
@@ -235,12 +254,6 @@ func printServeBanner(sess *session, addr string, opts ServeOptions) {
 	if opts.DowngradeAt > 0 && strings.TrimSpace(opts.FallbackModel) != "" {
 		fmt.Fprintf(sess.ui, "[KFUSE] downgrade   : at %.0f%% -> %s\n",
 			opts.DowngradeAt*100, opts.FallbackModel)
-	}
-	if opts.ControlPlaneURL != "" {
-		fmt.Fprintln(sess.ui, "[KFUSE] policy sync : enabled")
-	}
-	if opts.SlackWebhookURL != "" {
-		fmt.Fprintln(sess.ui, "[KFUSE] webhook     : enabled")
 	}
 	switch {
 	case sess.alerts != nil:

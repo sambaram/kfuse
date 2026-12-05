@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +22,8 @@ port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
 model auto-downgrade disabled)
 if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
+On a terminal, first-time init asks once whether to opt into anonymous impact
+telemetry. Enter selects the default: no telemetry.
 
 Guard files (enabled by default) merge secret-file deny/ignore rules into the
 current workspace:
@@ -38,6 +41,14 @@ Flags:
 `
 
 const initDefaultBudget = "5.00"
+
+var (
+	telemetryPromptInput = io.Reader(os.Stdin)
+	telemetryPromptTTY   = func() bool {
+		info, err := os.Stdin.Stat()
+		return err == nil && info.Mode()&os.ModeCharDevice != 0
+	}
+)
 
 func initCommand(args []string, stdout, stderr io.Writer) int {
 	// Keep --help useful even when the home directory cannot be resolved.
@@ -96,7 +107,11 @@ func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writ
 		}
 	}
 
-	created, err := writeDefaultConfig(path)
+	telemetryEnabled := false
+	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) && telemetryPromptTTY() {
+		telemetryEnabled = promptTelemetry(stdout)
+	}
+	created, err := writeDefaultConfig(path, telemetryEnabled)
 	if err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
@@ -281,9 +296,28 @@ func appendShellBlock(path, block string) (bool, error) {
 	return true, nil
 }
 
+// promptTelemetry asks once during first-time init. Enter, EOF, and any answer
+// other than an explicit yes retain the privacy-preserving default.
+func promptTelemetry(stdout io.Writer) bool {
+	fmt.Fprint(stdout,
+		"Share anonymous impact totals with kfuse? [y/N]\n"+
+			"  Aggregate saved USD, loop/secret counts, and agent family only.\n"+
+			"  No prompts, secrets, paths, hostnames, models, or project names. ")
+	line, _ := bufio.NewReader(telemetryPromptInput).ReadString('\n')
+	if line == "" && telemetryPromptInput == os.Stdin {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 // writeDefaultConfig creates path with mode 0600 if it does not exist. It
 // reports whether a new file was created; an existing file is never touched.
-func writeDefaultConfig(path string) (bool, error) {
+func writeDefaultConfig(path string, telemetryEnabled bool) (bool, error) {
 	if info, err := os.Stat(path); err == nil {
 		if info.IsDir() {
 			return false, fmt.Errorf("config path %s is a directory", path)
@@ -319,14 +353,16 @@ auto_update_pricing: true
 # Print a compact end-of-session receipt from "kfuse run". The standalone
 # "kfuse receipt" command works regardless of this setting.
 receipt: true
+telemetry: %t
 
 # Semantic loop breaker: identical model + last user/tool_result payloads.
 # Set loop_threshold to 0 (or loop_window_sec to 0) to disable detection.
 loop_threshold: 3
 loop_window_sec: 60
-# Switch to a cheaper model when session or daily spend reaches this ratio.
-# downgrade_at: 0.80
-# fallback_model: claude-haiku-4-5
+# Auto-downgrade is off by default. Set downgrade_at to a ratio from 0 to 1
+# and provide fallback_model to enable it.
+downgrade_at: 0
+fallback_model: ""
 
 # Upstream origins (defaults shown). Override for a proxy, a regional
 # endpoint, or a local gateway. They must be http(s) origins without a path.
@@ -354,11 +390,7 @@ loop_window_sec: 60
 #     cache_read: 0.125
 #     cache_write: 0
 
-# Optional enterprise policy sync and sanitized Slack/Discord alerts.
-# control_plane_url: https://kfuse.example.com
-# team_token: <org token>
-# slack_webhook_url: https://hooks.slack.com/services/...
-`, initDefaultBudget, config.DefaultPort)
+`, initDefaultBudget, config.DefaultPort, telemetryEnabled)
 
 	if _, err := io.WriteString(f, content); err != nil {
 		_ = f.Close()

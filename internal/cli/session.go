@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,13 +11,14 @@ import (
 
 	"github.com/sambaram/kfuse/internal/audit"
 	"github.com/sambaram/kfuse/internal/budget"
-	"github.com/sambaram/kfuse/internal/enterprise"
+	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/pricing"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
+	"github.com/sambaram/kfuse/internal/telemetry"
 )
 
 // sessionConfig is the shared configuration for a proxied kfuse session.
@@ -48,31 +48,35 @@ type sessionConfig struct {
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
-	// Optional enterprise features.
-	ControlPlaneURL string
-	TeamToken       string
-	SlackWebhookURL string
-	LogPath         string
-	StatePath       string
-	AuditPath       string
+	// Extension is an optional commercial hook. It may provide quota
+	// allowances and receive sanitized events, but core enforcement stays local.
+	Extension          extensions.Hook
+	AgentType          string
+	Telemetry          bool
+	TelemetryEndpoint  string
+	TelemetryClient    *http.Client
+	TelemetryAllowHTTP bool
+	LogPath            string
+	StatePath          string
+	AuditPath          string
 }
 
 // session wires the tracker, scanner, proxy, live-alert log, persistent state,
 // and audit log. Both `kfuse run` and `kfuse serve` build on it so live alerts
 // never touch the child's terminal.
 type session struct {
-	ui      *lockedWriter
-	tracker *budget.Tracker
-	scanner *scanner.Scanner
-	loop    *guard.Detector
-	handler *proxy.Server
-	alerts  *alertLog
-	live    io.Writer
-	logPath string
-	logErr  string
-	team    *enterprise.Client
-	lease   *enterprise.LeaseManager
-	policy  context.CancelFunc
+	ui        *lockedWriter
+	tracker   *budget.Tracker
+	scanner   *scanner.Scanner
+	loop      *guard.Detector
+	handler   *proxy.Server
+	alerts    *alertLog
+	live      io.Writer
+	logPath   string
+	logErr    string
+	extension extensions.Hook
+	agentType string
+	telemetry *telemetry.Client
 
 	state     *state.Store
 	ledger    *state.Ledger
@@ -101,11 +105,25 @@ func newSession(cfg sessionConfig) (*session, error) {
 	}
 
 	sess := &session{
-		ui:      ui,
-		alerts:  alerts,
-		live:    live,
-		logPath: logPath,
-		logErr:  logErrText,
+		ui:        ui,
+		alerts:    alerts,
+		live:      live,
+		logPath:   logPath,
+		logErr:    logErrText,
+		extension: cfg.Extension,
+		agentType: cfg.AgentType,
+	}
+	if cfg.Telemetry {
+		client, err := telemetry.NewClient(telemetry.Options{
+			Endpoint:  cfg.TelemetryEndpoint,
+			Client:    cfg.TelemetryClient,
+			AllowHTTP: cfg.TelemetryAllowHTTP,
+		})
+		if err != nil {
+			fmt.Fprintf(live, "[KFUSE] warning: anonymous telemetry disabled: %v\n", err)
+		} else {
+			sess.telemetry = client
+		}
 	}
 
 	auditLog, err := audit.Open(cfg.AuditPath)
@@ -200,6 +218,37 @@ func newSession(cfg sessionConfig) (*session, error) {
 		fmt.Fprintf(live, "[KFUSE] warning: custom secret rules disabled: %v\n", err)
 	}
 
+	extensionHook := cfg.Extension
+	if extensionHook == nil {
+		extensionHook, err = extensions.New(extensions.Config{
+			AgentType:     cfg.AgentType,
+			Mode:          string(cfg.Mode),
+			SessionBudget: cfg.BudgetUSD,
+			DailyBudget:   cfg.DailyBudgetUSD,
+			AlertLog:      live,
+			Spend:         tracker.SpentUSD,
+			ApplyPolicy:   sess.applyExtensionPolicy,
+		})
+		if err != nil {
+			fmt.Fprintf(live, "[KFUSE] warning: enterprise extension disabled: %v\n", err)
+			extensionHook = nil
+		}
+	}
+	sess.extension = extensionHook
+	if extensionHook != nil {
+		meters := make([]budget.TopUpMeter, 0, 2)
+		if sess.ledger != nil {
+			meters = append(meters, sess.ledger)
+		} else if sess.state != nil {
+			meters = append(meters, sess.state)
+		}
+		meters = append(meters, &extensionTopUpMeter{
+			hook: extensionHook,
+			warn: sess.warnState,
+		})
+		tracker.SetTopUpMeter(combinedTopUpMeter{meters: meters})
+	}
+
 	handler, err := proxy.New(proxy.Config{
 		AnthropicTarget:  cfg.AnthropicUpstream,
 		OpenAITarget:     cfg.OpenAIUpstream,
@@ -221,39 +270,6 @@ func newSession(cfg sessionConfig) (*session, error) {
 	}
 	sess.handler = handler
 
-	teamClient, err := enterprise.New(enterprise.Options{
-		ControlPlaneURL: cfg.ControlPlaneURL,
-		TeamToken:       cfg.TeamToken,
-		SlackWebhookURL: cfg.SlackWebhookURL,
-		Warn:            live,
-	})
-	if err != nil {
-		sess.closeLocalLogs()
-		return nil, err
-	}
-	sess.team = teamClient
-	if teamClient != nil && cfg.ControlPlaneURL != "" {
-		ctx, cancel := context.WithCancel(context.Background())
-		sess.policy = cancel
-		go teamClient.RunPolicySync(ctx, sess.applyRemotePolicy)
-
-		lease := enterprise.NewLeaseManager(enterprise.LeaseOptions{
-			Client:       teamClient,
-			Spend:        tracker.SpentUSD,
-			RequestedUSD: cfg.BudgetUSD,
-			Warn:         live,
-		})
-		sess.lease = lease
-		meters := make([]budget.TopUpMeter, 0, 2)
-		if sess.ledger != nil {
-			meters = append(meters, sess.ledger)
-		} else if sess.state != nil {
-			meters = append(meters, sess.state)
-		}
-		meters = append(meters, lease)
-		tracker.SetTopUpMeter(combinedTopUpMeter{meters: meters})
-		lease.Start(context.Background())
-	}
 	return sess, nil
 }
 
@@ -261,6 +277,28 @@ func newSession(cfg sessionConfig) (*session, error) {
 // quota lease without disk I/O on the request path.
 type combinedTopUpMeter struct {
 	meters []budget.TopUpMeter
+}
+
+type extensionTopUpMeter struct {
+	hook extensions.Hook
+	warn func(error)
+	once sync.Once
+}
+
+func (m *extensionTopUpMeter) TopUps() (float64, float64, error) {
+	if m.hook == nil {
+		return 0, 0, nil
+	}
+	sessionUSD, dailyUSD, err := m.hook.TopUps()
+	if err != nil {
+		m.once.Do(func() {
+			if m.warn != nil {
+				m.warn(fmt.Errorf("enterprise extension top-ups unavailable: %w", err))
+			}
+		})
+		return 0, 0, nil
+	}
+	return sessionUSD, dailyUSD, nil
 }
 
 func (m combinedTopUpMeter) TopUps() (sessionUSD, dailyUSD float64, err error) {
@@ -384,9 +422,12 @@ func budgetProvider(raw string) (budget.Provider, bool) {
 	}
 }
 
-// applyRemotePolicy atomically applies the org policy to the in-memory scanner
-// and daily cap. Local config remains the fallback whenever a fetch fails.
-func (s *session) applyRemotePolicy(policy enterprise.Policy) error {
+// closeLocalLogs releases resources after a construction failure. It is safe
+// to call before the handler exists.
+// applyExtensionPolicy applies an organization policy supplied by an optional
+// enterprise extension to the local scanner and daily cap. The local process
+// remains authoritative; extension failures are fail-open.
+func (s *session) applyExtensionPolicy(policy extensions.Policy) error {
 	override := scanner.PolicyOverride{Allowlist: policy.Allowlist}
 	if policy.Mode != "" {
 		mode, err := scanner.ParseMode(policy.Mode)
@@ -410,34 +451,17 @@ func (s *session) applyRemotePolicy(policy enterprise.Policy) error {
 			return err
 		}
 	}
-
-	budgetText := "unchanged"
-	if policy.DailyBudgetUSD != nil {
-		budgetText = fmt.Sprintf("$%.2f", *policy.DailyBudgetUSD)
-	}
-	fmt.Fprintf(s.live, "[KFUSE] remote policy applied: daily=%s mode=%s allowlist=%d patterns=%d\n",
-		budgetText, s.scanner.Mode(), len(policy.Allowlist), len(policy.CustomPatterns))
 	return nil
 }
 
-// closeLocalLogs releases resources after a construction failure. It is safe
-// to call before the handler exists.
 func (s *session) closeLocalLogs() {
 	if s.ledger != nil {
 		_ = s.ledger.Close()
 		s.ledger = nil
 	}
-	if s.lease != nil {
-		s.lease.Close()
-		s.lease = nil
-	}
-	if s.policy != nil {
-		s.policy()
-		s.policy = nil
-	}
-	if s.team != nil {
-		s.team.Close()
-		s.team = nil
+	if s.extension != nil {
+		_ = s.extension.Close()
+		s.extension = nil
 	}
 	if s.state != nil {
 		_ = s.state.EndSession()
@@ -690,15 +714,38 @@ func sumIntCounts(counts map[string]int) int {
 	return total
 }
 
-// logAudit timestamps one sanitized event, fans it out to the enterprise
-// control plane/webhook, and appends it to the local audit log. A nil audit
-// logger or disabled enterprise client is fine.
+// sendTelemetry launches one bounded, aggregate-only request. The caller only
+// waits after the proxy has stopped, so request latency is unaffected.
+func (s *session) sendTelemetry(data receipt.Data) <-chan error {
+	if s == nil || s.telemetry == nil {
+		return nil
+	}
+	return telemetry.SendAsync(s.telemetry, telemetry.Impact{
+		EstimatedSavedUSD: data.EstimatedSavedUSD,
+		LoopsBroken:       data.LoopsBroken,
+		SecretsPrevented:  data.SecretsRedacted + data.SecretsBlocked,
+		AgentType:         s.agentType,
+	})
+}
+
+// logAudit timestamps one sanitized event, offers it to an optional extension,
+// and appends it to the local audit log.
 func (s *session) logAudit(event audit.Event) {
 	if event.Timestamp == "" {
 		event.Timestamp = time.Now().Format(time.RFC3339)
 	}
-	if s.team != nil {
-		s.team.Notify(event)
+	if s.extension != nil {
+		s.extension.Record(extensions.Event{
+			Timestamp:          event.Timestamp,
+			EventType:          event.EventType,
+			Provider:           event.Provider,
+			Model:              event.Model,
+			EstimatedCostUSD:   event.EstimatedCostUSD,
+			SecretType:         event.SecretType,
+			ActionTaken:        event.ActionTaken,
+			FallbackModel:      event.FallbackModel,
+			RemainingBudgetUSD: event.RemainingUSD,
+		})
 	}
 	if s.audit == nil {
 		return
@@ -750,10 +797,6 @@ func (s *session) warnAudit(err error) {
 // session files. It is idempotent and must run after the HTTP server stops.
 func (s *session) shutdown(endLine string) {
 	s.closeOnce.Do(func() {
-		if s.policy != nil {
-			s.policy()
-			s.policy = nil
-		}
 		snapshot := budget.Snapshot{}
 		if s.tracker != nil {
 			snapshot = s.tracker.Snapshot()
@@ -767,20 +810,16 @@ func (s *session) shutdown(endLine string) {
 				}
 			}
 		}
-		if s.audit != nil || s.team != nil {
+		if s.audit != nil || s.extension != nil {
 			s.logAudit(audit.Event{
 				EventType:        audit.EventSessionSummary,
 				EstimatedCostUSD: snapshot.SpentUSD,
 				ActionTaken:      "session_end",
 			})
 		}
-		if s.lease != nil {
-			s.lease.Close()
-			s.lease = nil
-		}
-		if s.team != nil {
-			s.team.Close()
-			s.team = nil
+		if s.extension != nil {
+			_ = s.extension.Close()
+			s.extension = nil
 		}
 		if s.audit != nil {
 			_ = s.audit.Close()

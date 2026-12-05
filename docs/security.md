@@ -1,0 +1,71 @@
+# Security model
+
+kfuse is a local egress guard, not an OS sandbox. It runs on
+`127.0.0.1`, inspects outbound HTTP JSON, and enforces local budgets and loop
+limits. It cannot stop a credential that the agent has already read or written.
+
+## What is inspected
+
+- Outbound JSON request bodies, including gzip bodies up to a 10 MiB
+  decompressed limit.
+- Sensitive URL query values.
+- Built-in credential families, high-entropy `.env` assignments, workspace
+  `.env` canaries, custom rules, and narrowly decoded base64/escaped layers.
+
+Authentication headers are deliberately not scanned: the upstream needs
+`x-api-key`, `Authorization`, and similar headers. On the built-in Gemini
+route, the `?key=` query value is treated as authentication and excluded;
+every other query value and JSON string remains in scope.
+
+## Fail-closed behavior
+
+- Malformed or uninspectable compressed request bodies receive HTTP 415.
+- Scanner errors receive HTTP 500 and the request is not forwarded.
+- Block mode never contacts upstream.
+- A daily budget that cannot be persisted trips the breaker instead of silently
+  disabling the cap.
+- A missing or failing Enterprise extension falls back to local enforcement.
+
+## Secrets in logs and state
+
+Findings, warnings, audit records, receipts, and share cards contain type
+labels and counts only. Request bodies, prompts, candidate values, hostnames,
+paths, and project names are never written by the OSS client. `state.json` and
+`audit.jsonl` are mode `0600` inside a `0700` directory; state writes use an OS
+advisory lock and atomic rename.
+
+Redaction is a backstop. Keep live secrets out of the workspace, avoid storing
+`.env` files in the project root, and inject values only into the process that
+needs them. Workspace guard files (`.claude/settings.json`, `.cursorignore`,
+`.clineignore`) guide cooperating agents but are not an access-control
+boundary.
+
+## Loop and budget enforcement
+
+Loop fingerprints are content-free SHA-256 hashes over the model, tool name,
+normalized arguments, and error flag. Payload text is never retained. Budget
+admission, pre-flight reservations, and daily caps are enforced locally even
+when an Enterprise control plane is unreachable.
+
+## Telemetry privacy
+
+Telemetry is **off by default**. Opt-in payloads contain only aggregate saved
+USD, loop/secret-prevention counts, and a coarse agent family. They contain
+no IP field, prompt, request body, path, hostname, user identity, model name,
+project name, or secret value. Requests use a one-second timeout and never
+block the agent.
+
+The collector must be operated without IP logging; the client cannot prevent
+the network peer address from being visible to the receiving server.
+
+## Enterprise boundary
+
+The MIT client contains a narrow extension hook. A separate commercial build
+may provide local-first quota leases and sanitized event delivery. Enterprise
+failures fail open to local policy. The archived control-plane prototype is not
+production software and is excluded from the OSS build.
+
+## Reporting a vulnerability
+
+See [SECURITY.md](../SECURITY.md) for the private reporting policy. Never send
+real credentials, prompts, or customer data in a report.

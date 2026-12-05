@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -63,6 +64,55 @@ func TestPrintSummaryShowsShadowDryRunSavings(t *testing.T) {
 		!strings.Contains(text, "would trip 2 time(s)") ||
 		!strings.Contains(text, "estimated savings $0.750000") {
 		t.Fatalf("shadow summary missing:\n%s", text)
+	}
+}
+
+func TestRunnerSendsOnlyOptedInAggregateTelemetry(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_TELEMETRY_HELPER") == "1" {
+		os.Exit(0)
+	}
+	received := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		received <- payload
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	runner := NewRunner(Options{
+		BudgetUSD:          1,
+		Mode:               scanner.ModeRedact,
+		Command:            []string{os.Args[0], "-test.run=TestRunnerSendsOnlyOptedInAggregateTelemetry"},
+		Stdin:              strings.NewReader(""),
+		Stdout:             &stdout,
+		Stderr:             &stderr,
+		Env:                append(os.Environ(), "GO_WANT_KFUSE_TELEMETRY_HELPER=1"),
+		LogPath:            filepath.Join(t.TempDir(), "latest.log"),
+		StatePath:          filepath.Join(t.TempDir(), "state.json"),
+		AuditPath:          filepath.Join(t.TempDir(), "audit.jsonl"),
+		AgentType:          "claude",
+		Telemetry:          true,
+		TelemetryEndpoint:  server.URL,
+		TelemetryClient:    server.Client(),
+		TelemetryAllowHTTP: true,
+	})
+	if _, err := runner.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v, stderr=%s", err, stderr.String())
+	}
+	select {
+	case payload := <-received:
+		if len(payload) != 4 || payload["agent_type"] != "claude" {
+			t.Fatalf("telemetry payload = %v", payload)
+		}
+		for _, forbidden := range []string{"hostname", "project", "path", "prompt", "model", "secret", "ip"} {
+			if _, ok := payload[forbidden]; ok {
+				t.Fatalf("telemetry payload contains %q", forbidden)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("telemetry request was not sent")
 	}
 }
 

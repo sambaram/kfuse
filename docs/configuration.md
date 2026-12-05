@@ -1,0 +1,269 @@
+# Configuration
+
+kfuse reads `~/.kfuse/config.yaml` when it exists. Command-line flags override
+environment variables, which override the file.
+
+`kfuse init` creates the file with mode `0600` and never overwrites an existing
+configuration.
+
+## Starter configuration
+
+```yaml
+budget: 5.00
+daily_budget: 10.00       # 0 disables the persistent daily cap
+mode: redact              # redact, block, or shadow
+port: 8787
+
+receipt: true             # print an ASCII receipt after `kfuse run`
+telemetry: false          # anonymous aggregate impact reporting; opt-in only
+auto_update_pricing: true
+
+loop_threshold: 3
+loop_window_sec: 60
+
+# Optional automatic model downgrade; disabled by default
+downgrade_at: 0
+fallback_model: ""
+```
+
+## Environment variables
+
+| Variable | Meaning |
+| --- | --- |
+| `KFUSE_BUDGET` | Positive session budget in USD |
+| `KFUSE_DAILY_BUDGET` | Non-negative daily budget; `0` disables |
+| `KFUSE_MODE` | `redact`, `block`, or `shadow` |
+| `KFUSE_PORT` | Loopback port for `serve` |
+
+## Commands and flags
+
+### `kfuse run`
+
+```bash
+kfuse run [--budget USD] [--daily-budget USD] \
+  [--mode redact|block|shadow] [--shadow] \
+  [--downgrade-at RATIO] [--fallback-model MODEL] \
+  [--receipt|--no-receipt] -- <command> [args...]
+```
+
+`kfuse run` starts an ephemeral proxy on `127.0.0.1:0`, injects
+`ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` into the child, forwards the child's
+stdio unchanged, and restores the terminal on exit.
+
+### `kfuse serve`
+
+```bash
+kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] \
+  [--mode redact|block|shadow] [--shadow] \
+  [--downgrade-at RATIO] [--fallback-model MODEL]
+```
+
+Use this for Cline, Cursor, Roo Code, or another local client:
+
+| Provider | Local base URL |
+| --- | --- |
+| Anthropic | `http://127.0.0.1:8787/anthropic` |
+| OpenAI | `http://127.0.0.1:8787/openai/v1` |
+| Gemini | `http://127.0.0.1:8787/gemini` |
+| OpenRouter | `http://127.0.0.1:8787/openrouter` |
+| Grok | `http://127.0.0.1:8787/grok/v1` |
+| Custom | `http://127.0.0.1:8787/custom/<name>/...` |
+
+### Inspection commands
+
+```bash
+kfuse status
+kfuse watch
+kfuse receipt
+kfuse receipt --share
+kfuse share
+kfuse audit --format json|csv --since YYYY-MM-DD
+kfuse topup 2.00
+```
+
+Status, watch, receipt, and share are read-only. They never mutate state.
+
+## Modes
+
+### `redact`
+
+Replaces detected credentials with `[KFUSE_REDACTED:<TYPE>]` and forwards the
+request.
+
+### `block`
+
+Returns HTTP 403 before egress for any detected credential.
+
+### `shadow`
+
+Runs budget, loop, and credential checks passively. It never blocks requests,
+aborts SSE streams, rewrites JSON, injects stream options, or downgrades models.
+Hypothetical events are recorded as `shadow_would_trip` and
+`shadow_would_block`.
+
+## Budget enforcement
+
+- Session spend is enforced in real time.
+- Daily spend is persisted in `~/.kfuse/state.json`.
+- Estimated input cost is reserved before egress to stop parallel requests
+  from bypassing the cap.
+- Provider-reported USD cost wins over token estimates.
+- HTTP 429 is returned before upstream contact when a request would exceed the
+  cap.
+
+Proxied responses include:
+
+```text
+X-Kfuse-Budget-Remaining: 1.234567
+X-Kfuse-Daily-Remaining: 3.456789
+```
+
+SSE responses receive pre-stream values.
+
+## Automatic model downgrade
+
+Auto-downgrade is disabled by default:
+
+```yaml
+downgrade_at: 0
+fallback_model: ""
+```
+
+Enable it explicitly:
+
+```yaml
+downgrade_at: 0.80
+fallback_model: gpt-4o-mini
+```
+
+When session or daily spend reaches 80% of its active cap, kfuse rewrites the
+top-level outbound JSON `model` field and adds:
+
+```text
+X-Kfuse-Model-Downgraded: gpt-4o-mini
+```
+
+The audit event records the original and fallback model plus remaining budget.
+It never records prompt content.
+
+## Loop detection
+
+kfuse fingerprints:
+
+- model;
+- tool name;
+- normalized tool arguments;
+- whether the tool result failed.
+
+Successful calls and distinct progress do not trip the breaker. Generic traffic
+falls back to a content-free fingerprint of the last user/tool-result payload.
+
+Set either `loop_threshold` or `loop_window_sec` to `0` to disable detection.
+
+## Workspace `.env` canary
+
+At startup, kfuse scans `.env` and `.env.*` in the current working directory.
+Non-trivial values remain only in memory and are redacted if they appear
+verbatim in an outbound request.
+
+Values under 8 characters and trivial values such as `true`, `false`, or
+`127.0.0.1` are ignored.
+
+## Custom secret rules
+
+Place YAML files in `~/.kfuse/rules/`:
+
+```yaml
+rules:
+  - id: ACME_INTERNAL_TOKEN
+    pattern: 'acme_[A-Z0-9]{12,}'
+    severity: block
+    description: Internal ACME credential
+```
+
+Fields:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `id` | Yes | 1-64 safe characters; used as the sanitized finding label |
+| `pattern` | Yes | Go `regexp` expression; must not match an empty string |
+| `severity` | Yes | `redact` or `block` |
+| `description` | No | Local documentation only; never logged or persisted |
+
+Invalid rules are skipped individually and reported in `~/.kfuse/latest.log`.
+Rules load at startup; restart kfuse after editing them.
+
+## Allowlist
+
+Allowlist entries suppress false positives. They are case-sensitive substrings,
+or regular expressions prefixed with `re:`.
+
+```yaml
+allowlist:
+  - AKIAIOSFODNN7EXAMPLE
+  - "re:^sk-ant-fixture-[0-9]+$"
+```
+
+Only allowlist values that are definitely non-secret documentation fixtures.
+
+## Pricing overrides
+
+Rates are USD per million tokens.
+
+```yaml
+model_pricing:
+  internal-fast-model:
+    input: 0.50
+    output: 2.00
+    cache_read: 0.05
+    cache_write: 0
+```
+
+Omitted rates are zero.
+
+## Custom upstreams
+
+```yaml
+custom_upstreams:
+  litellm: http://127.0.0.1:4000
+```
+
+The route `http://127.0.0.1:8787/custom/litellm/...` forwards to the configured
+origin. kfuse never derives an upstream from arbitrary request paths.
+
+## Telemetry privacy
+
+Telemetry is disabled unless the user explicitly opts in during `kfuse init` or
+sets:
+
+```yaml
+telemetry: true
+```
+
+The complete payload is:
+
+```json
+{
+  "estimated_saved_usd": 12.34,
+  "loops_broken": 7,
+  "secrets_prevented": 3,
+  "agent_type": "claude"
+}
+```
+
+Agent families are normalized to `claude`, `cline`, `cursor`, `codex`,
+`windsurf`, `continue`, `aider`, `gemini`, `api`, or `other`.
+
+The request has a strict one-second timeout. It is launched only after proxy
+accounting is complete, so it cannot add request-path latency.
+
+## Files
+
+| Path | Purpose |
+| --- | --- |
+| `~/.kfuse/config.yaml` | Configuration |
+| `~/.kfuse/state.json` | Daily/session spend and sanitized counters |
+| `~/.kfuse/audit.jsonl` | Append-only sanitized metadata |
+| `~/.kfuse/latest.log` | Sanitized live alerts |
+| `~/.kfuse/pricing.json` | Validated provider catalog |
+| `~/.kfuse/rules/*.yaml` | Custom secret rules |

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sambaram/kfuse/internal/server"
+	"github.com/sambaram/kfuse/enterprise/internal/server"
 )
 
 func seedReportEvents(t *testing.T, dataDir string) {

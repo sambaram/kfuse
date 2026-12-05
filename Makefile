@@ -4,21 +4,23 @@ BIN_DIR := bin
 EXE :=
 ifeq ($(OS),Windows_NT)
 EXE := .exe
+MKDIR = if not exist "$(BIN_DIR)" mkdir "$(BIN_DIR)"
+RMDIR = if exist "$(BIN_DIR)" rmdir /s /q "$(BIN_DIR)"
+RM = if exist coverage.out del /q coverage.out
+else
+MKDIR = mkdir -p "$(BIN_DIR)"
+RMDIR = rm -rf "$(BIN_DIR)"
+RM = rm -f coverage.out
 endif
 BINARY := $(BIN_DIR)/kfuse$(EXE)
-SERVER_BINARY := $(BIN_DIR)/kfuse-server$(EXE)
 
-.PHONY: all build build-server test test-race vet fmt install clean install-script demo
+.PHONY: all build test test-race vet fmt install clean install-script demo
 
-all: build build-server
+all: build
 
 build:
-	@mkdir -p $(BIN_DIR)
+	@$(MKDIR)
 	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/kfuse
-
-build-server:
-	@mkdir -p $(BIN_DIR)
-	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(SERVER_BINARY) ./cmd/kfuse-server
 
 test:
 	$(GO) test -count=1 ./...
@@ -47,4 +49,5 @@ demo:
 	sh scripts/record-demo.sh
 
 clean:
-	rm -rf $(BIN_DIR) coverage.out
+	@$(RMDIR)
+	@$(RM)

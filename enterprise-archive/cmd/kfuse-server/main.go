@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sambaram/kfuse/internal/server"
+	"github.com/sambaram/kfuse/enterprise/internal/server"
 )
 
 const (

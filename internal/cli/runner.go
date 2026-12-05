@@ -13,15 +13,18 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/internal/telemetry"
 )
 
 // Options configures one kfuse session.
@@ -57,10 +60,14 @@ type Options struct {
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
-	// Optional enterprise policy sync and sanitized webhook alerts.
-	ControlPlaneURL string
-	TeamToken       string
-	SlackWebhookURL string
+	// Extension is an optional commercial hook supplied by a private build.
+	Extension extensions.Hook
+	// AgentType is a sanitized label used only for opt-in telemetry.
+	AgentType          string
+	Telemetry          bool
+	TelemetryEndpoint  string
+	TelemetryClient    *http.Client
+	TelemetryAllowHTTP bool
 	// LogPath overrides the live-alert log location. Empty means
 	// ~/.kfuse/latest.log.
 	LogPath string
@@ -133,6 +140,10 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	if opts.Env == nil {
 		opts.Env = os.Environ()
 	}
+	if opts.AgentType == "" && len(opts.Command) > 0 {
+		name := filepath.Base(opts.Command[0])
+		opts.AgentType = strings.TrimSuffix(name, filepath.Ext(name))
+	}
 	// Reject invalid limits before opening the live log, state, or audit files.
 	if opts.BudgetUSD <= 0 || math.IsNaN(opts.BudgetUSD) || math.IsInf(opts.BudgetUSD, 0) {
 		return Summary{}, fmt.Errorf("budget must be a positive finite USD amount")
@@ -169,9 +180,12 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		AutoUpdatePricing:  opts.AutoUpdatePricing,
 		LoopThreshold:      opts.LoopThreshold,
 		LoopWindowSec:      opts.LoopWindowSec,
-		ControlPlaneURL:    opts.ControlPlaneURL,
-		TeamToken:          opts.TeamToken,
-		SlackWebhookURL:    opts.SlackWebhookURL,
+		Extension:          opts.Extension,
+		AgentType:          opts.AgentType,
+		Telemetry:          opts.Telemetry,
+		TelemetryEndpoint:  opts.TelemetryEndpoint,
+		TelemetryClient:    opts.TelemetryClient,
+		TelemetryAllowHTTP: opts.TelemetryAllowHTTP,
 		LogPath:            opts.LogPath,
 		StatePath:          opts.StatePath,
 		AuditPath:          opts.AuditPath,
@@ -276,6 +290,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	stats := sess.handler.Stats()
 	snapshot := sess.tracker.Snapshot()
 	receiptData := sess.receiptData()
+	telemetryDone := sess.sendTelemetry(receiptData)
 	summary := Summary{
 		ExitCode:         exitCode,
 		SpentUSD:         snapshot.SpentUSD,
@@ -305,6 +320,12 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	printSummary(sess.ui, summary)
 	if opts.Receipt {
 		receipt.Render(sess.ui, receiptData)
+	}
+	if telemetryDone != nil {
+		select {
+		case <-telemetryDone:
+		case <-time.After(telemetry.Timeout + 100*time.Millisecond):
+		}
 	}
 
 	if serverErr != nil {

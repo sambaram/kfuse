@@ -13,12 +13,13 @@ import (
 )
 
 const receiptUsage = `Usage:
-  kfuse receipt
+  kfuse receipt [--share]
 
 Prints a compact ASCII receipt for today's local state: session and daily
 spend, estimated savings from hard stops, loop/secret counters, and the top
 models and tools by cost or loop count, including shadow dry-run counts. It is
-read-only and prints metadata only, never prompts or secret values.
+read-only and prints metadata only, never prompts or secret values. Pass
+--share to render the sanitized social sharing card instead.
 `
 
 func receiptCommand(args []string, stdout, stderr io.Writer) int {
@@ -31,6 +32,7 @@ func receiptCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("kfuse receipt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, receiptUsage) }
+	shareCard := fs.Bool("share", false, "render a copy-pasteable share card")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -51,6 +53,9 @@ func receiptCommand(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
+	}
+	if *shareCard {
+		return printShare(stdout, statePath, time.Now())
 	}
 	return printReceipt(stdout, cfg, statePath, time.Now())
 }
