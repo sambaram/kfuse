@@ -264,6 +264,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
+		LoopMode:           cfg.LoopMode,
 		Telemetry:          cfg.Telemetry,
 	})
 
@@ -380,6 +381,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		AutoUpdatePricing:  cfg.AutoUpdatePricing,
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
+		LoopMode:           cfg.LoopMode,
 		Telemetry:          cfg.Telemetry,
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)

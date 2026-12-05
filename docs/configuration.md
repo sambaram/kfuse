@@ -20,6 +20,7 @@ auto_update_pricing: true
 
 loop_threshold: 3
 loop_window_sec: 60
+loop_mode: smart         # smart (default) or exact
 
 # Optional automatic model downgrade; disabled by default
 downgrade_at: 0
@@ -157,6 +158,14 @@ kfuse fingerprints:
 
 Successful calls and distinct progress do not trip the breaker. Generic traffic
 falls back to a content-free fingerprint of the last user/tool-result payload.
+
+`loop_mode: smart` (the default) reduces shell commands to the executable and
+primary subcommand with flags and their values stripped. `pytest`,
+`pytest -v`, and `pytest --tb=short` therefore share one retry signature, while
+`npm test`, `go build`, `git push`, and `cargo check` remain distinct. Smart
+mode also trips after more than five edits to the same file inside the window
+without a successful command in between. `loop_mode: exact` hashes the full
+normalized arguments exactly as before.
 
 Set either `loop_threshold` or `loop_window_sec` to `0` to disable detection.
 

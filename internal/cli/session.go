@@ -48,6 +48,7 @@ type sessionConfig struct {
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
+	LoopMode      string
 	// Extension is an optional commercial hook. It may provide quota
 	// allowances and receive sanitized events, but core enforcement stays local.
 	Extension          extensions.Hook
@@ -194,6 +195,7 @@ func newSession(cfg sessionConfig) (*session, error) {
 	sess.loop = guard.New(guard.Config{
 		Threshold: cfg.LoopThreshold,
 		Window:    time.Duration(cfg.LoopWindowSec) * time.Second,
+		Mode:      guard.Mode(cfg.LoopMode),
 	})
 
 	if alerts != nil {

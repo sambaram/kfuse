@@ -60,6 +60,7 @@ type Options struct {
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
+	LoopMode      string
 	// Extension is an optional commercial hook supplied by a private build.
 	Extension extensions.Hook
 	// AgentType is a sanitized label used only for opt-in telemetry.
@@ -180,6 +181,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		AutoUpdatePricing:  opts.AutoUpdatePricing,
 		LoopThreshold:      opts.LoopThreshold,
 		LoopWindowSec:      opts.LoopWindowSec,
+		LoopMode:           opts.LoopMode,
 		Extension:          opts.Extension,
 		AgentType:          opts.AgentType,
 		Telemetry:          opts.Telemetry,

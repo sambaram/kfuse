@@ -46,6 +46,7 @@ type ServeOptions struct {
 	AutoUpdatePricing  bool
 	LoopThreshold      int
 	LoopWindowSec      int
+	LoopMode           string
 	Extension          extensions.Hook
 	AgentType          string
 	Telemetry          bool
@@ -143,6 +144,7 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		AutoUpdatePricing:  opts.AutoUpdatePricing,
 		LoopThreshold:      opts.LoopThreshold,
 		LoopWindowSec:      opts.LoopWindowSec,
+		LoopMode:           opts.LoopMode,
 		Extension:          opts.Extension,
 		AgentType:          opts.AgentType,
 		Telemetry:          opts.Telemetry,

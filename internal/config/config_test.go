@@ -420,6 +420,45 @@ slack_webhook_url: https://hooks.slack.com/services/T000/B000/XXXX
 	}
 }
 
+func TestLoopModeConfig(t *testing.T) {
+	if cfg := Default(); cfg.LoopMode != "smart" {
+		t.Fatalf("default loop mode = %q, want smart", cfg.LoopMode)
+	}
+	tests := []struct {
+		name    string
+		content string
+		want    string
+		wantErr bool
+	}{
+		{"default", "budget: 3.00\n", "smart", false},
+		{"exact", "loop_mode: exact\n", "exact", false},
+		{"smart", "loop_mode: smart\n", "smart", false},
+		{"case insensitive", "loop_mode: SMART\n", "smart", false},
+		{"invalid", "loop_mode: fuzzy\n", "", true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(test.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadFile(path)
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("expected config error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.LoopMode != test.want {
+				t.Fatalf("loop_mode = %q, want %q", cfg.LoopMode, test.want)
+			}
+		})
+	}
+}
+
 func TestLoopZeroDisablesDetection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte("loop_threshold: 0\nloop_window_sec: 0\n"), 0o600); err != nil {
@@ -578,6 +617,7 @@ func TestConfigRejectsInvalidLoopAndEnterpriseValues(t *testing.T) {
 		{"non-numeric loop threshold", "loop_threshold: many\n"},
 		{"negative loop window", "loop_window_sec: -1\n"},
 		{"non-numeric loop window", "loop_window_sec: soon\n"},
+		{"invalid loop mode", "loop_mode: fuzzy\n"},
 		{"invalid grok upstream", "grok_upstream: ftp://example.com\n"},
 		{"grok upstream with path", "grok_upstream: https://api.x.ai/v1\n"},
 	}

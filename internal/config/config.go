@@ -61,6 +61,9 @@ type Config struct {
 	// LoopWindowSec that trips the loop breaker. Zero disables detection.
 	LoopThreshold int
 	LoopWindowSec int
+	// LoopMode is "smart" (default) or "exact". Smart mode collapses shell
+	// flag variants and tracks repeated edits to the same file.
+	LoopMode string
 	// DailyBudgetUSD is the persistent local-day cap. Zero disables the cap
 	// while daily spend is still recorded for `kfuse status`.
 	DailyBudgetUSD float64
@@ -112,6 +115,7 @@ func Default() Config {
 		GrokUpstream:       DefaultGrok,
 		LoopThreshold:      DefaultLoopThreshold,
 		LoopWindowSec:      DefaultLoopWindowSec,
+		LoopMode:           "smart",
 		DowngradeAt:        0,
 		FallbackModel:      "",
 		AutoUpdatePricing:  true,
@@ -444,6 +448,12 @@ func LoadFile(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: loop_window_sec must be a non-negative integer (0 disables)", path, lineNo)
 			}
 			cfg.LoopWindowSec = v
+		case "loop_mode":
+			mode := strings.ToLower(strings.TrimSpace(raw))
+			if mode != "smart" && mode != "exact" {
+				return cfg, fmt.Errorf("%s:%d: loop_mode must be smart or exact", path, lineNo)
+			}
+			cfg.LoopMode = mode
 		case "daily_budget", "daily_budget_usd":
 			v, err := strconv.ParseFloat(raw, 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {

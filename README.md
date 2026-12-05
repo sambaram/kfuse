@@ -24,13 +24,23 @@ Point Cline, Cursor, or any Anthropic/OpenAI-compatible client at
 | Runaway spend | Session and daily USD caps with preflight reservations |
 | Provider bill shock | Streaming and JSON usage accounting with budget headers |
 | Secret leakage | `.env` canaries, known credential patterns, custom rules |
-| Retry loops | Content-free fingerprints of failing tool calls |
+| Retry loops | Smart, content-free fingerprints of failing tool calls and repeated file edits |
 | Cost cliffs | Auto-downgrade to a cheaper model at a budget ratio |
 | Policy changes | Shadow dry-run before enabling enforcement |
 | "Did it help?" | Local status, audit summaries, ASCII receipts, and share cards |
 
 All protection decisions happen locally. kfuse does not forward prompts or
 secrets to a control plane.
+
+## Retry loops
+
+Loop detection is content-free and on by default. In `smart` mode, shell
+commands are fingerprinted by executable and primary subcommand with flags and
+their values stripped, so `pytest`, `pytest -v`, and `pytest --tb=short` share
+one retry signature while `npm test`, `go build`, `git push`, and `cargo check`
+stay distinct. Editing the same file more than five times in the window without
+a successful command in between also trips the breaker. Set `loop_mode: exact`
+in `~/.kfuse/config.yaml` to restore byte-identical argument matching.
 
 ## Community vs Enterprise
 

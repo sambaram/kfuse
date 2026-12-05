@@ -419,3 +419,229 @@ func TestToolOutputErrorClassification(t *testing.T) {
 		}
 	}
 }
+
+func toolCallBody(model, tool, args, output string, isError bool) []byte {
+	return []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":%q,"input":%s}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","is_error":%t,"content":[{"type":"text","text":%q}]}]}]}`,
+		model, tool, args, isError, output))
+}
+
+func TestBaseCommand(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{"pytest bare", "pytest", "pytest"},
+		{"pytest verbose", "pytest -v", "pytest"},
+		{"pytest traceback", "pytest --tb=short", "pytest"},
+		{"pytest positional", "pytest tests/test_api.py -q", "pytest"},
+		{"npm test", "npm test", "npm test"},
+		{"npm test flags", "npm test -- --watch", "npm test"},
+		{"npm run build", "npm run build", "npm run build"},
+		{"npm run with flag", "npm run --silent build", "npm run build"},
+		{"go build", "go build ./...", "go build"},
+		{"go build flags", "go build -race ./...", "go build"},
+		{"go test", "go test ./internal/...", "go test"},
+		{"git push", "git push origin main --force", "git push"},
+		{"git commit message", "git commit -m 'fix bug'", "git commit"},
+		{"cargo check", "cargo check --all-targets", "cargo check"},
+		{"sudo pytest", "sudo pytest -v", "pytest"},
+		{"env assignment", "CI=1 pytest -v", "pytest"},
+		{"absolute path", "/usr/local/bin/pytest -v", "pytest"},
+		{"windows path", `C:\tools\pytest.exe -v`, "pytest"},
+		{"empty", "", ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := baseCommand(test.command); got != test.want {
+				t.Fatalf("baseCommand(%q) = %q, want %q", test.command, got, test.want)
+			}
+		})
+	}
+}
+
+func TestSmartModeCollapsesShellFlagVariants(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 2, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	commands := []string{"pytest", "pytest -v", "pytest --tb=short"}
+	for i, command := range commands {
+		body := toolCallBody("claude-sonnet-5", "Bash", fmt.Sprintf(`{"command":%q}`, command), "exit code 1", true)
+		signal, tripped := detector.Observe(body)
+		if i == 0 {
+			if tripped {
+				t.Fatal("first observation tripped")
+			}
+			continue
+		}
+		if !tripped {
+			t.Fatalf("smart mode did not collapse flag variant %q", command)
+		}
+		if i == 1 && (!signal.First || signal.Count != 2 || signal.Tool != "Bash") {
+			t.Fatalf("signal = %+v, want first trip at count 2", signal)
+		}
+		if i == 2 && signal.First {
+			t.Fatal("only the threshold-crossing observation may report First")
+		}
+	}
+}
+
+func TestExactModeKeepsShellFlagVariantsDistinct(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 2, Window: DefaultWindow, Mode: ModeExact, Now: clock.Now})
+	failing := func(command string) []byte {
+		return toolCallBody("claude-sonnet-5", "Bash", fmt.Sprintf(`{"command":%q}`, command), "exit code 1", true)
+	}
+	if _, tripped := detector.Observe(failing("pytest")); tripped {
+		t.Fatal("first exact observation tripped")
+	}
+	if _, tripped := detector.Observe(failing("pytest -v")); tripped {
+		t.Fatal("exact mode incorrectly collapsed a flag variant")
+	}
+	signal, tripped := detector.Observe(failing("pytest"))
+	if !tripped || !signal.First || signal.Count != 2 {
+		t.Fatalf("exact repeat should trip at 2, got %+v tripped=%t", signal, tripped)
+	}
+}
+
+func TestSmartModeKeepsSubcommandsDistinct(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 2, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	failing := func(command string) []byte {
+		return toolCallBody("claude-sonnet-5", "Bash", fmt.Sprintf(`{"command":%q}`, command), "exit code 1", true)
+	}
+	detector.Observe(failing("go build ./..."))
+	if _, tripped := detector.Observe(failing("go test ./...")); tripped {
+		t.Fatal("different primary subcommands were collapsed")
+	}
+	signal, tripped := detector.Observe(failing("go build -race ./..."))
+	if !tripped || !signal.First || signal.Count != 2 {
+		t.Fatalf("go build variant should share a signature, got %+v tripped=%t", signal, tripped)
+	}
+}
+
+func TestSmartModeRepeatedFileEditsTrip(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	edit := func(version int) []byte {
+		args := fmt.Sprintf(`{"file_path":"internal/api/handler.go","content":"v%d"}`, version)
+		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
+	}
+	for i := 0; i < FileEditTripCount-1; i++ {
+		if _, tripped := detector.Observe(edit(i)); tripped {
+			t.Fatalf("edit %d tripped before the repeated-edit threshold", i+1)
+		}
+	}
+	signal, tripped := detector.Observe(edit(FileEditTripCount))
+	if !tripped {
+		t.Fatal("repeated edits to the same file did not trip")
+	}
+	if !signal.First || signal.Count != FileEditTripCount || signal.Tool != "write_file" {
+		t.Fatalf("signal = %+v, want first file-edit trip at %d", signal, FileEditTripCount)
+	}
+}
+
+func TestSmartModeFileEditCountsArePerFilePath(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	edit := func(path string, version int) []byte {
+		args := fmt.Sprintf(`{"file_path":%q,"content":"v%d"}`, path, version)
+		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
+	}
+	for i := 0; i < FileEditTripCount-1; i++ {
+		if _, tripped := detector.Observe(edit("a.go", i)); tripped {
+			t.Fatal("editing a.go tripped early")
+		}
+		if _, tripped := detector.Observe(edit("b.go", i)); tripped {
+			t.Fatal("editing b.go tripped early")
+		}
+	}
+	if _, tripped := detector.Observe(edit("a.go", FileEditTripCount)); !tripped {
+		t.Fatal("the sixth edit to a.go should trip even when b.go was also edited")
+	}
+}
+
+func TestSuccessfulCommandResetsFileEditCounter(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	edit := func(version int) []byte {
+		args := fmt.Sprintf(`{"file_path":"internal/api/handler.go","content":"v%d"}`, version)
+		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
+	}
+	success := toolCallBody("claude-sonnet-5", "Bash", `{"command":"go test ./..."}`, "ok", false)
+
+	for i := 0; i < FileEditTripCount-1; i++ {
+		detector.Observe(edit(i))
+	}
+	if _, tripped := detector.Observe(success); tripped {
+		t.Fatal("a successful command tripped the breaker")
+	}
+	for i := 0; i < FileEditTripCount-1; i++ {
+		if _, tripped := detector.Observe(edit(100 + i)); tripped {
+			t.Fatal("file-edit counter was not reset by the successful command")
+		}
+	}
+	if _, tripped := detector.Observe(edit(200)); !tripped {
+		t.Fatal("six edits after the reset should trip")
+	}
+}
+
+func TestFailedCommandDoesNotResetFileEditCounter(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	edit := func(version int) []byte {
+		args := fmt.Sprintf(`{"file_path":"main.go","content":"v%d"}`, version)
+		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
+	}
+	failure := toolCallBody("claude-sonnet-5", "Bash", `{"command":"go build ./..."}`, "exit code 1", true)
+
+	for i := 0; i < FileEditTripCount-1; i++ {
+		detector.Observe(edit(i))
+	}
+	detector.Observe(failure)
+	if _, tripped := detector.Observe(edit(FileEditTripCount)); !tripped {
+		t.Fatal("a failed command must not reset the file-edit counter")
+	}
+}
+
+func TestFileEditCounterExpiresWithWindow(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	edit := func(version int) []byte {
+		args := fmt.Sprintf(`{"file_path":"main.go","content":"v%d"}`, version)
+		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
+	}
+	for i := 0; i < FileEditTripCount-1; i++ {
+		detector.Observe(edit(i))
+	}
+	clock.Advance(DefaultWindow + time.Second)
+	for i := 0; i < FileEditTripCount-1; i++ {
+		if _, tripped := detector.Observe(edit(100 + i)); tripped {
+			t.Fatal("expired file edits still counted")
+		}
+	}
+	if _, tripped := detector.Observe(edit(200)); !tripped {
+		t.Fatal("six edits inside a fresh window should trip")
+	}
+}
+
+func TestExactModeDoesNotTrackRepeatedFileEdits(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeExact, Now: clock.Now})
+	for i := 0; i < FileEditTripCount+2; i++ {
+		args := fmt.Sprintf(`{"file_path":"main.go","content":"v%d"}`, i)
+		if _, tripped := detector.Observe(toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)); tripped {
+			t.Fatal("exact mode must not use the repeated-file-edit secondary signature")
+		}
+	}
+}
+
+func TestSmartModeLeavesNonCommandToolsExact(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 2, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	for _, city := range []string{"Hanoi", "Saigon"} {
+		args := fmt.Sprintf(`{"city":%q}`, city)
+		if _, tripped := detector.Observe(toolCallBody("gpt-5.4", "get_weather", args, "ok", false)); tripped {
+			t.Fatalf("distinct non-command arguments for %q were collapsed", city)
+		}
+	}
+}

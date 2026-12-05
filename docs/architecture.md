@@ -139,11 +139,18 @@ warnings.
 
 ## Loop detection
 
-Loop fingerprints are SHA-256 hashes over:
+Loop fingerprints are content-free SHA-256 hashes. Exact mode hashes:
 
 ```text
 model + tool name + normalized arguments + tool-error flag
 ```
+
+The default `smart` mode reduces shell commands to the executable and primary
+subcommand with flags and their values stripped, so `pytest`, `pytest -v`, and
+`pytest --tb=short` share one retry signature. File edit/write tools keep the
+exact primary hash and add a secondary `tool name + file path` signature that
+trips after more than five edits to the same file inside the window without a
+successful command in between.
 
 Generic requests fall back to the last user/tool-result content. A bounded ring
 stores at most 4096 observations. Payload text is never retained after

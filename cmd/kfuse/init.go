@@ -359,6 +359,7 @@ telemetry: %t
 # Set loop_threshold to 0 (or loop_window_sec to 0) to disable detection.
 loop_threshold: 3
 loop_window_sec: 60
+loop_mode: smart
 # Auto-downgrade is off by default. Set downgrade_at to a ratio from 0 to 1
 # and provide fallback_model to enable it.
 downgrade_at: 0
