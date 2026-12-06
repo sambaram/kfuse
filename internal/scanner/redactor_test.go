@@ -798,3 +798,26 @@ func TestInvalidPolicyOverrideLeavesPreviousPolicyActive(t *testing.T) {
 		t.Fatal("unsafe finding type was accepted")
 	}
 }
+
+func TestPolicyOverrideLockedModeEscalatesFromShadow(t *testing.T) {
+	s, err := NewWithOptions(Options{Mode: ModeShadow})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An extension-style override must not disturb a deliberate shadow run.
+	if err := s.SetPolicyOverride(PolicyOverride{Mode: ModeBlock}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Mode(); got != ModeShadow {
+		t.Fatalf("unlocked override changed the shadow mode to %s", got)
+	}
+
+	// The cloud Policy Lock may tighten even a shadow scanner.
+	if err := s.SetPolicyOverride(PolicyOverride{Mode: ModeBlock, Locked: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Mode(); got != ModeBlock {
+		t.Fatalf("locked override left the scanner in %s mode, want block", got)
+	}
+}

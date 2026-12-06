@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sambaram/kfuse/internal/audit"
+	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
 )
@@ -67,52 +67,67 @@ func TestPrintSummaryShowsShadowDryRunSavings(t *testing.T) {
 	}
 }
 
-func TestRunnerSendsOnlyOptedInAggregateTelemetry(t *testing.T) {
-	if os.Getenv("GO_WANT_KFUSE_TELEMETRY_HELPER") == "1" {
+func TestRunnerUploadsSanitizedCloudEvents(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_CLOUD_HELPER") == "1" {
 		os.Exit(0)
 	}
-	received := make(chan map[string]any, 1)
+	bodies := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		received <- payload
-		w.WriteHeader(http.StatusNoContent)
+		switch r.URL.Path {
+		case "/api/v1/policy":
+			http.NotFound(w, r)
+		case "/api/v1/events":
+			body, _ := io.ReadAll(r.Body)
+			select {
+			case bodies <- string(body):
+			default:
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"accepted"}`))
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer server.Close()
 
+	client, err := cloud.NewClient(cloud.Credentials{CloudURL: server.URL, Token: "tok_test"}, server.Client())
+	if err != nil {
+		t.Fatalf("cloud.NewClient: %v", err)
+	}
+
 	var stdout, stderr bytes.Buffer
 	runner := NewRunner(Options{
-		BudgetUSD:          1,
-		Mode:               scanner.ModeRedact,
-		Command:            []string{os.Args[0], "-test.run=TestRunnerSendsOnlyOptedInAggregateTelemetry"},
-		Stdin:              strings.NewReader(""),
-		Stdout:             &stdout,
-		Stderr:             &stderr,
-		Env:                append(os.Environ(), "GO_WANT_KFUSE_TELEMETRY_HELPER=1"),
-		LogPath:            filepath.Join(t.TempDir(), "latest.log"),
-		StatePath:          filepath.Join(t.TempDir(), "state.json"),
-		AuditPath:          filepath.Join(t.TempDir(), "audit.jsonl"),
-		AgentType:          "claude",
-		Telemetry:          true,
-		TelemetryEndpoint:  server.URL,
-		TelemetryClient:    server.Client(),
-		TelemetryAllowHTTP: true,
+		BudgetUSD:            1,
+		Mode:                 scanner.ModeRedact,
+		Command:              []string{os.Args[0], "-test.run=TestRunnerUploadsSanitizedCloudEvents"},
+		Stdin:                strings.NewReader(""),
+		Stdout:               &stdout,
+		Stderr:               &stderr,
+		Env:                  append(os.Environ(), "GO_WANT_KFUSE_CLOUD_HELPER=1"),
+		LogPath:              filepath.Join(t.TempDir(), "latest.log"),
+		StatePath:            filepath.Join(t.TempDir(), "state.json"),
+		AuditPath:            filepath.Join(t.TempDir(), "audit.jsonl"),
+		AgentType:            "claude",
+		Cloud:                client,
+		CloudPolicyTimeout:   time.Second,
+		CloudRefreshInterval: time.Hour,
+		AutoUpdatePricing:    false,
 	})
 	if _, err := runner.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v, stderr=%s", err, stderr.String())
 	}
 	select {
-	case payload := <-received:
-		if len(payload) != 4 || payload["agent_type"] != "claude" {
-			t.Fatalf("telemetry payload = %v", payload)
+	case payload := <-bodies:
+		if !strings.Contains(payload, `"event_type":"session_summary"`) {
+			t.Fatalf("cloud payload = %s", payload)
 		}
-		for _, forbidden := range []string{"hostname", "project", "path", "prompt", "model", "secret", "ip"} {
-			if _, ok := payload[forbidden]; ok {
-				t.Fatalf("telemetry payload contains %q", forbidden)
+		for _, forbidden := range []string{"prompt", "request_body", "source_code", "file_path", "hostname"} {
+			if strings.Contains(payload, forbidden) {
+				t.Fatalf("cloud payload contains %q: %s", forbidden, payload)
 			}
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("telemetry request was not sent")
+	case <-time.After(5 * time.Second):
+		t.Fatal("no sanitized cloud event batch was uploaded")
 	}
 }
 

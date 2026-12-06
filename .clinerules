@@ -1,0 +1,68 @@
+# kfuse — AI agent rules (public MIT data plane)
+
+`kfuse` is the **public, MIT-licensed Local CLI**: a loopback Go proxy that
+enforces USD budgets, breaks retry loops, and redacts or blocks secrets before a
+request leaves the machine. It is local-first, works offline, and stores nothing
+outside `~/.kfuse/`.
+
+## Repository identity
+
+- `kfuse` (this repo, public, MIT): local data plane. No account required, no
+  background telemetry by default.
+- `kfuse-cloud` (private sibling repo, proprietary): enterprise control plane.
+  Org-wide policy, metadata-only event ingestion, compliance audit, Slack
+  alerts, admin dashboard. It is developed and licensed separately.
+
+## Hard boundaries — never violate
+
+1. **No cloud code in this repository.** Do not add a control-plane server,
+   lease issuer, SSO/RBAC, dashboard, database, or deployment manifest here.
+   Those belong in `kfuse-cloud`.
+2. **Exactly three outbound calls, only after `kfuse login`.** `kfuse login`
+   writes `~/.kfuse/cloud.json` (mode `0600`); `kfuse logout` removes it. After a
+   login the CLI may call only:
+   - `GET /api/v1/policy` — fetch org policy to apply locally;
+   - `POST /api/v1/events` — upload sanitized metadata;
+   - `POST /api/v1/auth/device` — only if enrollment is ever implemented in the
+     client (device tokens are currently issued by the organization).
+   Never add another endpoint, never call one implicitly, never print a token,
+   and never make one a startup requirement.
+3. **Local-first always wins.** Budget, loop, and redaction enforcement must work
+   fully offline with no control-plane contact. Remote policy, if enabled, may
+   only tighten or annotate local behavior and must fail open to local caps.
+   Never let a remote call sit on the proxy request path. **Policy Lock:** the
+   effective daily cap is the lower of the local and remote caps and the stricter
+   of `shadow < redact < block` wins, so no local flag, env var, or `.kfuse.yaml`
+   may relax a remote limit.
+4. **Zero background telemetry by default.** Nothing leaves the machine unless
+   the user explicitly enables it. No analytics, beacons, crash reporting, or
+   account prompts.
+5. **Never send content.** Outbound payloads contain sanitized metadata only:
+   timestamps, event types, provider/model labels, USD amounts, secret *types*,
+   action taken, and counts. Never prompts, request or response bodies, source
+   code, file paths, repository or project names, hostnames, user identity, IP
+   addresses, or matched secret values.
+6. **The MIT license is permanent for this repository.** Do not add license keys,
+   trial expiry, seat enforcement, phone-home checks, or proprietary binary
+   blobs. `LICENSE` stays MIT.
+7. **No third-party Go modules.** `go.mod` has no `require` block by design.
+8. **Loopback only.** Bind `127.0.0.1`; never `0.0.0.0`.
+9. **Public-repo hygiene.** No internal URLs, customer names, pricing strategy,
+   pilot or waitlist campaigns, roadmap drafts, or sales copy. Those live in
+   `kfuse-cloud/docs/marketing`.
+
+## Working rules
+
+- Read `CLAUDE.md` (architecture and invariants) and `docs/architecture.md`
+  before changing behavior; keep them in sync with the change.
+- The only extension surface for commercial code is
+  `internal/extensions/hooks.go`. The OSS binary registers nothing and must stay
+  fully functional; extensions must degrade to local caps and local audit.
+- Add a unit test for every new secret rule, route, flag, or fixed bug. Use
+  `httptest`; never call a real provider API in a test.
+- Never log or persist prompts, request bodies, or secret values, and never echo
+  a matched credential in a warning, error, summary, or test fixture.
+- Run `go vet ./...` and `go test -race ./...` (or `make test-race` / `make vet`)
+  before proposing a change.
+- Do not import anything from the private `kfuse-cloud` repository, and never
+  copy its code into this repository, a PR, an issue, or any external service.

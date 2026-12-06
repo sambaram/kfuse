@@ -6,8 +6,9 @@ credentials and enforces real-time session and persistent daily USD budgets on
 streamed and non-streamed usage. It routes Anthropic, OpenAI, Gemini,
 OpenRouter, xAI Grok, and user-defined custom upstreams, detects repeated
 agent retry payloads before forwarding, and writes sanitized state and audit
-records. Commercial control-plane code is isolated in a separate archived
-module and is not part of the OSS binary. `kfuse run` launches a child process behind the proxy;
+records. The enterprise control plane is a separate private repository
+(`kfuse-cloud`) and is not part of this module or the OSS binary. `kfuse run`
+launches a child process behind the proxy;
 `kfuse serve` exposes the same proxy on a fixed loopback port; `kfuse topup`
 raises running session and daily ceilings without a restart; `kfuse status`,
 `kfuse watch`, and `kfuse audit` inspect local accounting. A published
@@ -25,7 +26,9 @@ cmd/kfuse/receipt.go    kfuse receipt ASCII spend/savings summary
 internal/receipt/receipt.go  ASCII receipt renderer
 internal/state/ledger.go     In-memory micro-USD accounting + periodic flush
 internal/extensions/hooks.go Optional commercial extension boundary
-internal/telemetry/telemetry.go Opt-in aggregate impact upload
+internal/cloud/cloud.go      Optional kfuse-cloud client: credentials, policy
+                             lock, sanitized event uploads
+cmd/kfuse/cloud.go      kfuse login/logout and control-plane session wiring
 internal/share/share.go      Sanitized social sharing card
 cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
 cmd/kfuse/watch.go      kfuse watch config/state/log wiring
@@ -63,11 +66,51 @@ scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
 scripts/install_test.sh     Offline installer matrix + local-release checksum tests
 demo.tape                   VHS recording of redaction + budget hard stop
 scripts/demo-agent/         Deterministic mock agent used only by the tape
-enterprise-archive/         Separate commercial control-plane module, not OSS
 docs/configuration.md       Deep configuration reference
-docs/architecture.md        OSS architecture and invariants
-launch/                     Enterprise and go-to-market blueprints
+docs/architecture.md        OSS architecture, Open Core boundary, invariants
+.clinerules                 Agent rules enforcing the local-only boundary
 ```
+
+## Open Core boundary (dual repository)
+
+`kfuse` and `kfuse-cloud` are two independent Go modules with a one-way
+contract. This repository is the public, MIT-licensed data plane; the private
+`kfuse-cloud` repository is the enterprise control plane.
+
+```text
+kfuse (public, MIT)                   kfuse-cloud (private, proprietary)
+------------------------------------  ----------------------------------------
+Local data plane                      Global control plane
+Loopback reverse proxy                HTTPS API + admin dashboard
+Local budgets, loop breaker           Org/team policy, RBAC, SSO
+Local secret redaction + audit        Compliance log, exports, alerts
+No account, no background telemetry   Aggregated metadata only
+```
+
+Rules that must hold in this repository:
+
+1. **No control-plane code ships here.** No server, lease issuer, SSO/RBAC,
+   dashboard, database, or deployment manifest. Do not import, vendor, or copy
+   the private repository.
+2. **Exactly three outbound calls, only when configured.** If a user sets a
+   control plane URL and device token, the CLI may call:
+   - `POST /api/v1/auth/device` — enroll this device;
+   - `GET /api/v1/policy` — fetch organization policy to apply locally;
+   - `POST /api/v1/events` — upload sanitized metadata-only events.
+   Adding a fourth endpoint requires a spec change in `kfuse-cloud`, an update to
+   both repositories' `CLAUDE.md`, and a matching change here.
+3. **Local-first always wins.** Enforcement must work fully offline. Remote
+   policy may only tighten or annotate local behavior, must fail open to local
+   caps, and must never sit on the proxy request path.
+4. **Zero background telemetry by default.** Nothing leaves the machine without
+   explicit, revocable user configuration. No analytics, beacons, or account
+   prompts.
+5. **Metadata only on the wire.** Outbound payloads carry timestamps, event
+   types, provider/model labels, USD amounts, secret *types*, and action taken.
+   Never prompts, request bodies, source code, file paths, project names,
+   hostnames, user identity, IP addresses, or secret values.
+6. **MIT stays MIT.** No license keys, seat checks, trial expiry, phone-home
+   gating, or proprietary blobs in this repository.
 
 ## Request/response flow
 
@@ -81,7 +124,11 @@ launch/                     Enterprise and go-to-market blueprints
    `--port` overrides; `init` creates the config file and merges workspace
    agent guard rules; `topup` raises persisted allowances; `status`, `watch`,
    and `audit` read local state/audit without starting the proxy;
+   `login`/`logout` manage the optional control-plane credentials;
    `update-pricing` performs a synchronous catalog refresh and exits.
+   `kfuse -- <command>` is a shorthand for `kfuse run -- <command>`, and when no
+   config file exists at all the zero-config defaults are a `10.00` session
+   budget in `redact` mode (`config.ZeroConfigBudgetUSD`).
 2. The shared session loads and validates `~/.kfuse/pricing.json` before
    building the in-memory `state.Ledger`, `budget.Tracker`, `scanner.Scanner`,
    `guard.Detector`, sanitized `audit.Logger`, and `proxy.Server` with the
@@ -139,8 +186,8 @@ launch/                     Enterprise and go-to-market blueprints
      forwarded unchanged; the already-billed response finishes in full and a
      trip makes future requests receive 429.
 7. Child exit shuts the HTTP server down (3s grace), stops policy sync, ends
-   the persisted session, appends a `session_summary` audit event, flushes
-   enterprise alerts, then prints a summary
+   the persisted session, appends a `session_summary` audit event, flushes any
+   optional extension events, then prints a summary
    (including log/state/audit paths) to stderr. Live alerts never touch the
    child's terminal.
 8. `kfuse serve` uses the same session on `127.0.0.1:<port>` (default 8787),
@@ -165,9 +212,7 @@ launch/                     Enterprise and go-to-market blueprints
     the pre-flight input estimate for a blocked overrun. Receipts never contain
     prompts or secret values.
 12. `kfuse receipt` renders the local receipt, while `kfuse share` or
-    `receipt --share` renders an aggregate-only social card. First-time
-    `kfuse init` may ask once for explicit anonymous impact telemetry consent;
-    Enter defaults to no.
+    `receipt --share` renders an aggregate-only social card.
 
 ## Invariants — do not break these
 
@@ -282,15 +327,20 @@ launch/                     Enterprise and go-to-market blueprints
     exactly
     `{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}`
     and emits one `loop_trip` audit event when the breaker first trips.
-25. **Enterprise is a separate module.** The OSS build contains no
-    `kfuse-server`, lease issuer, remote policy client, SSO/RBAC, or Enterprise
-    dashboard. `internal/extensions` is the only optional commercial hook and
-    must degrade to local caps/audit when absent or failing.
-26. **Opt-in telemetry is aggregate-only.** `telemetry: false` is the default.
-    When explicitly enabled, only estimated saved USD, loop/secret-prevention
-    counts, and a normalized agent family are sent. No prompts, paths, project
-    names, models, hostnames, identity, IP fields, or secrets are included.
-    The request has a strict one-second timeout and runs off the proxy path.
+25. **The control plane is a separate repository.** This module contains no
+    `kfuse-cloud` server, lease issuer, SSO/RBAC, dashboard, or database code and
+    imports nothing from the private repository. `internal/extensions` is the
+    only optional commercial hook and must degrade to local caps/audit when
+    absent or failing. Outbound network calls are limited to the three endpoints
+    listed in "Open Core boundary", and nothing leaves the machine unless the
+    user explicitly configures a control plane URL and device token.
+26. **No telemetry, and the control plane is opt-in.** There is no telemetry
+    client and no default endpoint in this repository. `kfuse init` never
+    prompts. Outbound control-plane calls happen only after `kfuse login` writes
+    `~/.kfuse/cloud.json` (mode `0600`), and they are limited to
+    `GET /api/v1/policy` and `POST /api/v1/events`. `kfuse logout` removes the
+    file. Uploads carry metadata only and never prompts, bodies, paths,
+    identity, or secret values.
 27. **Grok is an explicit OpenAI-compatible route.** `/grok/...` maps only to
     the configured `grok_upstream` origin (default `https://api.x.ai`) with a
     `/v1` path; it must never derive an upstream from the request path.
@@ -326,6 +376,19 @@ launch/                     Enterprise and go-to-market blueprints
     Anthropic, OpenAI, Gemini/Google, and xAI/Grok entries, excludes variant and
     free models, preserves manually curated `fallbacks`, and retains
     `generated_at` when rates are unchanged so CI commits only real changes.
+34. **Organization policy is a floor, never a ceiling.** Policy Lock applies the
+    remote daily cap and mode so local flags, environment, and `.kfuse.yaml` can
+    be stricter but never weaker: the effective daily cap is the lower of the two
+    (the remote cap applies when the local cap is disabled), and the stricter of
+    `shadow < redact < block` wins. `scanner.PolicyOverride.Locked` lets the cloud
+    policy tighten a scanner started with `--mode shadow`. A failing or
+    unreachable control plane keeps the last known-good limits and never disables
+    enforcement.
+35. **Cloud uploads are bounded and off the request path.** The event reporter
+    holds at most `cloud.MaxQueuedEvents` events (drop-oldest), uploads at most
+    `cloud.MaxBatchEvents` per POST, and only flushes on a timer, on shutdown, or
+    when asked. Policy reads use bounded timeouts. Neither path may block, delay,
+    or fail a proxied request.
 34. **Hot top-ups are lock-safe and layered.** `kfuse topup` mutates state only
     through the advisory-locked store. `TopUpMeter` errors grant no extra
     allowance. Session top-ups apply only to sessions active at command time;
@@ -456,8 +519,11 @@ Current coverage is package-level:
   normalized arguments, successful/progressing calls, content/model separation,
   Anthropic, Responses, Gemini, and generic fallback fingerprints, disabled mode.
 - extensions: optional top-up/event hook boundary and fail-open local fallback.
-- telemetry: strict payload schema, opt-in config, HTTPS validation, agent-name
-  normalization, asynchronous delivery, and one-second timeout.
+- cloud: credential save/load/clear with mode `0600`, URL and token validation
+  that never echoes the token, policy fetch with `401`/`403`/`404` mapping,
+  metadata-only event payloads, no URL leakage on transport errors, the Policy
+  Lock table (cap and mode), bounded drop-oldest buffering, batch flushing, and
+  nil-reporter safety.
 - share: sanitized aggregate card with no paths, prompts, models, or secrets.
 - budget: concurrent pre-flight reservations, 80% session/daily soft warnings,
   custom pricing overrides, provider-reported cost precedence, and warning
@@ -477,19 +543,24 @@ Current coverage is package-level:
   session log instead of stderr, state/audit persistence, `serve` loopback
   lifecycle/banner/summary (including Gemini/OpenRouter endpoints), serve daily
   cap, hot top-up re-opening a tripped serve budget, watch frame/alert
-  rendering and cursor restore, invalid ports.
+  rendering and cursor restore, invalid ports, cloud Policy Lock tightening and
+  preserving local settings, fail-open on control-plane errors, and sanitized
+  event upload on shutdown.
 - pricing: catalog schema validation/canonicalization, OpenRouter provider
   filtering and rate normalization, stable `generated_at`, fallback
   preservation, ETag 304, atomic replacement, invalid-download rollback,
   non-blocking offline refresh, and fresh/stale boundaries.
-- config: defaults, missing file, flat YAML, allowlist list/repeated-key forms,
-  daily budget, Gemini/OpenRouter/Grok upstreams, custom_upstreams
-  mapping/merge, model_pricing two-level blocks/validation, `auto_update_pricing`
-  true/false/invalid, `receipt` true/false/invalid, loop/enterprise fields, env
+- config: defaults, missing file, zero-config default when no file exists,
+  flat YAML, allowlist list/repeated-key forms, daily budget,
+  Gemini/OpenRouter/Grok upstreams, `ANTHROPIC_UPSTREAM_URL` /
+  `OPENAI_UPSTREAM_URL` validation, custom_upstreams mapping/merge,
+  model_pricing two-level blocks/validation, `auto_update_pricing`
+  true/false/invalid, `receipt` true/false/invalid, loop fields, env
   override precedence and strict validation, port defaults/validation, invalid
   values.
-- cmd: command routing/help, `init` config creation/idempotence, telemetry
-  consent prompt defaults, share/receipt output, idempotent
+- cmd: command routing/help, `--` zero-config shorthand with the `$10.00`/redact
+  defaults, `login`/`logout` persistence, verification, rejection and idempotent
+  removal, `init` config creation/idempotence, share/receipt output, idempotent
   shell-profile aliases, OS-tailored snippets, workspace guard merge/context
   gating/malformed-file safety, `topup` validation/audit/concurrency, `receipt`
   home-state rendering, receipt config parsing, `--no-receipt`, status
@@ -512,10 +583,17 @@ call real provider APIs in tests.
   cursor on every exit and must not add color.
 - `state.Store`, `audit.Logger`, and the `internal/pricing` cache are the only
   persistence layers. Do not write request bodies, prompts, or candidate secret
-  values anywhere.
+  values anywhere. `internal/cloud` additionally owns `~/.kfuse/cloud.json` and
+  is the only control-plane client: do not add another outbound API call,
+  background uploader, or account prompt without updating
+  `docs/architecture.md`, `.clinerules`, and the private `kfuse-cloud` contract.
 - `main.version` stays a `var` so GoReleaser can inject the tag via ldflags.
   Release builds are CGO-free for darwin/amd64, darwin/arm64, linux/amd64, and
   windows/amd64; the tag workflow gates on `go vet` and `go test -race`.
 - Keep documentation in sync with behavior, especially pricing limitations,
   provider route defaults, the audit field set, and any change to the exact 429
   body or injected env variable names.
+- Keep `cmd/kfuse` and `internal/*` free of cloud code. A new outbound endpoint,
+  background upload, or account prompt is an architectural change: update
+  `CLAUDE.md`, `docs/architecture.md`, `.clinerules`, and the private
+  `kfuse-cloud` contract together.

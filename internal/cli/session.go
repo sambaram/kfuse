@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/sambaram/kfuse/internal/audit"
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/pricing"
@@ -18,7 +20,6 @@ import (
 	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
-	"github.com/sambaram/kfuse/internal/telemetry"
 )
 
 // sessionConfig is the shared configuration for a proxied kfuse session.
@@ -51,15 +52,18 @@ type sessionConfig struct {
 	LoopMode      string
 	// Extension is an optional commercial hook. It may provide quota
 	// allowances and receive sanitized events, but core enforcement stays local.
-	Extension          extensions.Hook
-	AgentType          string
-	Telemetry          bool
-	TelemetryEndpoint  string
-	TelemetryClient    *http.Client
-	TelemetryAllowHTTP bool
-	LogPath            string
-	StatePath          string
-	AuditPath          string
+	Extension extensions.Hook
+	AgentType string
+	// Cloud is an optional kfuse-cloud client. It applies organization policy
+	// as a floor and uploads sanitized metadata events off the request path.
+	Cloud *cloud.Client
+	// CloudPolicyTimeout and CloudRefreshInterval override the production
+	// timings, which keeps tests fast and deterministic.
+	CloudPolicyTimeout   time.Duration
+	CloudRefreshInterval time.Duration
+	LogPath              string
+	StatePath            string
+	AuditPath            string
 }
 
 // session wires the tracker, scanner, proxy, live-alert log, persistent state,
@@ -76,8 +80,14 @@ type session struct {
 	logPath   string
 	logErr    string
 	extension extensions.Hook
-	agentType string
-	telemetry *telemetry.Client
+	// cloud uploads sanitized metadata when the user ran `kfuse login`.
+	cloud       *cloud.Reporter
+	cloudClient *cloud.Client
+	cloudStop   chan struct{}
+	// localMode and localDailyBudgetUSD are the locally configured settings a
+	// cloud policy may only tighten.
+	localMode           scanner.Mode
+	localDailyBudgetUSD float64
 
 	state     *state.Store
 	ledger    *state.Ledger
@@ -106,25 +116,14 @@ func newSession(cfg sessionConfig) (*session, error) {
 	}
 
 	sess := &session{
-		ui:        ui,
-		alerts:    alerts,
-		live:      live,
-		logPath:   logPath,
-		logErr:    logErrText,
-		extension: cfg.Extension,
-		agentType: cfg.AgentType,
-	}
-	if cfg.Telemetry {
-		client, err := telemetry.NewClient(telemetry.Options{
-			Endpoint:  cfg.TelemetryEndpoint,
-			Client:    cfg.TelemetryClient,
-			AllowHTTP: cfg.TelemetryAllowHTTP,
-		})
-		if err != nil {
-			fmt.Fprintf(live, "[KFUSE] warning: anonymous telemetry disabled: %v\n", err)
-		} else {
-			sess.telemetry = client
-		}
+		ui:                  ui,
+		alerts:              alerts,
+		live:                live,
+		logPath:             logPath,
+		logErr:              logErrText,
+		extension:           cfg.Extension,
+		localMode:           cfg.Mode,
+		localDailyBudgetUSD: cfg.DailyBudgetUSD,
 	}
 
 	auditLog, err := audit.Open(cfg.AuditPath)
@@ -271,6 +270,11 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.handler = handler
+
+	// The optional control plane runs entirely off the proxy request path: one
+	// bounded policy read at startup, a periodic refresh, and an async event
+	// uploader. Any failure leaves local enforcement untouched.
+	sess.startCloud(cfg)
 
 	return sess, nil
 }
@@ -716,28 +720,29 @@ func sumIntCounts(counts map[string]int) int {
 	return total
 }
 
-// sendTelemetry launches one bounded, aggregate-only request. The caller only
-// waits after the proxy has stopped, so request latency is unaffected.
-func (s *session) sendTelemetry(data receipt.Data) <-chan error {
-	if s == nil || s.telemetry == nil {
-		return nil
-	}
-	return telemetry.SendAsync(s.telemetry, telemetry.Impact{
-		EstimatedSavedUSD: data.EstimatedSavedUSD,
-		LoopsBroken:       data.LoopsBroken,
-		SecretsPrevented:  data.SecretsRedacted + data.SecretsBlocked,
-		AgentType:         s.agentType,
-	})
-}
-
-// logAudit timestamps one sanitized event, offers it to an optional extension,
-// and appends it to the local audit log.
+// logAudit timestamps one sanitized event, offers it to an optional extension
+// and control plane, and appends it to the local audit log.
 func (s *session) logAudit(event audit.Event) {
 	if event.Timestamp == "" {
 		event.Timestamp = time.Now().Format(time.RFC3339)
 	}
 	if s.extension != nil {
 		s.extension.Record(extensions.Event{
+			Timestamp:          event.Timestamp,
+			EventType:          event.EventType,
+			Provider:           event.Provider,
+			Model:              event.Model,
+			EstimatedCostUSD:   event.EstimatedCostUSD,
+			SecretType:         event.SecretType,
+			ActionTaken:        event.ActionTaken,
+			FallbackModel:      event.FallbackModel,
+			RemainingBudgetUSD: event.RemainingUSD,
+		})
+	}
+	if s.cloud != nil {
+		// Metadata only: the cloud event type has no field for a prompt, body,
+		// path, identity, or secret value.
+		s.cloud.Record(cloud.Event{
 			Timestamp:          event.Timestamp,
 			EventType:          event.EventType,
 			Provider:           event.Provider,
@@ -826,6 +831,19 @@ func (s *session) shutdown(endLine string) {
 		if s.audit != nil {
 			_ = s.audit.Close()
 			s.audit = nil
+		}
+		if s.cloudStop != nil {
+			close(s.cloudStop)
+			s.cloudStop = nil
+		}
+		if s.cloud != nil {
+			// One bounded final flush; a slow control plane never blocks exit.
+			ctx, cancel := context.WithTimeout(context.Background(), cloud.DefaultTimeout)
+			if err := s.cloud.Close(ctx); err != nil {
+				fmt.Fprintf(s.live, "[KFUSE] warning: cloud event upload failed: %v\n", err)
+			}
+			cancel()
+			s.cloud = nil
 		}
 		if s.ledger != nil {
 			if err := s.ledger.Close(); err != nil {

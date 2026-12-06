@@ -21,8 +21,10 @@ go vet ./...
 ```
 
 `make test`, `make test-race`, and `make vet` are equivalent shortcuts. See
-[CLAUDE.md](CLAUDE.md) for architecture and invariants, and
-[docs/enterprise.md](docs/enterprise.md) for the optional control plane.
+[CLAUDE.md](CLAUDE.md) for architecture and invariants, [docs/architecture.md](docs/architecture.md)
+for the Open Core boundary, and [.clinerules](.clinerules) for the hard rules
+that keep this repository local-only. The enterprise control plane is a separate
+private repository and is not vendored or linked here.
 
 ## Core pull request rules
 

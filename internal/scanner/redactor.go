@@ -84,14 +84,20 @@ type RuleSpec struct {
 	Severity Mode
 }
 
-// PolicyOverride is the in-memory policy applied by an enterprise control
-// plane. An empty Mode clears any previous override and restores the local
-// mode. Allowlist and Rules replace the previous org-level sets; local config
-// entries are always retained underneath.
+// PolicyOverride is the in-memory policy applied by a control plane. An empty
+// Mode clears any previous override and restores the local mode. Allowlist and
+// Rules replace the previous org-level sets; local config entries are always
+// retained underneath.
+//
+// Locked forces Mode even when the scanner was created in shadow mode. The
+// remote Policy Lock sets it so a local `--mode shadow` cannot weaken a stricter
+// organization policy; the extension path leaves it false so a deliberate
+// shadow dry-run still wins.
 type PolicyOverride struct {
 	Mode      Mode
 	Allowlist []string
 	Rules     []RuleSpec
+	Locked    bool
 }
 
 // Scanner scans and optionally redacts outbound JSON payloads.
@@ -180,7 +186,7 @@ func (s *Scanner) SetPolicyOverride(override PolicyOverride) error {
 		if override.Mode != ModeRedact && override.Mode != ModeBlock && override.Mode != ModeShadow {
 			return fmt.Errorf("unknown scanner mode %q", override.Mode)
 		}
-		if s.baseMode != ModeShadow {
+		if s.baseMode != ModeShadow || override.Locked {
 			mode = override.Mode
 		}
 	}

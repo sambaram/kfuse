@@ -47,26 +47,35 @@ normalized arguments, and, in smart mode, an in-memory normalized error hash.
 Raw tool output is inspected only long enough to normalize and hash it; it is
 never written to state, audit, receipts, or logs. Transient `429`/`5xx`/timeout
 failures are not counted toward the breaker. Budget admission, pre-flight
-reservations, and daily caps are enforced locally even when an Enterprise
+reservations, and daily caps are enforced locally even when a kfuse-cloud
 control plane is unreachable.
 
-## Telemetry privacy
+## No telemetry, optional control plane
 
-Telemetry is **off by default**. Opt-in payloads contain only aggregate saved
-USD, loop/secret-prevention counts, and a coarse agent family. They contain
-no IP field, prompt, request body, path, hostname, user identity, model name,
-project name, or secret value. Requests use a one-second timeout and never
-block the agent.
+The client contains **no telemetry and no default endpoint**. Nothing is sent
+anywhere unless the user runs `kfuse login --cloud-url URL --token TOKEN`, which
+stores credentials in `~/.kfuse/cloud.json` (mode `0600`, never printed, never
+uploaded).
 
-The collector must be operated without IP logging; the client cannot prevent
-the network peer address from being visible to the receiving server.
+After an explicit login, two things happen and nothing else:
+
+- `GET /api/v1/policy` returns the organization policy, applied as a local
+  floor. It cannot weaken local limits.
+- `POST /api/v1/events` receives metadata only: timestamps, event types,
+  provider/model labels, USD amounts, secret types, and the action taken. It
+  never receives prompts, request or response bodies, source code, file paths,
+  project names, hostnames, user identity, or secret values.
+
+`kfuse logout` removes the credentials file. Policy and event calls are bounded,
+run off the proxy request path, and fail open to local enforcement.
 
 ## Enterprise boundary
 
-The MIT client contains a narrow extension hook. A separate commercial build
-may provide local-first quota leases and sanitized event delivery. Enterprise
-failures fail open to local policy. The archived control-plane prototype is not
-production software and is excluded from the OSS build.
+The MIT client contains a narrow extension hook (`internal/extensions`). A
+separate private build may provide local-first quota leases and sanitized event
+delivery. Extension failures fail open to local policy. The control plane itself
+is a separate private service (`kfuse-cloud`) and is never linked into this
+binary.
 
 ## Reporting a vulnerability
 

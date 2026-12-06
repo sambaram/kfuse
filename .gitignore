@@ -6,8 +6,6 @@ bin/
 
 # Local secrets
 *.env
-org-policy.yaml
-/kfuse-server-data/
 
 # Test/coverage output
 coverage.out

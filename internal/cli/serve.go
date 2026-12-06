@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
-	"github.com/sambaram/kfuse/internal/telemetry"
 )
 
 // ServeOptions configures the standalone loopback proxy used by IDE agents.
@@ -40,22 +40,24 @@ type ServeOptions struct {
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// Pricing cache controls. Empty path/URL/client use production defaults.
-	PricingCachePath   string
-	PricingURL         string
-	PricingClient      *http.Client
-	AutoUpdatePricing  bool
-	LoopThreshold      int
-	LoopWindowSec      int
-	LoopMode           string
-	Extension          extensions.Hook
-	AgentType          string
-	Telemetry          bool
-	TelemetryEndpoint  string
-	TelemetryClient    *http.Client
-	TelemetryAllowHTTP bool
-	LogPath            string
-	StatePath          string
-	AuditPath          string
+	PricingCachePath  string
+	PricingURL        string
+	PricingClient     *http.Client
+	AutoUpdatePricing bool
+	LoopThreshold     int
+	LoopWindowSec     int
+	LoopMode          string
+	Extension         extensions.Hook
+	AgentType         string
+	// Cloud is an optional kfuse-cloud client created by `kfuse login`.
+	Cloud *cloud.Client
+	// CloudPolicyTimeout and CloudRefreshInterval override the production
+	// timings, which keeps tests fast and deterministic.
+	CloudPolicyTimeout   time.Duration
+	CloudRefreshInterval time.Duration
+	LogPath              string
+	StatePath            string
+	AuditPath            string
 	// Ready, if non-nil, receives the bound address once the listener is up.
 	// Tests use it to connect before cancelling the context.
 	Ready func(addr net.Addr)
@@ -123,37 +125,36 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	}
 
 	sess, err := newSession(sessionConfig{
-		BudgetUSD:          opts.BudgetUSD,
-		DailyBudgetUSD:     opts.DailyBudgetUSD,
-		Mode:               opts.Mode,
-		Stderr:             opts.Stderr,
-		AnthropicUpstream:  opts.AnthropicUpstream,
-		OpenAIUpstream:     opts.OpenAIUpstream,
-		GeminiUpstream:     opts.GeminiUpstream,
-		OpenRouterUpstream: opts.OpenRouterUpstream,
-		GrokUpstream:       opts.GrokUpstream,
-		CustomUpstreams:    opts.CustomUpstreams,
-		Allowlist:          opts.Allowlist,
-		DowngradeAt:        opts.DowngradeAt,
-		FallbackModel:      opts.FallbackModel,
-		RulesDir:           opts.RulesDir,
-		ModelPricing:       opts.ModelPricing,
-		PricingCachePath:   opts.PricingCachePath,
-		PricingURL:         opts.PricingURL,
-		PricingClient:      opts.PricingClient,
-		AutoUpdatePricing:  opts.AutoUpdatePricing,
-		LoopThreshold:      opts.LoopThreshold,
-		LoopWindowSec:      opts.LoopWindowSec,
-		LoopMode:           opts.LoopMode,
-		Extension:          opts.Extension,
-		AgentType:          opts.AgentType,
-		Telemetry:          opts.Telemetry,
-		TelemetryEndpoint:  opts.TelemetryEndpoint,
-		TelemetryClient:    opts.TelemetryClient,
-		TelemetryAllowHTTP: opts.TelemetryAllowHTTP,
-		LogPath:            opts.LogPath,
-		StatePath:          opts.StatePath,
-		AuditPath:          opts.AuditPath,
+		BudgetUSD:            opts.BudgetUSD,
+		DailyBudgetUSD:       opts.DailyBudgetUSD,
+		Mode:                 opts.Mode,
+		Stderr:               opts.Stderr,
+		AnthropicUpstream:    opts.AnthropicUpstream,
+		OpenAIUpstream:       opts.OpenAIUpstream,
+		GeminiUpstream:       opts.GeminiUpstream,
+		OpenRouterUpstream:   opts.OpenRouterUpstream,
+		GrokUpstream:         opts.GrokUpstream,
+		CustomUpstreams:      opts.CustomUpstreams,
+		Allowlist:            opts.Allowlist,
+		DowngradeAt:          opts.DowngradeAt,
+		FallbackModel:        opts.FallbackModel,
+		RulesDir:             opts.RulesDir,
+		ModelPricing:         opts.ModelPricing,
+		PricingCachePath:     opts.PricingCachePath,
+		PricingURL:           opts.PricingURL,
+		PricingClient:        opts.PricingClient,
+		AutoUpdatePricing:    opts.AutoUpdatePricing,
+		LoopThreshold:        opts.LoopThreshold,
+		LoopWindowSec:        opts.LoopWindowSec,
+		LoopMode:             opts.LoopMode,
+		Extension:            opts.Extension,
+		AgentType:            opts.AgentType,
+		Cloud:                opts.Cloud,
+		CloudPolicyTimeout:   opts.CloudPolicyTimeout,
+		CloudRefreshInterval: opts.CloudRefreshInterval,
+		LogPath:              opts.LogPath,
+		StatePath:            opts.StatePath,
+		AuditPath:            opts.AuditPath,
 	})
 	if err != nil {
 		_ = listener.Close()
@@ -195,8 +196,6 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 
 	stats := sess.handler.Stats()
 	snapshot := sess.tracker.Snapshot()
-	telemetryData := sess.receiptData()
-	telemetryDone := sess.sendTelemetry(telemetryData)
 	summary := ServeSummary{
 		SpentUSD:         snapshot.SpentUSD,
 		BudgetUSD:        snapshot.LimitUSD,
@@ -223,12 +222,6 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	sess.shutdown(fmt.Sprintf("[KFUSE] serve stopped: spend=$%.6f tripped=%t secrets=%d requests=%d",
 		snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught, stats.Requests))
 	printServeSummary(sess.ui, summary)
-	if telemetryDone != nil {
-		select {
-		case <-telemetryDone:
-		case <-time.After(telemetry.Timeout + 100*time.Millisecond):
-		}
-	}
 	return summary, serveFailure
 }
 

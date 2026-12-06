@@ -27,8 +27,10 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"share", "--help"}, "kfuse share"},
 		{[]string{"watch", "--help"}, "kfuse watch"},
 		{[]string{"audit", "--help"}, "kfuse audit"},
+		{[]string{"login", "--help"}, "kfuse login"},
+		{[]string{"logout", "--help"}, "kfuse logout"},
 		{[]string{"update-pricing", "--help"}, "kfuse update-pricing"},
-		{[]string{"version"}, "kfuse 0.1.9"},
+		{[]string{"version"}, "kfuse 0.2.0"},
 	}
 	for _, test := range tests {
 		var stdout, stderr bytes.Buffer
@@ -173,5 +175,69 @@ func TestCLIFlagsOverrideProjectConfig(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "budget $9.00 | mode redact") {
 		t.Fatalf("CLI flags did not win over .kfuse.yaml:\n%s", stderr.String())
+	}
+}
+
+// TestDashDashWithoutCommand proves `kfuse -- ...` routes to run without a
+// subcommand spelling.
+func TestDashDashWithoutCommand(t *testing.T) {
+	setTempHome(t)
+	chdirForTest(t, t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("run(--) = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "no command supplied") {
+		t.Fatalf("missing command message:\n%s", stderr.String())
+	}
+}
+
+// TestDashDashRunsWithZeroConfigDefaults proves `kfuse -- <cmd>` works before
+// `kfuse init` and applies the $10.00 / redact zero-config defaults.
+func TestDashDashRunsWithZeroConfigDefaults(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_ZEROCONF_HELPER") == "1" {
+		return
+	}
+	home := setTempHome(t)
+	chdirForTest(t, t.TempDir())
+	t.Setenv("GO_WANT_KFUSE_ZEROCONF_HELPER", "1")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--", os.Args[0], "-test.run=TestDashDashRunsWithZeroConfigDefaults"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(-- cmd) = %d, stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "of $10.00") {
+		t.Fatalf("zero-config budget was not $10.00:\n%s", stderr.String())
+	}
+	logPath := filepath.Join(home, ".kfuse", "latest.log")
+	logText, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read live log: %v", err)
+	}
+	if !strings.Contains(string(logText), "budget $10.00 | mode redact") {
+		t.Fatalf("zero-config defaults missing from the session log:\n%s", logText)
+	}
+}
+
+// TestLeadingFlagRoutesToRun proves `kfuse --budget 5 -- claude` reaches the run
+// command instead of being reported as an unknown command.
+func TestLeadingFlagRoutesToRun(t *testing.T) {
+	setTempHome(t)
+	chdirForTest(t, t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--budget", "1.00", "--"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("run(--budget 1.00 --) = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "no command supplied") {
+		t.Fatalf("the run command was not reached:\n%s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--nope"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("run(--nope) = %d, want 2", code)
 	}
 }

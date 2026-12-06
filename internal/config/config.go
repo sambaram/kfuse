@@ -20,9 +20,12 @@ import (
 )
 
 const (
-	// DefaultBudgetUSD is the conservative session budget used when no config
-	// value or CLI flag is supplied.
+	// DefaultBudgetUSD is the conservative session budget used when a config
+	// file sets no value and no CLI flag is supplied.
 	DefaultBudgetUSD = 2.00
+	// ZeroConfigBudgetUSD is the session budget applied when no configuration
+	// file exists at all, so `kfuse -- <command>` is useful before `kfuse init`.
+	ZeroConfigBudgetUSD = 10.00
 	// DefaultDailyBudgetUSD disables the persistent daily cap by default.
 	DefaultDailyBudgetUSD = 0.00
 	DefaultMode           = "redact"
@@ -50,6 +53,11 @@ const (
 	EnvDailyBudget = "KFUSE_DAILY_BUDGET"
 	EnvMode        = "KFUSE_MODE"
 	EnvPort        = "KFUSE_PORT"
+	// EnvAnthropicUpstream and EnvOpenAIUpstream point the built-in routes at
+	// an enterprise gateway (LiteLLM, Bedrock, Azure OpenAI, or a regional
+	// proxy) without editing a config file.
+	EnvAnthropicUpstream = "ANTHROPIC_UPSTREAM_URL"
+	EnvOpenAIUpstream    = "OPENAI_UPSTREAM_URL"
 )
 
 // Config is the effective kfuse configuration before CLI overrides.
@@ -93,9 +101,6 @@ type Config struct {
 	AutoUpdatePricing bool
 	// Receipt prints the compact end-of-session receipt for `kfuse run`.
 	Receipt bool
-	// Telemetry enables explicitly opted-in, anonymous aggregate impact
-	// reporting. It is false by default.
-	Telemetry bool
 }
 
 // ModelPricing is a user-supplied USD per million token rate set.
@@ -125,7 +130,6 @@ func Default() Config {
 		FallbackModel:      "",
 		AutoUpdatePricing:  true,
 		Receipt:            DefaultReceipt,
-		Telemetry:          false,
 	}
 }
 
@@ -188,10 +192,16 @@ func Load() (Config, error) {
 }
 
 // loadFrom is the testable core of Load. start is the directory used for
-// project config discovery; an empty value skips that layer.
+// project config discovery; an empty value skips that layer. When neither the
+// global nor a project file exists, the zero-config defaults apply so
+// `kfuse -- <command>` works before `kfuse init`.
 func loadFrom(start string) (Config, error) {
 	cfg := Default()
+	configured := false
 	if path, err := DefaultPath(); err == nil {
+		if _, statErr := os.Stat(path); statErr == nil {
+			configured = true
+		}
 		cfg, err = LoadFileOnto(path, cfg)
 		if err != nil {
 			return cfg, err
@@ -199,6 +209,7 @@ func loadFrom(start string) (Config, error) {
 	}
 	if start != "" {
 		if path := FindLocalPath(start); path != "" {
+			configured = true
 			var err error
 			cfg, err = LoadFileOnto(path, cfg)
 			if err != nil {
@@ -206,12 +217,15 @@ func loadFrom(start string) (Config, error) {
 			}
 		}
 	}
+	if !configured {
+		cfg.BudgetUSD = ZeroConfigBudgetUSD
+		cfg.Mode = DefaultMode
+	}
 	return ApplyEnv(cfg)
 }
 
-// ApplyEnv overlays validated KFUSE_BUDGET, KFUSE_DAILY_BUDGET, KFUSE_MODE, and
-// KFUSE_PORT values on cfg. Errors are safe to print at startup and never echo
-// the supplied value.
+// ApplyEnv overlays validated KFUSE_* and upstream gateway values on cfg.
+// Errors are safe to print at startup and never echo the supplied value.
 func ApplyEnv(cfg Config) (Config, error) {
 	return applyEnv(cfg, os.LookupEnv)
 }
@@ -244,6 +258,20 @@ func applyEnv(cfg Config, lookup func(string) (string, bool)) (Config, error) {
 			return cfg, fmt.Errorf("%s must be an integer between 1 and 65535", EnvPort)
 		}
 		cfg.Port = port
+	}
+	if raw, ok := lookup(EnvAnthropicUpstream); ok {
+		target := strings.TrimSpace(raw)
+		if err := validateUpstream(target); err != nil {
+			return cfg, fmt.Errorf("%s %v", EnvAnthropicUpstream, err)
+		}
+		cfg.AnthropicUpstream = target
+	}
+	if raw, ok := lookup(EnvOpenAIUpstream); ok {
+		target := strings.TrimSpace(raw)
+		if err := validateUpstream(target); err != nil {
+			return cfg, fmt.Errorf("%s %v", EnvOpenAIUpstream, err)
+		}
+		cfg.OpenAIUpstream = target
 	}
 	return cfg, nil
 }
@@ -565,12 +593,6 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: receipt must be true or false", path, lineNo)
 			}
 			cfg.Receipt = value
-		case "telemetry":
-			value, err := strconv.ParseBool(strings.ToLower(raw))
-			if err != nil {
-				return cfg, fmt.Errorf("%s:%d: telemetry must be true or false", path, lineNo)
-			}
-			cfg.Telemetry = value
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.

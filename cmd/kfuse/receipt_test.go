@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,6 +65,13 @@ func TestPrintReceiptReadsState(t *testing.T) {
 
 func TestReceiptCommandUsesHomeState(t *testing.T) {
 	home := setTempHome(t)
+	configDir := filepath.Join(home, ".kfuse")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte("budget: 2.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	statePath := filepath.Join(home, ".kfuse", "state.json")
 	store, err := state.New(state.Options{Path: statePath, LimitUSD: 2, SessionID: "home"})
 	if err != nil {

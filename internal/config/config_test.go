@@ -41,9 +41,6 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("default downgrade config = %+v", cfg)
 	}
-	if cfg.Telemetry {
-		t.Fatal("telemetry must be opt-in and default to false")
-	}
 }
 
 func TestShadowAndDowngradeConfig(t *testing.T) {
@@ -77,32 +74,75 @@ func TestShadowAndDowngradeConfig(t *testing.T) {
 	}
 }
 
-func TestTelemetryConfigIsOptIn(t *testing.T) {
-	for _, test := range []struct {
-		value string
-		want  bool
-	}{
-		{"false", false},
-		{"true", true},
-	} {
-		path := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(path, []byte("telemetry: "+test.value+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := LoadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if cfg.Telemetry != test.want {
-			t.Fatalf("telemetry=%t, want %t", cfg.Telemetry, test.want)
-		}
+func TestZeroConfigBudgetWhenNoFileExists(t *testing.T) {
+	setTempHome(t)
+	workspace := t.TempDir()
+
+	cfg, err := loadFrom(workspace)
+	if err != nil {
+		t.Fatalf("loadFrom() error: %v", err)
 	}
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("telemetry: maybe\n"), 0o600); err != nil {
+	if cfg.BudgetUSD != ZeroConfigBudgetUSD {
+		t.Fatalf("zero-config budget = %v, want %v", cfg.BudgetUSD, ZeroConfigBudgetUSD)
+	}
+	if cfg.Mode != DefaultMode {
+		t.Fatalf("zero-config mode = %q, want %q", cfg.Mode, DefaultMode)
+	}
+}
+
+func TestConfiguredBudgetWinsOverZeroConfigDefault(t *testing.T) {
+	home := setTempHome(t)
+	dir := filepath.Join(home, ".kfuse")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadFile(path); err == nil {
-		t.Fatal("invalid telemetry value was accepted")
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("budget: 3.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+
+	cfg, err := loadFrom(workspace)
+	if err != nil {
+		t.Fatalf("loadFrom() error: %v", err)
+	}
+	if cfg.BudgetUSD != 3.00 {
+		t.Fatalf("configured budget = %v, want 3.00", cfg.BudgetUSD)
+	}
+}
+
+func TestUpstreamEnvOverrides(t *testing.T) {
+	env := func(values map[string]string) func(string) (string, bool) {
+		return func(key string) (string, bool) {
+			value, ok := values[key]
+			return value, ok
+		}
+	}
+	cfg, err := applyEnv(Default(), env(map[string]string{
+		EnvAnthropicUpstream: "https://litellm.internal",
+		EnvOpenAIUpstream:    "  https://azure-gateway.internal  ",
+	}))
+	if err != nil {
+		t.Fatalf("applyEnv() error: %v", err)
+	}
+	if cfg.AnthropicUpstream != "https://litellm.internal" {
+		t.Fatalf("anthropic upstream = %q", cfg.AnthropicUpstream)
+	}
+	if cfg.OpenAIUpstream != "https://azure-gateway.internal" {
+		t.Fatalf("openai upstream = %q", cfg.OpenAIUpstream)
+	}
+
+	for _, test := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"anthropic with a path", EnvAnthropicUpstream, "https://gateway.internal/anthropic"},
+		{"openai not a URL", EnvOpenAIUpstream, "not-a-url"},
+		{"openai without a scheme", EnvOpenAIUpstream, "gateway.internal:8080"},
+	} {
+		if _, err := applyEnv(Default(), env(map[string]string{test.key: test.value})); err == nil {
+			t.Fatalf("%s was accepted", test.name)
+		}
 	}
 }
 
@@ -744,6 +784,25 @@ func TestFindLocalPathStopsAtGitRoot(t *testing.T) {
 		t.Fatalf("FindLocalPath did not prefer the nearest file: %q", got)
 	}
 
+	// A config above the repository root must never be picked up. This fixture
+	// is self-contained, so the boundary rule is checked on every platform
+	// regardless of where %TEMP% lives.
+	outer := t.TempDir()
+	inner := filepath.Join(outer, "inner")
+	if err := os.MkdirAll(filepath.Join(inner, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(inner, "deep")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outer, ProjectFileName), []byte("budget: 9.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindLocalPath(deep); got != "" {
+		t.Fatalf("FindLocalPath escaped the repository root to %q", got)
+	}
+
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, ProjectFileName), []byte("budget: 3.00\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -752,8 +811,33 @@ func TestFindLocalPathStopsAtGitRoot(t *testing.T) {
 	if err := os.Mkdir(child, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := FindLocalPath(child); got != "" {
+	if root := nearestGitRoot(outside); root != "" {
+		// The temporary directory can live inside an existing repository (for
+		// example a dotfiles repository in $HOME on Windows). The documented
+		// search then stops at that repository root, so the no-repository case
+		// cannot be exercised from here.
+		t.Logf("skipping the no-repository assertion: %s is inside the git repository %s", outside, root)
+	} else if got := FindLocalPath(child); got != "" {
 		t.Fatalf("FindLocalPath escaped the working directory without a git repo: %q", got)
+	}
+}
+
+// nearestGitRoot reports the nearest directory at or above start that contains
+// a .git entry, or "" when start is outside every repository.
+func nearestGitRoot(start string) string {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
 	}
 }
 

@@ -20,11 +20,11 @@ import (
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
-	"github.com/sambaram/kfuse/internal/telemetry"
 )
 
 // Options configures one kfuse session.
@@ -63,12 +63,14 @@ type Options struct {
 	LoopMode      string
 	// Extension is an optional commercial hook supplied by a private build.
 	Extension extensions.Hook
-	// AgentType is a sanitized label used only for opt-in telemetry.
-	AgentType          string
-	Telemetry          bool
-	TelemetryEndpoint  string
-	TelemetryClient    *http.Client
-	TelemetryAllowHTTP bool
+	// AgentType is a sanitized label used for quota leases and cloud events.
+	AgentType string
+	// Cloud is an optional kfuse-cloud client created by `kfuse login`.
+	Cloud *cloud.Client
+	// CloudPolicyTimeout and CloudRefreshInterval override the production
+	// timings, which keeps tests fast and deterministic.
+	CloudPolicyTimeout   time.Duration
+	CloudRefreshInterval time.Duration
 	// LogPath overrides the live-alert log location. Empty means
 	// ~/.kfuse/latest.log.
 	LogPath string
@@ -160,37 +162,36 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	// own stderr while they run. Sanitized alerts go to the session log and
 	// stderr is reserved for pre-launch notices and the post-exit summary.
 	sess, err := newSession(sessionConfig{
-		BudgetUSD:          opts.BudgetUSD,
-		DailyBudgetUSD:     opts.DailyBudgetUSD,
-		Mode:               opts.Mode,
-		Stderr:             opts.Stderr,
-		AnthropicUpstream:  opts.AnthropicUpstream,
-		OpenAIUpstream:     opts.OpenAIUpstream,
-		GeminiUpstream:     opts.GeminiUpstream,
-		OpenRouterUpstream: opts.OpenRouterUpstream,
-		GrokUpstream:       opts.GrokUpstream,
-		CustomUpstreams:    opts.CustomUpstreams,
-		Allowlist:          opts.Allowlist,
-		DowngradeAt:        opts.DowngradeAt,
-		FallbackModel:      opts.FallbackModel,
-		RulesDir:           opts.RulesDir,
-		ModelPricing:       opts.ModelPricing,
-		PricingCachePath:   opts.PricingCachePath,
-		PricingURL:         opts.PricingURL,
-		PricingClient:      opts.PricingClient,
-		AutoUpdatePricing:  opts.AutoUpdatePricing,
-		LoopThreshold:      opts.LoopThreshold,
-		LoopWindowSec:      opts.LoopWindowSec,
-		LoopMode:           opts.LoopMode,
-		Extension:          opts.Extension,
-		AgentType:          opts.AgentType,
-		Telemetry:          opts.Telemetry,
-		TelemetryEndpoint:  opts.TelemetryEndpoint,
-		TelemetryClient:    opts.TelemetryClient,
-		TelemetryAllowHTTP: opts.TelemetryAllowHTTP,
-		LogPath:            opts.LogPath,
-		StatePath:          opts.StatePath,
-		AuditPath:          opts.AuditPath,
+		BudgetUSD:            opts.BudgetUSD,
+		DailyBudgetUSD:       opts.DailyBudgetUSD,
+		Mode:                 opts.Mode,
+		Stderr:               opts.Stderr,
+		AnthropicUpstream:    opts.AnthropicUpstream,
+		OpenAIUpstream:       opts.OpenAIUpstream,
+		GeminiUpstream:       opts.GeminiUpstream,
+		OpenRouterUpstream:   opts.OpenRouterUpstream,
+		GrokUpstream:         opts.GrokUpstream,
+		CustomUpstreams:      opts.CustomUpstreams,
+		Allowlist:            opts.Allowlist,
+		DowngradeAt:          opts.DowngradeAt,
+		FallbackModel:        opts.FallbackModel,
+		RulesDir:             opts.RulesDir,
+		ModelPricing:         opts.ModelPricing,
+		PricingCachePath:     opts.PricingCachePath,
+		PricingURL:           opts.PricingURL,
+		PricingClient:        opts.PricingClient,
+		AutoUpdatePricing:    opts.AutoUpdatePricing,
+		LoopThreshold:        opts.LoopThreshold,
+		LoopWindowSec:        opts.LoopWindowSec,
+		LoopMode:             opts.LoopMode,
+		Extension:            opts.Extension,
+		AgentType:            opts.AgentType,
+		Cloud:                opts.Cloud,
+		CloudPolicyTimeout:   opts.CloudPolicyTimeout,
+		CloudRefreshInterval: opts.CloudRefreshInterval,
+		LogPath:              opts.LogPath,
+		StatePath:            opts.StatePath,
+		AuditPath:            opts.AuditPath,
 	})
 	if err != nil {
 		return Summary{}, err
@@ -292,7 +293,6 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	stats := sess.handler.Stats()
 	snapshot := sess.tracker.Snapshot()
 	receiptData := sess.receiptData()
-	telemetryDone := sess.sendTelemetry(receiptData)
 	summary := Summary{
 		ExitCode:         exitCode,
 		SpentUSD:         snapshot.SpentUSD,
@@ -322,12 +322,6 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	printSummary(sess.ui, summary)
 	if opts.Receipt {
 		receipt.Render(sess.ui, receiptData)
-	}
-	if telemetryDone != nil {
-		select {
-		case <-telemetryDone:
-		case <-time.After(telemetry.Timeout + 100*time.Millisecond):
-		}
 	}
 
 	if serverErr != nil {

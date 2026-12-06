@@ -13,6 +13,11 @@ project `.kfuse.yaml`, if any. Precedence is:
 existing configuration. `kfuse init --local` creates a commented project
 template in the current directory, also without overwriting.
 
+No file is required: when neither `~/.kfuse/config.yaml` nor `.kfuse.yaml`
+exists, kfuse runs with a `$10.00` session budget in `redact` mode, so
+`kfuse -- <command>` works immediately. Once a configuration file exists the
+built-in default is `2.00` (`kfuse init` writes `5.00` into its template).
+
 ## Starter configuration
 
 ```yaml
@@ -22,7 +27,6 @@ mode: redact              # redact, block, or shadow
 port: 8787
 
 receipt: true             # print an ASCII receipt after `kfuse run`
-telemetry: false          # anonymous aggregate impact reporting; opt-in only
 auto_update_pricing: true
 
 loop_threshold: 3
@@ -56,8 +60,8 @@ the global list. Invalid YAML or values fail startup with the file and line
 number.
 
 `kfuse init --local` writes a commented template with mode `0600`. It skips the
-global config, telemetry prompt, and workspace guard files, and never
-overwrites an existing `.kfuse.yaml`.
+global config and workspace guard files, and never overwrites an existing
+`.kfuse.yaml`.
 
 ## Environment variables
 
@@ -67,6 +71,12 @@ overwrites an existing `.kfuse.yaml`.
 | `KFUSE_DAILY_BUDGET` | Non-negative daily budget; `0` disables |
 | `KFUSE_MODE` | `redact`, `block`, or `shadow` |
 | `KFUSE_PORT` | Loopback port for `serve` |
+| `ANTHROPIC_UPSTREAM_URL` | Origin for the `/anthropic` route (LiteLLM, Bedrock proxy, Anthropic-compatible gateway) |
+| `OPENAI_UPSTREAM_URL` | Origin for the `/openai` route (LiteLLM, Azure OpenAI, OpenAI-compatible gateway) |
+
+The two upstream variables must be http(s) origins without a path, query,
+fragment, or user info. They take precedence over the config file and are
+overridden by an explicit `--budget`-style flag only where a flag exists.
 
 ## Commands and flags
 
@@ -287,31 +297,24 @@ custom_upstreams:
 The route `http://127.0.0.1:8787/custom/litellm/...` forwards to the configured
 origin. kfuse never derives an upstream from arbitrary request paths.
 
-## Telemetry privacy
+## Control plane (`kfuse login`)
 
-Telemetry is disabled unless the user explicitly opts in during `kfuse init` or
-sets:
+kfuse sends nothing anywhere by default. `kfuse login --cloud-url URL --token
+TOKEN` writes `~/.kfuse/cloud.json` (mode `0600`) and enables two optional
+behaviors for new sessions:
 
-```yaml
-telemetry: true
-```
+1. **Policy Lock** via `GET /api/v1/policy`. The organization
+   `daily_budget_usd` and `mode` are applied as a floor; a local flag or config
+   can be stricter, never weaker. Policy refreshes in the background every 30
+   seconds, and any failure falls back to the local limits.
+2. **Metadata-only reporting** via `POST /api/v1/events`: timestamps, event
+   types, provider and model labels, USD amounts, secret types, and the action
+   taken. Never prompts, request or response bodies, source code, file paths, or
+   secret values.
 
-The complete payload is:
-
-```json
-{
-  "estimated_saved_usd": 12.34,
-  "loops_broken": 7,
-  "secrets_prevented": 3,
-  "agent_type": "claude"
-}
-```
-
-Agent families are normalized to `claude`, `cline`, `cursor`, `codex`,
-`windsurf`, `continue`, `aider`, `gemini`, `api`, or `other`.
-
-The request has a strict one-second timeout. It is launched only after proxy
-accounting is complete, so it cannot add request-path latency.
+`kfuse logout` deletes the credentials file. There is no default endpoint, no
+background telemetry, and no implicit enrollment: device tokens are issued by
+your organization.
 
 ## Files
 
@@ -324,3 +327,4 @@ accounting is complete, so it cannot add request-path latency.
 | `~/.kfuse/latest.log` | Sanitized live alerts |
 | `~/.kfuse/pricing.json` | Validated provider catalog |
 | `~/.kfuse/rules/*.yaml` | Custom secret rules |
+| `~/.kfuse/cloud.json` | Optional control-plane credentials from `kfuse login` (mode `0600`) |

@@ -4,7 +4,7 @@ kfuse Community Edition is a zero-dependency Go process. It starts a loopback
 HTTP reverse proxy, inspects outbound requests, and accounts for provider usage
 without buffering complete SSE streams.
 
-## Open-core boundary
+## Open Core boundary
 
 The MIT repository builds exactly one release binary:
 
@@ -12,9 +12,43 @@ The MIT repository builds exactly one release binary:
 cmd/kfuse -> kfuse
 ```
 
-Enterprise control-plane prototypes are archived under `enterprise-archive/`.
-That directory is a separate Go module and is excluded from OSS build, test,
-vet, and release workflows.
+This repository is the data plane only. The enterprise control plane
+(`kfuse-cloud`) is a separate private repository with its own Go module,
+database, dashboard, and deployment lifecycle. No control-plane server, lease
+issuer, SSO/RBAC, or dashboard ships from here, and this module never imports
+the private repository.
+
+### Client to control-plane contract
+
+The only network dependency in the product is optional and explicit. Nothing is
+sent until the user runs `kfuse login --cloud-url URL --token TOKEN`, which stores
+credentials in `~/.kfuse/cloud.json` (mode 0600). Device tokens are issued by the
+organization through the control plane's admin surface; the CLI never enrolls
+itself.
+
+After login the CLI implements two of the three contract endpoints:
+
+| Method | Path | Purpose | CLI support |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/policy` | Organization policy, applied as a local floor | `kfuse login`, session startup, and a periodic refresh |
+| `POST` | `/api/v1/events` | Sanitized, metadata-only audit events | background batch reporter |
+| `POST` | `/api/v1/auth/device` | Device enrollment (server-owned) | not called by the CLI |
+
+Invariants of that contract:
+
+- Nothing is sent until the user configures it: no default endpoint, no implicit
+  enrollment, and no background telemetry.
+- No call sits on the proxy request path. Remote policy refreshes in the
+  background, and an unreachable or failing control plane falls back to the local
+  caps and the local audit log.
+- **Policy Lock.** A remote daily cap and mode are applied as a floor: local
+  flags, environment, or `.kfuse.yaml` may make enforcement stricter, never
+  weaker. `scanner.PolicyOverride.Locked` lets the cloud policy tighten even a
+  scanner started with `--mode shadow`.
+- Uploads are metadata only: timestamps, event types, provider and model labels,
+  USD amounts, secret *types*, and action taken. Prompts, request or response
+  bodies, source code, file paths, project names, hostnames, user identity, and
+  secret values never leave the machine.
 
 The OSS client exposes a narrow extension contract in
 `internal/extensions/hooks.go`:
@@ -29,7 +63,7 @@ type Hook interface {
 
 `extensions.Config` also gives the hook two safe host callbacks: `Spend()` for
 in-memory utilization and `ApplyPolicy()` for sanitized organization policy.
-An Enterprise build registers a `Factory` from an `init` function:
+A private build registers a `Factory` from an `init` function:
 
 ```go
 func init() { extensions.Register(NewEnterpriseHook) }
@@ -39,10 +73,9 @@ The OSS binary registers nothing, so `extensions.New` returns `(nil, nil)` and
 core enforcement continues. Core enforcement remains in the OSS module. A
 missing or failing extension falls back to local caps and local audit.
 
-The private build should live under the `github.com/sambaram/kfuse/...` import
-prefix (for example `github.com/sambaram/kfuse/enterprise`) so it can import
-`internal/extensions`, then add a build-tagged blank import file under
-`cmd/kfuse`:
+A private build that reuses `internal/extensions` must live under the
+`github.com/sambaram/kfuse/...` import prefix so the Go toolchain permits the
+internal import, then add a build-tagged blank import file under `cmd/kfuse`:
 
 ```go
 //go:build enterprise
@@ -51,6 +84,10 @@ package main
 
 import _ "github.com/sambaram/kfuse/enterprise/runtime"
 ```
+
+That private build is never published and is not part of the release pipeline in
+this repository. The control plane itself is a separate service; it does not
+link into the client.
 
 ## Request pipeline
 
@@ -173,11 +210,27 @@ override it, and user `model_pricing` overrides take precedence.
 Background refreshes are ETag-aware, non-blocking, bounded, and never run on the
 proxy request path.
 
-## Telemetry
+## Control plane and telemetry
 
-Opt-in telemetry is isolated in `internal/telemetry`. It sends aggregate impact
-totals with a one-second timeout after proxy work is complete. It never reads
-state files or receipt text and cannot carry project/model/prompt data.
+`kfuse login` stores `~/.kfuse/cloud.json` (mode 0600) and enables two optional
+behaviors, both off the proxy request path:
+
+1. **Policy Lock.** `GET /api/v1/policy` runs once at startup (bounded by
+   `cloud.StartupPolicyTimeout`) and then every `cloud.PolicyRefreshInterval`.
+   The returned `daily_budget_usd` and `mode` are applied as a floor, so local
+   flags and project config may be stricter but never weaker. A slow, failing, or
+   unauthorized control plane logs one warning and leaves local enforcement
+   untouched.
+2. **Metadata-only reporting.** Sanitized events enter a bounded, drop-oldest
+   queue (`cloud.MaxQueuedEvents`) and a background reporter uploads them in
+   batches of at most `cloud.MaxBatchEvents`. Shutdown makes one bounded flush
+   attempt; ingestion never blocks a request.
+
+There is no telemetry client in this repository and no default endpoint. Without
+`kfuse login` the CLI never contacts a control plane, and `kfuse init` never
+prompts for anything. The only other background request is the documented
+`auto_update_pricing` catalog fetch, which is read-only and can be disabled in
+config.
 
 ## Security invariants
 
@@ -187,4 +240,4 @@ state files or receipt text and cannot carry project/model/prompt data.
 - Fail closed on uninspectable protected request bodies.
 - Authentication headers and Gemini's `?key=` are excluded from scanning.
 - Content lengths are recalculated after every rewrite.
-- Enterprise failures fail open to local enforcement.
+- Control-plane failures fail open to local enforcement.

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/sambaram/kfuse/internal/budget"
@@ -18,11 +19,12 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.1.9"
+var version = "0.2.0"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
 Usage:
+  kfuse -- <command> [args...]        zero-config run; no init step needed
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
@@ -32,12 +34,14 @@ Usage:
   kfuse share
   kfuse watch
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
-  kfuse team
+  kfuse login --cloud-url URL --token TOKEN
+  kfuse logout
   kfuse update-pricing
   kfuse version
   kfuse help
 
 Examples:
+  kfuse -- claude
   kfuse run --budget 2.00 -- claude
   kfuse init --shell
   kfuse serve --port 8787 --daily-budget 10.00
@@ -87,21 +91,29 @@ directory or a parent, up to the git repository root):
 
 Precedence: CLI flags > environment > .kfuse.yaml > ~/.kfuse/config.yaml
 
+Without any config file, kfuse runs with a $10.00 session budget in redact mode,
+so "kfuse -- <command>" works before "kfuse init".
+
 Environment overrides (explicit CLI flags still win):
   KFUSE_BUDGET, KFUSE_DAILY_BUDGET, KFUSE_MODE, KFUSE_PORT
+  ANTHROPIC_UPSTREAM_URL, OPENAI_UPSTREAM_URL
+      origin of an enterprise gateway (LiteLLM, Bedrock, Azure OpenAI, proxy);
+      must be an http(s) origin without a path
 
 Local state and audit:
   ~/.kfuse/latest.log   sanitized live alerts
   ~/.kfuse/state.json   daily/session spend and finding counts
   ~/.kfuse/audit.jsonl  sanitized JSONL audit trail
   ~/.kfuse/pricing.json provider pricing cache (auto-updated every 12h)
+  ~/.kfuse/cloud.json   optional kfuse-cloud credentials from "kfuse login"
 `
 
 const runUsage = `Usage:
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] [--no-receipt] -- <command> [args...]
 
 Flags:
-  --budget USD        hard session spend limit (config default: 2.00)
+  --budget USD        hard session spend limit (config default: 2.00;
+                      $10.00 when no config file exists)
   --daily-budget USD  hard local-day spend limit across kfuse processes
                       (0 disables; config default: 0)
   --mode redact       replace secrets and allow the request (default)
@@ -130,7 +142,8 @@ Cursor. Point their custom base URL at:
 
 Flags:
   --port PORT         loopback port (config default: 8787)
-  --budget USD        hard session spend limit (config default: 2.00)
+  --budget USD        hard session spend limit (config default: 2.00;
+                      $10.00 when no config file exists)
   --daily-budget USD  hard local-day spend limit across kfuse processes
                       (0 disables; config default: 0)
   --mode redact       replace secrets and allow the request (default)
@@ -154,6 +167,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch args[0] {
+	case "--":
+		// Zero-config shorthand: `kfuse -- <command>` is `kfuse run -- <command>`.
+		// The preserved "--" stops flag parsing so the child command passes
+		// through untouched.
+		return runCommand(append([]string{"--"}, args[1:]...), stdout, stderr)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, topUsage)
 		return 0
@@ -178,15 +196,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return watchCommand(args[1:], stdout, stderr)
 	case "audit":
 		return auditCommand(args[1:], stdout, stderr)
-	case "team", "cloud":
-		return teamCommand(args[1:], stdout, stderr)
+	case "login":
+		return loginCommand(args[1:], stdout, stderr)
+	case "logout":
+		return logoutCommand(args[1:], stdout, stderr)
 	case "update-pricing":
 		return updatePricingCommand(args[1:], stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "kfuse: unknown command %q\n\n", args[0])
-		fmt.Fprint(stderr, topUsage)
-		return 2
 	}
+	// `kfuse --budget 5 -- claude` and `kfuse -- claude` are both shorthand for
+	// `kfuse run ...`. Any leading flag belongs to the run command.
+	if strings.HasPrefix(args[0], "-") {
+		return runCommand(args, stdout, stderr)
+	}
+	fmt.Fprintf(stderr, "kfuse: unknown command %q\n\n", args[0])
+	fmt.Fprint(stderr, topUsage)
+	return 2
 }
 
 func runCommand(args []string, stdout, stderr io.Writer) int {
@@ -278,7 +302,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
 		LoopMode:           cfg.LoopMode,
-		Telemetry:          cfg.Telemetry,
+		Cloud:              loadCloudClient(stderr),
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -395,7 +419,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
 		LoopMode:           cfg.LoopMode,
-		Telemetry:          cfg.Telemetry,
+		Cloud:              loadCloudClient(stderr),
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1

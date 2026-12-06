@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,8 +21,8 @@ port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
 model auto-downgrade disabled)
 if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
-On a terminal, first-time init asks once whether to opt into anonymous impact
-telemetry. Enter selects the default: no telemetry.
+Init never prompts and never enables network reporting; kfuse runs fully local
+until you explicitly run "kfuse login".
 
 Guard files (enabled by default) merge secret-file deny/ignore rules into the
 current workspace:
@@ -64,14 +63,6 @@ const localConfigTemplate = `# kfuse project overrides
 # downgrade_at: 0
 # fallback_model: ""
 `
-
-var (
-	telemetryPromptInput = io.Reader(os.Stdin)
-	telemetryPromptTTY   = func() bool {
-		info, err := os.Stdin.Stat()
-		return err == nil && info.Mode()&os.ModeCharDevice != 0
-	}
-)
 
 func initCommand(args []string, stdout, stderr io.Writer) int {
 	// Keep --help useful even when the home directory cannot be resolved.
@@ -151,11 +142,7 @@ func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writ
 		}
 	}
 
-	telemetryEnabled := false
-	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) && telemetryPromptTTY() {
-		telemetryEnabled = promptTelemetry(stdout)
-	}
-	created, err := writeDefaultConfig(path, telemetryEnabled)
+	created, err := writeDefaultConfig(path)
 	if err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
@@ -340,28 +327,9 @@ func appendShellBlock(path, block string) (bool, error) {
 	return true, nil
 }
 
-// promptTelemetry asks once during first-time init. Enter, EOF, and any answer
-// other than an explicit yes retain the privacy-preserving default.
-func promptTelemetry(stdout io.Writer) bool {
-	fmt.Fprint(stdout,
-		"Share anonymous impact totals with kfuse? [y/N]\n"+
-			"  Aggregate saved USD, loop/secret counts, and agent family only.\n"+
-			"  No prompts, secrets, paths, hostnames, models, or project names. ")
-	line, _ := bufio.NewReader(telemetryPromptInput).ReadString('\n')
-	if line == "" && telemetryPromptInput == os.Stdin {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
-		return true
-	default:
-		return false
-	}
-}
-
 // writeDefaultConfig creates path with mode 0600 if it does not exist. It
 // reports whether a new file was created; an existing file is never touched.
-func writeDefaultConfig(path string, telemetryEnabled bool) (bool, error) {
+func writeDefaultConfig(path string) (bool, error) {
 	if info, err := os.Stat(path); err == nil {
 		if info.IsDir() {
 			return false, fmt.Errorf("config path %s is a directory", path)
@@ -397,7 +365,6 @@ auto_update_pricing: true
 # Print a compact end-of-session receipt from "kfuse run". The standalone
 # "kfuse receipt" command works regardless of this setting.
 receipt: true
-telemetry: %t
 
 # Loop breaker: smart compares normalized error hashes, content-free keeps
 # command-only signatures, and exact uses full arguments.
@@ -436,7 +403,7 @@ fallback_model: ""
 #     cache_read: 0.125
 #     cache_write: 0
 
-`, initDefaultBudget, config.DefaultPort, telemetryEnabled)
+`, initDefaultBudget, config.DefaultPort)
 
 	if _, err := io.WriteString(f, content); err != nil {
 		_ = f.Close()

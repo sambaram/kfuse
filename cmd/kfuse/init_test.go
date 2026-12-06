@@ -31,9 +31,6 @@ func TestInitCreatesConfigWithDefaults(t *testing.T) {
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("auto-downgrade must default to disabled: %+v", cfg)
 	}
-	if cfg.Telemetry {
-		t.Fatal("created config must leave telemetry disabled by default")
-	}
 
 	out := stdout.String()
 	for _, want := range []string{
@@ -54,82 +51,30 @@ func TestInitCreatesConfigWithDefaults(t *testing.T) {
 	}
 }
 
-func TestTelemetryPromptDefaultsToNo(t *testing.T) {
-	previous := telemetryPromptInput
-	t.Cleanup(func() { telemetryPromptInput = previous })
-
-	for _, test := range []struct {
-		answer string
-		want   bool
-	}{
-		{"\n", false},
-		{"n\n", false},
-		{"yes\n", true},
-		{"Y\n", true},
-		{"maybe\n", false},
-	} {
-		telemetryPromptInput = strings.NewReader(test.answer)
-		var out bytes.Buffer
-		if got := promptTelemetry(&out); got != test.want {
-			t.Fatalf("answer %q -> %t, want %t", test.answer, got, test.want)
-		}
-		if !strings.Contains(out.String(), "[y/N]") ||
-			!strings.Contains(out.String(), "No prompts, secrets, paths") {
-			t.Fatalf("prompt is unclear: %s", out.String())
-		}
-	}
-}
-
-func TestInitWritesExplicitTelemetryConsent(t *testing.T) {
+func TestInitNeverWritesTelemetryConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".kfuse", "config.yaml")
-	created, err := writeDefaultConfig(path, true)
+	created, err := writeDefaultConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !created {
 		t.Fatal("config was not created")
 	}
-	cfg, err := config.LoadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.Telemetry {
-		t.Fatal("explicit telemetry consent was not written")
+	if strings.Contains(string(data), "telemetry") {
+		t.Fatalf("default config must not mention telemetry:\n%s", data)
 	}
-}
 
-func TestInitPromptsOnceForTelemetry(t *testing.T) {
-	previousInput, previousTTY := telemetryPromptInput, telemetryPromptTTY
-	t.Cleanup(func() {
-		telemetryPromptInput = previousInput
-		telemetryPromptTTY = previousTTY
-	})
-	path := filepath.Join(t.TempDir(), ".kfuse", "config.yaml")
 	workspace := t.TempDir()
-	telemetryPromptTTY = func() bool { return true }
-	telemetryPromptInput = strings.NewReader("y\n")
 	var stdout, stderr bytes.Buffer
 	if code := initCommandAt(path, workspace, []string{"--no-guard-files"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("init = %d, stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "[y/N]") {
-		t.Fatalf("telemetry prompt missing:\n%s", stdout.String())
-	}
-	cfg, err := config.LoadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.Telemetry {
-		t.Fatal("explicit yes did not enable telemetry")
-	}
-
-	stdout.Reset()
-	stderr.Reset()
-	if code := initCommandAt(path, workspace, []string{"--no-guard-files"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("second init = %d, stderr=%s", code, stderr.String())
-	}
 	if strings.Contains(stdout.String(), "[y/N]") {
-		t.Fatal("init prompted again for an existing config")
+		t.Fatalf("init must not prompt for anything:\n%s", stdout.String())
 	}
 }
 
