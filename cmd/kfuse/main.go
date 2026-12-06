@@ -32,6 +32,7 @@ Usage:
   kfuse share
   kfuse watch
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
+  kfuse team
   kfuse update-pricing
   kfuse version
   kfuse help
@@ -177,6 +178,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return watchCommand(args[1:], stdout, stderr)
 	case "audit":
 		return auditCommand(args[1:], stdout, stderr)
+	case "team", "cloud":
+		return teamCommand(args[1:], stdout, stderr)
 	case "update-pricing":
 		return updatePricingCommand(args[1:], stdout, stderr)
 	default:

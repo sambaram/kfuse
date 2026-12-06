@@ -95,6 +95,22 @@ Commit `.kfuse.yaml` when the whole team should share the same repository
 budget and loop policy. Values there override `~/.kfuse/config.yaml`, while
 CLI flags still take precedence.
 
+## kfuse for Teams & Enterprise
+
+kfuse is Open Core. Everything in this repository is the **Local CLI**: MIT
+licensed, offline, and complete on its own. Budgets, loop breaks, secret
+redaction, and audit logs run on your machine with no account and no telemetry.
+
+The private **Team Cloud** adds the org layer a single laptop cannot hold:
+
+- Org-wide USD budget caps and policy locks pushed to every developer.
+- Real-time Slack alerts for retry loops and secret leaks.
+- Centralized compliance audit logs across the whole team.
+
+The local CLI is all you need today: `kfuse team` prints the early-access
+details. We are onboarding a small pilot group first, so
+**[claim one of the 5 free pilot spots](https://tally.so/r/Vp0pvv)**.
+
 ## License
 
 MIT
