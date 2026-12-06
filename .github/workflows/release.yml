@@ -47,4 +47,4 @@ jobs:
           # Optional. When this repository secret is absent, GoReleaser's
           # skip_upload template keeps the Homebrew tap update disabled while
           # the GitHub Release still publishes normally.
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
