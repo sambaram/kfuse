@@ -147,10 +147,19 @@ model + tool name + normalized arguments + tool-error flag
 
 The default `smart` mode reduces shell commands to the executable and primary
 subcommand with flags and their values stripped, so `pytest`, `pytest -v`, and
-`pytest --tb=short` share one retry signature. File edit/write tools keep the
-exact primary hash and add a secondary `tool name + file path` signature that
-trips after more than five edits to the same file inside the window without a
-successful command in between.
+`pytest --tb=short` share one retry signature. It also normalizes tool error
+text (stripping paths, line/column numbers, memory addresses, timestamps, and
+durations), hashes it in memory, and combines it with the command fingerprint.
+Two consecutive identical failures trip; a changed error hash resets the
+command's counter. File edit/write tools keep the exact primary hash and add a
+secondary `tool name + file path` signature that trips after more than five
+edits to the same file inside the window without a successful command in
+between.
+
+`429`, `5xx`, and network-timeout responses are completed as transient: their
+observations are removed from the counters and the next identical retry gets
+bounded exponential backoff with deterministic jitter. `content-free` mode
+keeps command-only signatures; `exact` mode hashes full normalized arguments.
 
 Generic requests fall back to the last user/tool-result content. A bounded ring
 stores at most 4096 observations. Payload text is never retained after

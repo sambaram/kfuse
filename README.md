@@ -38,9 +38,18 @@ Loop detection is content-free and on by default. In `smart` mode, shell
 commands are fingerprinted by executable and primary subcommand with flags and
 their values stripped, so `pytest`, `pytest -v`, and `pytest --tb=short` share
 one retry signature while `npm test`, `go build`, `git push`, and `cargo check`
-stay distinct. Editing the same file more than five times in the window without
-a successful command in between also trips the breaker. Set `loop_mode: exact`
-in `~/.kfuse/config.yaml` to restore byte-identical argument matching.
+stay distinct. The tool result's error text is normalized in memory (file
+paths, line/column numbers, memory addresses, timestamps, and durations are
+removed) and hashed. Two consecutive identical failures trip the breaker; a
+changed error resets that command's counter so iterative debugging can
+continue. Editing the same file more than five times in the window without a
+successful command in between also trips.
+
+HTTP `429`, `5xx`, and network timeouts are treated as transient. They never
+count toward the breaker, and identical retries are spaced with bounded
+exponential backoff plus jitter. Set `loop_mode: content-free` in
+`~/.kfuse/config.yaml` for command-only fingerprints, or `loop_mode: exact` for
+byte-identical argument matching.
 
 ## Community vs Enterprise
 
@@ -78,6 +87,24 @@ kfuse run --shadow -- claude
 kfuse receipt
 ```
 
+## Project overrides
+
+Commit a `.kfuse.yaml` to give one repository its own limits. kfuse checks the
+working directory and, inside a git repository, walks up to the repository
+root, then applies the nearest file on top of `~/.kfuse/config.yaml`:
+
+```yaml
+budget: 10.00
+daily_budget: 25.00
+loop_threshold: 5
+loop_mode: smart
+```
+
+Unset keys keep their global or default value, and explicit CLI flags still
+win. Precedence is CLI flags > `KFUSE_*` environment variables >
+`.kfuse.yaml` > `~/.kfuse/config.yaml` > built-in defaults. Create a commented
+template with `kfuse init --local`; it never overwrites an existing file.
+
 ## Install
 
 macOS / Linux:
@@ -90,7 +117,7 @@ Windows PowerShell:
 
 ```powershell
 $install = irm https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install.ps1
-& ([scriptblock]::Create($install)) -Version v0.1.8
+& ([scriptblock]::Create($install)) -Version v0.1.9
 ```
 
 Or build from source:

@@ -1,10 +1,17 @@
 # Configuration
 
-kfuse reads `~/.kfuse/config.yaml` when it exists. Command-line flags override
-environment variables, which override the file.
+kfuse reads `~/.kfuse/config.yaml` when it exists, then overlays the nearest
+project `.kfuse.yaml`, if any. Precedence is:
 
-`kfuse init` creates the file with mode `0600` and never overwrites an existing
-configuration.
+1. Command-line flags
+2. `KFUSE_*` environment variables
+3. Project `.kfuse.yaml`
+4. `~/.kfuse/config.yaml`
+5. Built-in defaults
+
+`kfuse init` creates the global file with mode `0600` and never overwrites an
+existing configuration. `kfuse init --local` creates a commented project
+template in the current directory, also without overwriting.
 
 ## Starter configuration
 
@@ -20,12 +27,37 @@ auto_update_pricing: true
 
 loop_threshold: 3
 loop_window_sec: 60
-loop_mode: smart         # smart (default) or exact
+loop_mode: smart         # smart (default), content-free, or exact
 
 # Optional automatic model downgrade; disabled by default
 downgrade_at: 0
 fallback_model: ""
 ```
+
+## Project overrides
+
+Put a `.kfuse.yaml` in a repository to override global values for commands run
+there. kfuse checks the current working directory and, inside a git repository,
+walks up to the repository root, applying the nearest file it finds. Without a
+git repository only the current directory is checked, so a stray file in a
+parent directory cannot change behavior.
+
+```yaml
+budget: 10.00
+daily_budget: 25.00
+loop_threshold: 5
+loop_mode: smart
+```
+
+Only keys present in the file change; everything else keeps the global or
+built-in value. `custom_upstreams` and `model_pricing` merge per key (a local
+entry replaces the same-named global entry), and `allowlist` entries append to
+the global list. Invalid YAML or values fail startup with the file and line
+number.
+
+`kfuse init --local` writes a commented template with mode `0600`. It skips the
+global config, telemetry prompt, and workspace guard files, and never
+overwrites an existing `.kfuse.yaml`.
 
 ## Environment variables
 
@@ -163,9 +195,24 @@ falls back to a content-free fingerprint of the last user/tool-result payload.
 primary subcommand with flags and their values stripped. `pytest`,
 `pytest -v`, and `pytest --tb=short` therefore share one retry signature, while
 `npm test`, `go build`, `git push`, and `cargo check` remain distinct. Smart
-mode also trips after more than five edits to the same file inside the window
-without a successful command in between. `loop_mode: exact` hashes the full
-normalized arguments exactly as before.
+mode also hashes the tool result's error text after removing volatile details
+such as file paths, line/column numbers, memory addresses, timestamps, and
+durations. Two consecutive identical failures of the same command trip
+immediately; if the normalized error changes, that command's counter resets so
+progress is visible. Editing the same file more than five times inside the
+window without a successful command in between also trips.
+
+HTTP `429`, `5xx`, and network timeout failures are transient. They are removed
+from the loop counters, and an identical retry receives bounded exponential
+backoff with jitter. Error text is normalized and hashed in memory only; it is
+never logged or persisted.
+
+For smart deterministic tool failures, the two-consecutive-error rule is the
+trip condition; `loop_threshold` still governs generic traffic and the
+`content-free`/`exact` modes.
+
+`loop_mode: content-free` keeps command-only signatures without error hashing.
+`loop_mode: exact` hashes the full normalized arguments exactly as before.
 
 Set either `loop_threshold` or `loop_window_sec` to `0` to disable detection.
 
@@ -270,7 +317,8 @@ accounting is complete, so it cannot add request-path latency.
 
 | Path | Purpose |
 | --- | --- |
-| `~/.kfuse/config.yaml` | Configuration |
+| `~/.kfuse/config.yaml` | Global configuration |
+| `.kfuse.yaml` | Project overrides (nearest, up to the git root) |
 | `~/.kfuse/state.json` | Daily/session spend and sanitized counters |
 | `~/.kfuse/audit.jsonl` | Append-only sanitized metadata |
 | `~/.kfuse/latest.log` | Sanitized live alerts |

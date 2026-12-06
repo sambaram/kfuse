@@ -28,7 +28,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"watch", "--help"}, "kfuse watch"},
 		{[]string{"audit", "--help"}, "kfuse audit"},
 		{[]string{"update-pricing", "--help"}, "kfuse update-pricing"},
-		{[]string{"version"}, "kfuse 0.1.8"},
+		{[]string{"version"}, "kfuse 0.1.9"},
 	}
 	for _, test := range tests {
 		var stdout, stderr bytes.Buffer
@@ -139,5 +139,39 @@ func TestInitCommandCreatesHomeConfig(t *testing.T) {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("init output missing %q:\n%s", want, stdout.String())
 		}
+	}
+}
+
+func TestCLIFlagsOverrideProjectConfig(t *testing.T) {
+	if os.Getenv("GO_WANT_KFUSE_CLI_HELPER") == "1" {
+		return
+	}
+	home := setTempHome(t)
+	globalDir := filepath.Join(home, ".kfuse")
+	if err := os.MkdirAll(globalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "config.yaml"),
+		[]byte("budget: 1.00\nmode: block\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workspace, ".kfuse.yaml"),
+		[]byte("budget: 2.00\nmode: block\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chdirForTest(t, workspace)
+	t.Setenv("GO_WANT_KFUSE_CLI_HELPER", "1")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"run", "--budget", "9.00", "--mode", "redact", "--no-receipt", "--",
+		os.Args[0], "-test.run=TestCLIFlagsOverrideProjectConfig",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run = %d, stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "budget $9.00 | mode redact") {
+		t.Fatalf("CLI flags did not win over .kfuse.yaml:\n%s", stderr.String())
 	}
 }

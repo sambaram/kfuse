@@ -15,7 +15,7 @@ import (
 )
 
 const initUsage = `Usage:
-  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false]
+  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
 port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
@@ -33,14 +33,37 @@ current workspace:
 Existing files are parsed and merged; they are never overwritten wholesale.
 Pass --guard-files explicitly to create both ignore files without context.
 
+Project configuration:
+  --local creates a commented .kfuse.yaml template in the current directory.
+  Values in it override ~/.kfuse/config.yaml for commands run in this
+  repository; unset keys keep the global value and CLI flags still win.
+  Only the local file is created; the global config and guard files are
+  skipped.
+
 Flags:
   --shell [SHELL]   append an automatic claude alias; auto-detects when omitted
   --guard-files     configure workspace guard files (default true)
   --no-guard-files  skip workspace guard files
+  --local           create a project .kfuse.yaml here (skips global init)
   -h, --help        show this help
 `
 
 const initDefaultBudget = "5.00"
+
+const localConfigTemplate = `# kfuse project overrides
+# Values here override ~/.kfuse/config.yaml for kfuse commands run in this
+# directory or below, up to the git repository root. Unset keys keep the
+# global value, and explicit CLI flags still win.
+#
+# budget: 1.00
+# daily_budget: 5.00
+# mode: redact
+# loop_threshold: 3
+# loop_window_sec: 60
+# loop_mode: smart
+# downgrade_at: 0
+# fallback_model: ""
+`
 
 var (
 	telemetryPromptInput = io.Reader(os.Stdin)
@@ -87,6 +110,7 @@ func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writ
 	shell := fs.String("shell", "", "zsh, bash, fish, powershell, or auto")
 	guardFiles := fs.Bool("guard-files", true, "configure agent deny/ignore rules in the current workspace")
 	noGuardFiles := fs.Bool("no-guard-files", false, "skip agent deny/ignore rule setup")
+	local := fs.Bool("local", false, "create a project .kfuse.yaml instead of the global config")
 	if err := fs.Parse(normalizedArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -96,6 +120,26 @@ func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writ
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "kfuse: init takes no positional arguments")
 		return 2
+	}
+	if *local {
+		if *shell != "" {
+			fmt.Fprintln(stderr, "kfuse: --local cannot be combined with --shell")
+			return 2
+		}
+		localPath := filepath.Join(workspace, config.ProjectFileName)
+		created, err := writeLocalConfig(localPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: %v\n", err)
+			return 1
+		}
+		if created {
+			fmt.Fprintf(stdout, "Created %s\n", localPath)
+		} else {
+			fmt.Fprintf(stdout, "Project config already exists at %s (left unchanged)\n", localPath)
+		}
+		fmt.Fprintln(stdout, "Values there override ~/.kfuse/config.yaml for commands run in this repo;")
+		fmt.Fprintln(stdout, "unset keys keep the global value and explicit CLI flags still win.")
+		return 0
 	}
 	selectedShell := ""
 	if *shell != "" {
@@ -355,7 +399,8 @@ auto_update_pricing: true
 receipt: true
 telemetry: %t
 
-# Semantic loop breaker: identical model + last user/tool_result payloads.
+# Loop breaker: smart compares normalized error hashes, content-free keeps
+# command-only signatures, and exact uses full arguments.
 # Set loop_threshold to 0 (or loop_window_sec to 0) to disable detection.
 loop_threshold: 3
 loop_window_sec: 60
@@ -400,6 +445,36 @@ fallback_model: ""
 	}
 	if err := f.Close(); err != nil {
 		return false, fmt.Errorf("close config %s: %w", path, err)
+	}
+	return true, nil
+}
+
+// writeLocalConfig creates a project-local .kfuse.yaml template when absent.
+// Like the global config it is never overwritten.
+func writeLocalConfig(path string) (bool, error) {
+	if info, err := os.Stat(path); err == nil {
+		if info.IsDir() {
+			return false, fmt.Errorf("local config path %s is a directory", path)
+		}
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("check local config %s: %w", path, err)
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("create local config %s: %w", path, err)
+	}
+	if _, err := io.WriteString(f, localConfigTemplate); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return false, fmt.Errorf("write local config %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return false, fmt.Errorf("close local config %s: %w", path, err)
 	}
 	return true, nil
 }

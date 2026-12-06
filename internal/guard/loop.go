@@ -6,6 +6,8 @@ package guard
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
 	"strconv"
@@ -16,7 +18,7 @@ import (
 
 const (
 	// DefaultThreshold is the number of identical payloads that trips the
-	// breaker.
+	// breaker for generic traffic and non-smart fingerprint modes.
 	DefaultThreshold = 3
 	// DefaultWindow is the sliding window over which repeats are counted.
 	DefaultWindow = 60 * time.Second
@@ -27,19 +29,37 @@ const (
 	// maxObservations bounds memory even when a broken agent sends requests
 	// continuously inside the configured window.
 	maxObservations = 4096
+	// maxFailureStates bounds consecutive-failure and transient-retry state.
+	maxFailureStates = 1024
+	// maxErrorTextBytes bounds in-memory error normalization work.
+	maxErrorTextBytes = 64 << 10
+	// Transient backoff starts at 250ms, doubles per consecutive transient
+	// response, and is capped at 2s before jitter.
+	backoffBase = 250 * time.Millisecond
+	backoffMax  = 2 * time.Second
 )
 
-// Mode controls how loop fingerprints normalize tool calls. Smart mode
-// collapses shell flag variants and tracks repeated edits to the same file;
-// exact mode hashes the full normalized arguments exactly as before.
+// Mode controls how loop fingerprints normalize tool calls.
 type Mode string
 
 const (
-	// ModeSmart is the default fingerprinting mode.
+	// ModeSmart is the default fingerprinting mode. Shell commands are
+	// collapsed to executable + primary subcommand and deterministic errors
+	// are compared through an in-memory normalized error hash.
 	ModeSmart Mode = "smart"
+	// ModeContentFree keeps command-only fingerprinting and never hashes
+	// error text. Flag variants collapse, but different errors on the same
+	// command share a signature.
+	ModeContentFree Mode = "content-free"
 	// ModeExact preserves byte-for-byte argument matching.
 	ModeExact Mode = "exact"
 )
+
+// TransientStatus reports whether an upstream HTTP status is retryable and
+// must not count toward the loop breaker (request timeout, rate limit, 5xx).
+func TransientStatus(code int) bool {
+	return code == 408 || code == 429 || code >= 500
+}
 
 var (
 	isoTimestampPattern = regexp.MustCompile(
@@ -52,13 +72,45 @@ var (
 		`(?i)\b((?:attempt|retry)(?:_?(?:count|number|num))?|tries|turn|iteration|loop)([ \t]*[:=#-]?[ \t]*)\d+\b`,
 	)
 	exitStatusPattern = regexp.MustCompile(`(?i)^exit[ \t]+(?:code|status)(?::|[ \t])[ \t]*[1-9]\d*\b`)
+
+	urlPattern         = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
+	windowsPathPattern = regexp.MustCompile(
+		`(?i)\b[A-Z]:\\[^\s"'<>|:]+(?:\\[^\s"'<>|:]+)*`,
+	)
+	unixPathPattern = regexp.MustCompile(
+		`(^|[\s("'=])(/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)`,
+	)
+	relativePathPattern = regexp.MustCompile(
+		`(^|[\s("'=])((?:\.{0,2}/)?(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]+)`,
+	)
+	fileNamePattern = regexp.MustCompile(
+		`(?i)\b[A-Za-z0-9._-]+\.(?:go|py|pyi|js|jsx|ts|tsx|mjs|cjs|java|kt|kts|c|h|cc|cpp|cxx|hpp|rs|rb|php|cs|swift|scala|sh|bash|zsh|fish|ps1|sql|ya?ml|json|toml|ini|cfg|conf|md|txt|log|lock|gradle|xml|html|css|scss|less)\b`,
+	)
+	lineColumnPattern = regexp.MustCompile(`\b\d+:\d+\b`)
+	lineSuffixPattern = regexp.MustCompile(`:\d{1,7}\b`)
+	lineNumberPattern = regexp.MustCompile(`(?i)\b(?:at\s+)?line\s+#?\d+\b`)
+	columnPattern     = regexp.MustCompile(`(?i)\bcolumn\s+#?\d+\b`)
+	memoryAddress     = regexp.MustCompile(`\b0x[0-9a-fA-F]+\b`)
+	durationPattern   = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
+	transientPattern  = regexp.MustCompile(
+		`(?i)\b(?:too many requests|rate[ -]?limit(?:ed| exceeded)?|internal server error|bad gateway|service unavailable|gateway timeout|timed out|deadline exceeded|connection reset|connection refused|temporarily unavailable|temporary failure|overloaded)\b`,
+	)
+	timeoutPattern = regexp.MustCompile(
+		`(?i)\b(?:(?:network|connection|request|read|write|operation|context|deadline|socket|i/o)\s+timeout|timeout\s+(?:after|exceeded|waiting))\b`,
+	)
+	transientStatusPattern = regexp.MustCompile(
+		`(?i)\b(?:http(?:\s+status)?|status(?:\s+code)?)\b[^\n]{0,12}\b(?:429|5\d{2})\b`,
+	)
+	errorCodePattern = regexp.MustCompile(
+		`(?i)\b(?:status|error)\s+code\b[^\n]{0,8}\b(?:429|5\d{2})\b`,
+	)
 )
 
 // Config configures a Detector. Threshold or Window <= 0 disables detection.
 type Config struct {
 	Threshold int
 	Window    time.Duration
-	// Mode is ModeSmart (default) or ModeExact.
+	// Mode is ModeSmart (default), ModeContentFree, or ModeExact.
 	Mode Mode
 	// Now is a test seam. nil means time.Now.
 	Now func() time.Time
@@ -76,6 +128,26 @@ type Signal struct {
 	First bool
 }
 
+// Token identifies one observation so the proxy can report the upstream
+// outcome without retaining request or error text.
+type Token struct {
+	id            uint64
+	key           [32]byte
+	hasKey        bool
+	counted       bool
+	toolTransient bool
+}
+
+// Decision is the result of inspecting one outbound request. Token must be
+// passed to Complete when the upstream response arrives. Backoff is a
+// jittered retry delay after a transient failure; it is zero otherwise.
+type Decision struct {
+	Signal  Signal
+	Tripped bool
+	Backoff time.Duration
+	Token   Token
+}
+
 // Detector counts fingerprint occurrences inside a sliding window.
 type Detector struct {
 	threshold int
@@ -83,19 +155,38 @@ type Detector struct {
 	mode      Mode
 	now       func() time.Time
 
-	mu         sync.Mutex
-	events     []observation
-	head       int
-	size       int
-	counts     map[[32]byte]int
-	fileCounts map[[32]byte]int
+	mu             sync.Mutex
+	events         []observation
+	head           int
+	size           int
+	counts         map[[32]byte]int
+	fileCounts     map[[32]byte]int
+	failures       map[[32]byte]failureState
+	transient      map[[32]byte]transientState
+	completed      map[uint64]struct{}
+	completedOrder []uint64
+	completedHead  int
+	nextID         uint64
 }
 
 type observation struct {
+	id           uint64
 	hash         [32]byte
 	secondary    [32]byte
 	hasSecondary bool
+	counted      bool
 	at           time.Time
+}
+
+type failureState struct {
+	errorHash [32]byte
+	count     int
+	at        time.Time
+}
+
+type transientState struct {
+	count int
+	at    time.Time
 }
 
 // New builds a detector. A nil-safe disabled detector is still returned so the
@@ -116,17 +207,23 @@ func New(cfg Config) *Detector {
 		capacity = maxObservations
 	}
 	mode := cfg.Mode
-	if mode != ModeExact {
+	switch mode {
+	case ModeSmart, ModeContentFree, ModeExact:
+	default:
 		mode = ModeSmart
 	}
 	return &Detector{
-		threshold:  threshold,
-		window:     cfg.Window,
-		mode:       mode,
-		now:        cfg.Now,
-		events:     make([]observation, capacity),
-		counts:     make(map[[32]byte]int),
-		fileCounts: make(map[[32]byte]int),
+		threshold:      threshold,
+		window:         cfg.Window,
+		mode:           mode,
+		now:            cfg.Now,
+		events:         make([]observation, capacity),
+		counts:         make(map[[32]byte]int),
+		fileCounts:     make(map[[32]byte]int),
+		failures:       make(map[[32]byte]failureState),
+		transient:      make(map[[32]byte]transientState),
+		completed:      make(map[uint64]struct{}),
+		completedOrder: make([]uint64, 0, maxObservations),
 	}
 }
 
@@ -135,16 +232,23 @@ func (d *Detector) Enabled() bool {
 	return d != nil && d.threshold > 0 && d.window > 0
 }
 
-// Observe fingerprints the outbound JSON body and records it. It returns the
-// signal and true when the same fingerprint has been seen at least Threshold
-// times inside the window.
+// Observe fingerprints the outbound JSON body and records it. It is the
+// compatibility wrapper for callers that do not need response completion.
 func (d *Detector) Observe(body []byte) (Signal, bool) {
+	decision := d.ObserveRequest(body)
+	return decision.Signal, decision.Tripped
+}
+
+// ObserveRequest fingerprints one outbound request and stages the loop
+// decision. The returned Token must be completed when the upstream response
+// arrives so transient 429/5xx failures can be discarded.
+func (d *Detector) ObserveRequest(body []byte) Decision {
 	if !d.Enabled() {
-		return Signal{}, false
+		return Decision{}
 	}
 	fp, ok := fingerprintForLoop(body, d.mode)
 	if !ok {
-		return Signal{}, false
+		return Decision{}
 	}
 	fp.content = normalizeVolatileContent(fp.content)
 	sum := sha256.Sum256([]byte(fp.model + "\x00" + fp.content))
@@ -162,19 +266,62 @@ func (d *Detector) Observe(body []byte) (Signal, bool) {
 	if d.size == len(d.events) {
 		d.expireOldest()
 	}
+
+	d.nextID++
+	token := Token{id: d.nextID, key: fp.key, hasKey: fp.hasKey}
+
+	// A request arriving after a transient failure is a retry, not evidence of
+	// a deterministic loop. Apply backoff; failures are not counted, while a
+	// successful retry proceeds and clears the transient streak.
+	backoff := time.Duration(0)
+	if fp.hasKey {
+		if d.transientCountLocked(fp.key, now) > 0 {
+			backoff = d.backoffLocked(fp.key, now)
+			if !fp.succeeded {
+				if fp.transient {
+					token.toolTransient = true
+					d.bumpTransientLocked(fp.key, now)
+				}
+				return Decision{
+					Signal:  Signal{Model: fp.model, Tool: fp.tool},
+					Backoff: backoff,
+					Token:   token,
+				}
+			}
+			delete(d.transient, fp.key)
+		}
+	}
+
+	// Tool-level transient failures (429, 5xx, timeout text) never enter the
+	// loop counters. The next identical request receives backoff.
+	if fp.transient {
+		token.toolTransient = true
+		if fp.hasKey {
+			d.bumpTransientLocked(fp.key, now)
+		}
+		return Decision{Signal: Signal{Model: fp.model, Tool: fp.tool}, Token: token}
+	}
+
 	if fp.commandSucceeded {
 		d.clearFileCountsLocked()
+	}
+	if fp.succeeded && fp.hasKey {
+		delete(d.failures, fp.key)
+		delete(d.transient, fp.key)
 	}
 
 	d.counts[sum]++
 	index := (d.head + d.size) % len(d.events)
 	d.events[index] = observation{
+		id:           token.id,
 		hash:         sum,
 		secondary:    secondary,
 		hasSecondary: fp.hasSecondary,
+		counted:      true,
 		at:           now,
 	}
 	d.size++
+	token.counted = true
 	count := d.counts[sum]
 
 	fileCount := 0
@@ -182,16 +329,165 @@ func (d *Detector) Observe(body []byte) (Signal, bool) {
 		d.fileCounts[secondary]++
 		fileCount = d.fileCounts[secondary]
 	}
-	primaryTripped := fp.trippable && count >= d.threshold
+	// Smart deterministic tool failures use the consecutive-error rule below
+	// rather than the fixed threshold. Generic traffic, content-free, and
+	// exact modes keep the windowed threshold.
+	primaryTripped := fp.trippable && count >= d.threshold &&
+		!(d.mode == ModeSmart && fp.hasKey)
 	fileTripped := fileCount >= FileEditTripCount
-	tripped := primaryTripped || fileTripped
+
+	consecutive := 0
+	consecutiveTripped := false
+	if d.mode == ModeSmart && fp.trippable && fp.hasKey {
+		state, ok := d.failures[fp.key]
+		if !ok || state.errorHash != fp.errorHash || now.Sub(state.at) > d.window {
+			state = failureState{errorHash: fp.errorHash, count: 1}
+		} else {
+			state.count++
+		}
+		state.at = now
+		if len(d.failures) >= maxFailureStates {
+			d.failures = make(map[[32]byte]failureState)
+		}
+		d.failures[fp.key] = state
+		consecutive = state.count
+		consecutiveTripped = consecutive >= 2
+	}
+
+	tripped := primaryTripped || fileTripped || consecutiveTripped
 	first := (primaryTripped && count == d.threshold) ||
-		(fileTripped && fileCount == FileEditTripCount)
+		(fileTripped && fileCount == FileEditTripCount) ||
+		(consecutiveTripped && consecutive == 2)
 	reported := count
 	if fileCount > reported {
 		reported = fileCount
 	}
-	return Signal{Model: fp.model, Tool: fp.tool, Count: reported, First: first}, tripped
+	if consecutive > reported {
+		reported = consecutive
+	}
+	return Decision{
+		Signal:  Signal{Model: fp.model, Tool: fp.tool, Count: reported, First: first},
+		Tripped: tripped,
+		Backoff: backoff,
+		Token:   token,
+	}
+}
+
+// Complete reports the upstream outcome for a previously observed request.
+// Transient responses remove the observation from the counters, reset the
+// deterministic failure streak, and raise the retry backoff. Raw error text is
+// never passed or retained here.
+func (d *Detector) Complete(token Token, transient bool) {
+	if d == nil || token.id == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, done := d.completed[token.id]; done {
+		return
+	}
+	d.rememberCompletedLocked(token.id)
+
+	if transient && token.counted {
+		for i := 0; i < d.size; i++ {
+			obs := &d.events[(d.head+i)%len(d.events)]
+			if obs.id != token.id || !obs.counted {
+				continue
+			}
+			d.counts[obs.hash]--
+			if d.counts[obs.hash] <= 0 {
+				delete(d.counts, obs.hash)
+			}
+			if obs.hasSecondary {
+				d.fileCounts[obs.secondary]--
+				if d.fileCounts[obs.secondary] <= 0 {
+					delete(d.fileCounts, obs.secondary)
+				}
+			}
+			obs.counted = false
+			obs.hasSecondary = false
+			break
+		}
+	}
+	if !token.hasKey {
+		return
+	}
+	if transient {
+		delete(d.failures, token.key)
+		d.bumpTransientLocked(token.key, d.now())
+		return
+	}
+	// A tool-level transient already raised the streak when the request was
+	// observed; keep it for one retry so the next request receives backoff.
+	if !token.toolTransient {
+		delete(d.transient, token.key)
+	}
+}
+
+func (d *Detector) transientCountLocked(key [32]byte, now time.Time) int {
+	state, ok := d.transient[key]
+	if !ok {
+		return 0
+	}
+	if now.Sub(state.at) > d.window {
+		delete(d.transient, key)
+		return 0
+	}
+	return state.count
+}
+
+func (d *Detector) bumpTransientLocked(key [32]byte, now time.Time) {
+	state := d.transient[key]
+	if state.count > 0 && now.Sub(state.at) > d.window {
+		state.count = 0
+	}
+	state.count++
+	state.at = now
+	if len(d.transient) >= maxFailureStates {
+		d.transient = make(map[[32]byte]transientState)
+	}
+	d.transient[key] = state
+}
+
+// backoffLocked returns a deterministic jittered exponential delay derived
+// from the retry key and streak. It never sleeps or stores plaintext.
+func (d *Detector) backoffLocked(key [32]byte, now time.Time) time.Duration {
+	count := d.transientCountLocked(key, now)
+	if count < 1 {
+		return 0
+	}
+	shift := count - 1
+	if shift > 3 {
+		shift = 3
+	}
+	delay := backoffBase << uint(shift)
+	if delay > backoffMax {
+		delay = backoffMax
+	}
+	material := make([]byte, 0, len(key)+2)
+	material = append(material, key[:]...)
+	material = append(material, byte(count), byte(count>>8))
+	sum := sha256.Sum256(material)
+	span := uint64(delay / 2)
+	jitter := time.Duration(binary.BigEndian.Uint64(sum[:8]) % (span + 1))
+	return delay + jitter
+}
+
+func (d *Detector) rememberCompletedLocked(id uint64) {
+	capacity := cap(d.completedOrder)
+	if capacity == 0 {
+		d.completed[id] = struct{}{}
+		return
+	}
+	if len(d.completedOrder) < capacity {
+		d.completedOrder = append(d.completedOrder, id)
+	} else {
+		old := d.completedOrder[d.completedHead]
+		delete(d.completed, old)
+		d.completedOrder[d.completedHead] = id
+		d.completedHead = (d.completedHead + 1) % capacity
+	}
+	d.completed[id] = struct{}{}
 }
 
 func (d *Detector) expireOldest() {
@@ -202,14 +498,16 @@ func (d *Detector) expireOldest() {
 	d.events[d.head] = observation{}
 	d.head = (d.head + 1) % len(d.events)
 	d.size--
-	d.counts[old.hash]--
-	if d.counts[old.hash] <= 0 {
-		delete(d.counts, old.hash)
-	}
-	if old.hasSecondary {
-		d.fileCounts[old.secondary]--
-		if d.fileCounts[old.secondary] <= 0 {
-			delete(d.fileCounts, old.secondary)
+	if old.counted {
+		d.counts[old.hash]--
+		if d.counts[old.hash] <= 0 {
+			delete(d.counts, old.hash)
+		}
+		if old.hasSecondary {
+			d.fileCounts[old.secondary]--
+			if d.fileCounts[old.secondary] <= 0 {
+				delete(d.fileCounts, old.secondary)
+			}
 		}
 	}
 }
@@ -259,6 +557,8 @@ func fingerprint(body []byte) (model, content string, ok bool) {
 }
 
 // loopFingerprint is the content-free key material for one outbound request.
+// Only hashes and sanitized labels leave this function; error text is hashed
+// and discarded.
 type loopFingerprint struct {
 	model     string
 	content   string
@@ -267,8 +567,19 @@ type loopFingerprint struct {
 	// hasSecondary marks repeated-file-edit tracking in smart mode.
 	secondary    string
 	hasSecondary bool
-	// commandSucceeded resets the repeated-file-edit counter.
+	// commandSucceeded resets repeated-file-edit state.
 	commandSucceeded bool
+	// succeeded resets the consecutive deterministic-failure streak for the
+	// same tool/command fingerprint.
+	succeeded bool
+	// transient marks a retryable tool error that must not be counted.
+	transient bool
+	// key identifies the command/tool fingerprint for consecutive-failure
+	// tracking and transient backoff.
+	key    [32]byte
+	hasKey bool
+	// errorHash is the normalized error hash used only in smart mode.
+	errorHash [32]byte
 }
 
 // fingerprintForLoop extracts a content-free loop key. A completed tool call is
@@ -301,7 +612,9 @@ func fingerprintForLoop(body []byte, mode Mode) (loopFingerprint, bool) {
 			trippable: outcome.err,
 		}
 		if mode != ModeExact {
-			applySmartFingerprint(&fp, outcome)
+			applyFingerprint(&fp, outcome, mode)
+		} else if outcome.err {
+			fp.transient = looksTransientError(outcome.output)
 		}
 		return fp, true
 	}
@@ -316,26 +629,108 @@ func fingerprintForLoop(body []byte, mode Mode) (loopFingerprint, bool) {
 	return loopFingerprint{model: payload.Model, content: "content\x00" + content, trippable: true}, true
 }
 
-// applySmartFingerprint collapses shell flag variants into an executable plus
-// primary-subcommand signature and adds a repeated-file-edit secondary key.
-// Non-command tools keep the exact primary hash.
-func applySmartFingerprint(fp *loopFingerprint, outcome toolOutcome) {
+// applyFingerprint collapses shell flag variants and, in smart mode, combines
+// the command fingerprint with a normalized error hash. Content-free mode
+// keeps command-only signatures; exact mode never reaches this function.
+func applyFingerprint(fp *loopFingerprint, outcome toolOutcome, mode Mode) {
+	exact := normalizeToolArguments(outcome.arguments)
+	if outcome.err {
+		fp.transient = looksTransientError(outcome.output)
+	}
+	base := ""
 	if isCommandTool(outcome.name, outcome.arguments) {
 		if command := extractCommand(outcome.arguments); command != "" {
-			if base := baseCommand(command); base != "" {
-				fp.content = "tool\x00" + outcome.name + "\x00smart\x00" +
-					base + "\x00" + strconv.FormatBool(outcome.err)
-				fp.commandSucceeded = !outcome.err
-				return
-			}
+			base = baseCommand(command)
 		}
 	}
-	if isFileEditTool(outcome.name) {
-		if path := extractFilePath(outcome.arguments); path != "" {
-			fp.secondary = outcome.name + "\x00" + path
-			fp.hasSecondary = true
+	if base != "" {
+		fp.key = sha256.Sum256([]byte("cmd\x00" + outcome.name + "\x00" + base))
+		fp.hasKey = true
+		fp.commandSucceeded = !outcome.err
+		fp.succeeded = !outcome.err
+		if mode == ModeContentFree {
+			fp.content = "tool\x00" + outcome.name + "\x00content-free\x00" +
+				base + "\x00" + strconv.FormatBool(outcome.err)
+			return
 		}
+		if outcome.err {
+			fp.errorHash = hashNormalizedError(outcome.output)
+			fp.content = "tool\x00" + outcome.name + "\x00smart\x00" + base +
+				"\x00err\x00" + hex.EncodeToString(fp.errorHash[:])
+		} else {
+			fp.content = "tool\x00" + outcome.name + "\x00smart\x00" + base + "\x00ok"
+		}
+		return
 	}
+
+	// Non-command tools, and command tools whose command could not be parsed.
+	path := ""
+	if mode == ModeSmart && isFileEditTool(outcome.name) {
+		path = extractFilePath(outcome.arguments)
+	}
+	switch {
+	case path != "":
+		fp.key = sha256.Sum256([]byte("file\x00" + outcome.name + "\x00" + path))
+		fp.hasKey = true
+		fp.secondary = outcome.name + "\x00" + path
+		fp.hasSecondary = true
+	case mode == ModeSmart:
+		fp.key = sha256.Sum256([]byte("args\x00" + outcome.name + "\x00" + exact))
+		fp.hasKey = true
+	}
+	if mode != ModeSmart {
+		return
+	}
+	fp.succeeded = !outcome.err
+	if outcome.err {
+		fp.errorHash = hashNormalizedError(outcome.output)
+		fp.content = "tool\x00" + outcome.name + "\x00smart-args\x00" + exact +
+			"\x00err\x00" + hex.EncodeToString(fp.errorHash[:])
+	} else {
+		fp.content = "tool\x00" + outcome.name + "\x00smart-args\x00" + exact + "\x00ok"
+	}
+}
+
+// normalizeErrorText removes volatile diagnostic noise before hashing. It
+// never leaves this package and its output is never persisted.
+func normalizeErrorText(text string) string {
+	if len(text) > maxErrorTextBytes {
+		text = text[:maxErrorTextBytes]
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	text = urlPattern.ReplaceAllString(text, "<url>")
+	text = windowsPathPattern.ReplaceAllString(text, "<path>")
+	text = unixPathPattern.ReplaceAllString(text, "$1<path>")
+	text = relativePathPattern.ReplaceAllString(text, "$1<path>")
+	text = fileNamePattern.ReplaceAllString(text, "<path>")
+	text = isoTimestampPattern.ReplaceAllString(text, "<timestamp>")
+	text = lineColumnPattern.ReplaceAllString(text, "<line>:<col>")
+	text = lineSuffixPattern.ReplaceAllString(text, ":<line>")
+	text = lineNumberPattern.ReplaceAllString(text, "line <line>")
+	text = columnPattern.ReplaceAllString(text, "column <column>")
+	text = memoryAddress.ReplaceAllString(text, "<addr>")
+	text = durationPattern.ReplaceAllString(text, "<duration>")
+	text = uuidPattern.ReplaceAllString(text, "<uuid>")
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func hashNormalizedError(text string) [32]byte {
+	return sha256.Sum256([]byte(normalizeErrorText(text)))
+}
+
+// looksTransientError recognizes retryable failures in tool output. The text
+// is inspected in memory only and never retained.
+func looksTransientError(text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	return transientPattern.MatchString(text) ||
+		transientStatusPattern.MatchString(text) ||
+		errorCodePattern.MatchString(text) ||
+		timeoutPattern.MatchString(text)
 }
 
 var commandToolNames = map[string]struct{}{
@@ -595,7 +990,10 @@ type toolOutcome struct {
 	paired    bool
 	name      string
 	arguments string
-	err       bool
+	// output is transient in-memory tool text used only for error hashing and
+	// transient classification. It is never logged or persisted.
+	output string
+	err    bool
 }
 
 type toolObject struct {
@@ -655,6 +1053,7 @@ func latestToolOutcome(messages []message, input json.RawMessage) (toolOutcome, 
 			paired:    paired,
 			name:      name,
 			arguments: call.arguments,
+			output:    toolOutputText(output),
 			err:       explicitError || toolOutputIsError(output),
 		}
 		found = true
@@ -817,6 +1216,47 @@ func normalizeToolArguments(raw string) string {
 		}
 	}
 	return strings.Join(strings.Fields(raw), " ")
+}
+
+// toolOutputText returns the most meaningful in-memory text for error hashing.
+// Structured tool errors commonly carry the message under error/message/stderr
+// rather than a text content part.
+func toolOutputText(raw json.RawMessage) string {
+	text := toolOutputTextRaw(raw)
+	if len(text) > maxErrorTextBytes {
+		return text[:maxErrorTextBytes]
+	}
+	return text
+}
+
+func toolOutputTextRaw(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var object map[string]json.RawMessage
+		if json.Unmarshal(raw, &object) == nil {
+			for _, key := range []string{
+				"error", "message", "stderr", "stdout", "output", "content",
+				"details", "detail",
+			} {
+				value, ok := object[key]
+				if !ok {
+					continue
+				}
+				var text string
+				if json.Unmarshal(value, &text) == nil && strings.TrimSpace(text) != "" {
+					return text
+				}
+			}
+		}
+		return trimmed
+	}
+	if text := extractContent(raw); text != "" {
+		return text
+	}
+	return trimmed
 }
 
 func toolOutputIsError(raw json.RawMessage) bool {

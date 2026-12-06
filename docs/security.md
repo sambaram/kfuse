@@ -43,9 +43,12 @@ boundary.
 ## Loop and budget enforcement
 
 Loop fingerprints are content-free SHA-256 hashes over the model, tool name,
-normalized arguments, and error flag. Payload text is never retained. Budget
-admission, pre-flight reservations, and daily caps are enforced locally even
-when an Enterprise control plane is unreachable.
+normalized arguments, and, in smart mode, an in-memory normalized error hash.
+Raw tool output is inspected only long enough to normalize and hash it; it is
+never written to state, audit, receipts, or logs. Transient `429`/`5xx`/timeout
+failures are not counted toward the breaker. Budget admission, pre-flight
+reservations, and daily caps are enforced locally even when an Enterprise
+control plane is unreachable.
 
 ## Telemetry privacy
 

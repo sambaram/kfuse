@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/guard"
@@ -43,6 +44,7 @@ const (
 
 type requestModelKey struct{}
 type requestDowngradeKey struct{}
+type requestLoopKey struct{}
 
 var requestModelPattern = regexp.MustCompile(`"model"[ \t]*:[ \t]*"([^"\\\x00-\x1f]{1,256})"`)
 
@@ -80,6 +82,8 @@ type Config struct {
 	FallbackModel string
 	Recorder      Recorder
 	Stderr        io.Writer
+	// Sleep is a test seam for transient retry backoff. nil means time.Sleep.
+	Sleep func(time.Duration)
 }
 
 // Stats is a sanitized snapshot of session counters.
@@ -111,6 +115,7 @@ type Server struct {
 	downgradeAt   float64
 	fallbackModel string
 	shadow        bool
+	sleep         func(time.Duration)
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -131,6 +136,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.Stderr == nil {
 		cfg.Stderr = io.Discard
+	}
+	if cfg.Sleep == nil {
+		cfg.Sleep = time.Sleep
 	}
 	if cfg.DowngradeAt < 0 || cfg.DowngradeAt > 1 || math.IsNaN(cfg.DowngradeAt) || math.IsInf(cfg.DowngradeAt, 0) {
 		return nil, fmt.Errorf("downgrade_at must be a ratio between 0 and 1")
@@ -171,6 +179,7 @@ func New(cfg Config) (*Server, error) {
 		downgradeAt:   cfg.DowngradeAt,
 		fallbackModel: cfg.FallbackModel,
 		shadow:        cfg.Scanner.Mode() == scanner.ModeShadow,
+		sleep:         cfg.Sleep,
 	}
 	for _, route := range router.Routes() {
 		route := route
@@ -193,6 +202,10 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 		Transport:     s.transport,
 		ErrorLog:      log.New(s.stderr, "[kfuse proxy] ", 0),
 		ModifyResponse: func(resp *http.Response) error {
+			if s.loop != nil {
+				s.loop.Complete(requestLoopTokenFromContext(resp.Request),
+					guard.TransientStatus(resp.StatusCode))
+			}
 			if fallback := requestDowngradeFromContext(resp.Request); fallback != "" {
 				resp.Header.Set(modelDowngradedHeader, fallback)
 			}
@@ -239,6 +252,9 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if s.loop != nil {
+				s.loop.Complete(requestLoopTokenFromContext(r), true)
+			}
 			fmt.Fprintf(s.stderr, "[KFUSE] upstream request failed: %v\n", err)
 			writeError(w, http.StatusBadGateway, "kfuse_upstream_error", "upstream API request failed", nil)
 		},
@@ -324,7 +340,13 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		// fingerprints contain only the model, tool name, normalized arguments,
 		// and error flag; generic traffic falls back to semantic content.
 		if s.loop != nil {
-			if signal, tripped := s.loop.Observe(body); tripped {
+			decision := s.loop.ObserveRequest(body)
+			if decision.Backoff > 0 && !s.shadow && s.sleep != nil {
+				s.sleep(decision.Backoff)
+			}
+			*r = *r.WithContext(context.WithValue(r.Context(), requestLoopKey{}, decision.Token))
+			if decision.Tripped {
+				signal := decision.Signal
 				if s.shadow {
 					s.observeShadowLoop(route.Name, signal.Model, signal.First)
 				} else {
@@ -768,6 +790,14 @@ func requestDowngradeFromContext(r *http.Request) string {
 	}
 	model, _ := r.Context().Value(requestDowngradeKey{}).(string)
 	return model
+}
+
+func requestLoopTokenFromContext(r *http.Request) guard.Token {
+	if r == nil {
+		return guard.Token{}
+	}
+	token, _ := r.Context().Value(requestLoopKey{}).(guard.Token)
+	return token
 }
 
 func shouldDowngrade(status budget.BudgetStatus, ratio float64) bool {

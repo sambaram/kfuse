@@ -432,6 +432,7 @@ func TestLoopModeConfig(t *testing.T) {
 	}{
 		{"default", "budget: 3.00\n", "smart", false},
 		{"exact", "loop_mode: exact\n", "exact", false},
+		{"content-free", "loop_mode: content-free\n", "content-free", false},
 		{"smart", "loop_mode: smart\n", "smart", false},
 		{"case insensitive", "loop_mode: SMART\n", "smart", false},
 		{"invalid", "loop_mode: fuzzy\n", "", true},
@@ -631,5 +632,202 @@ func TestConfigRejectsInvalidLoopAndEnterpriseValues(t *testing.T) {
 				t.Fatal("expected config error")
 			}
 		})
+	}
+}
+
+func TestLoadFileOntoOnlyOverridesPresentKeys(t *testing.T) {
+	base := Default()
+	base.BudgetUSD = 1.00
+	base.DailyBudgetUSD = 2.00
+	base.Mode = "block"
+	base.Port = 8080
+	base.LoopThreshold = 4
+	base.LoopMode = "exact"
+	base.CustomUpstreams = map[string]string{
+		"litellm": "http://127.0.0.1:4000",
+		"keep":    "https://keep.example",
+	}
+	base.ModelPricing = map[string]ModelPricing{
+		"gpt-5.4": {Input: 1, Output: 2},
+		"keep":    {Input: 3},
+	}
+	base.Allowlist = []string{"global-fixture"}
+
+	path := filepath.Join(t.TempDir(), ProjectFileName)
+	content := `budget: 3.50
+loop_threshold: 7
+loop_mode: smart
+custom_upstreams:
+  litellm: http://127.0.0.1:5000
+  extra: https://extra.example
+model_pricing:
+  gpt-5.4:
+    input: 5
+  new-model:
+    output: 6
+allowlist:
+  - local-fixture
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFileOnto(path, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 3.50 || cfg.LoopThreshold != 7 || cfg.LoopMode != "smart" {
+		t.Fatalf("project overrides = %+v", cfg)
+	}
+	if cfg.DailyBudgetUSD != 2.00 || cfg.Mode != "block" || cfg.Port != 8080 {
+		t.Fatalf("unset keys were reset: %+v", cfg)
+	}
+	if cfg.CustomUpstreams["litellm"] != "http://127.0.0.1:5000" ||
+		cfg.CustomUpstreams["keep"] != "https://keep.example" ||
+		cfg.CustomUpstreams["extra"] != "https://extra.example" {
+		t.Fatalf("custom upstreams = %v", cfg.CustomUpstreams)
+	}
+	if pricing := cfg.ModelPricing["gpt-5.4"]; pricing.Input != 5 || pricing.Output != 0 {
+		t.Fatalf("model pricing override = %+v", pricing)
+	}
+	if _, ok := cfg.ModelPricing["keep"]; !ok {
+		t.Fatalf("global model pricing was dropped: %v", cfg.ModelPricing)
+	}
+	if _, ok := cfg.ModelPricing["new-model"]; !ok {
+		t.Fatalf("new model pricing was not added: %v", cfg.ModelPricing)
+	}
+	if !slices.Equal(cfg.Allowlist, []string{"global-fixture", "local-fixture"}) {
+		t.Fatalf("allowlist = %v", cfg.Allowlist)
+	}
+	if base.CustomUpstreams["litellm"] != "http://127.0.0.1:4000" || len(base.ModelPricing) != 2 {
+		t.Fatalf("base config was mutated: %+v", base)
+	}
+}
+
+func TestLoadFileOntoRejectsInvalidProjectConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ProjectFileName)
+	if err := os.WriteFile(path, []byte("loop_threshold: many\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFileOnto(path, Default()); err == nil {
+		t.Fatal("invalid project config was accepted")
+	} else if !strings.Contains(err.Error(), ProjectFileName) {
+		t.Fatalf("error %q does not name the project config", err)
+	}
+}
+
+func TestFindLocalPathStopsAtGitRoot(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(repo, "service", "app")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindLocalPath(nested); got != "" {
+		t.Fatalf("FindLocalPath without a file = %q", got)
+	}
+
+	rootFile := filepath.Join(repo, ProjectFileName)
+	if err := os.WriteFile(rootFile, []byte("budget: 1.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindLocalPath(nested); got != rootFile {
+		t.Fatalf("FindLocalPath = %q, want %q", got, rootFile)
+	}
+
+	nearFile := filepath.Join(repo, "service", ProjectFileName)
+	if err := os.WriteFile(nearFile, []byte("budget: 2.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindLocalPath(nested); got != nearFile {
+		t.Fatalf("FindLocalPath did not prefer the nearest file: %q", got)
+	}
+
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, ProjectFileName), []byte("budget: 3.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(outside, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindLocalPath(child); got != "" {
+		t.Fatalf("FindLocalPath escaped the working directory without a git repo: %q", got)
+	}
+}
+
+func TestLoadLayersProjectOverGlobalConfig(t *testing.T) {
+	home := setTempHome(t)
+	globalDir := filepath.Join(home, ".kfuse")
+	if err := os.MkdirAll(globalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	globalFile := filepath.Join(globalDir, "config.yaml")
+	if err := os.WriteFile(globalFile, []byte(
+		"budget: 1.00\ndaily_budget: 2.00\nmode: block\nport: 8080\nloop_threshold: 4\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Global-only: no project file present.
+	project := t.TempDir()
+	cfg, err := loadFrom(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 1.00 || cfg.DailyBudgetUSD != 2.00 || cfg.Mode != "block" || cfg.Port != 8080 {
+		t.Fatalf("global-only config = %+v", cfg)
+	}
+
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(repo, "pkg", "agent")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ProjectFileName), []byte(
+		"budget: 3.00\nloop_threshold: 9\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadFrom(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 3.00 || cfg.LoopThreshold != 9 {
+		t.Fatalf("project overrides = %+v", cfg)
+	}
+	if cfg.DailyBudgetUSD != 2.00 || cfg.Mode != "block" || cfg.Port != 8080 {
+		t.Fatalf("project file reset global values: %+v", cfg)
+	}
+
+	// Environment overrides both files; explicit CLI flags then override env.
+	t.Setenv(EnvBudget, "4.00")
+	t.Setenv(EnvMode, "shadow")
+	cfg, err = loadFrom(nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 4.00 || cfg.Mode != "shadow" || cfg.LoopThreshold != 9 {
+		t.Fatalf("env/project layering = %+v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidProjectConfig(t *testing.T) {
+	setTempHome(t)
+	project := t.TempDir()
+	path := filepath.Join(project, ProjectFileName)
+	if err := os.WriteFile(path, []byte("budget 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadFrom(project)
+	if err == nil {
+		t.Fatal("invalid project config was accepted")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Fatalf("error %q does not name %s", err, path)
 	}
 }

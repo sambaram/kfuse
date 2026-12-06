@@ -266,11 +266,11 @@ func TestDetectorTripsOnRepeatedFailingToolCallWithNormalizedArguments(t *testin
 	for attempt, args := range arguments {
 		body := openAIToolBody("gpt-5.4", fmt.Sprintf("call_%d", attempt+1), "read_file", args, "Error: file range is invalid")
 		_, tripped := detector.Observe(body)
-		if attempt < len(arguments)-1 && tripped {
-			t.Fatalf("attempt %d tripped early", attempt+1)
+		if attempt == 0 && tripped {
+			t.Fatal("first attempt tripped")
 		}
-		if attempt == len(arguments)-1 && !tripped {
-			t.Fatal("same failing tool call with reordered arguments did not trip")
+		if attempt > 0 && !tripped {
+			t.Fatal("second identical normalized failure did not trip")
 		}
 	}
 }
@@ -289,19 +289,28 @@ func TestDetectorDoesNotTripOnRepeatedSuccessfulToolCall(t *testing.T) {
 func TestDetectorSeparatesSuccessAndFailureSignatures(t *testing.T) {
 	clock := startClock()
 	detector := newTestDetector(clock)
-	for attempt := 0; attempt < DefaultThreshold-1; attempt++ {
-		errorBody := openAIToolBody("gpt-5.4", fmt.Sprintf("error_%d", attempt), "run_tests", `{"package":"./..."}`, "exit code 1")
-		successBody := openAIToolBody("gpt-5.4", fmt.Sprintf("success_%d", attempt), "run_tests", `{"package":"./..."}`, "ok", false)
-		if _, tripped := detector.Observe(errorBody); tripped {
+	errorBody := func(id string) []byte {
+		return openAIToolBody("gpt-5.4", id, "run_tests", `{"package":"./..."}`, "exit code 1")
+	}
+	successBody := func(id string) []byte {
+		return openAIToolBody("gpt-5.4", id, "run_tests", `{"package":"./..."}`, "ok", false)
+	}
+
+	// Interleaved successes reset the consecutive deterministic-failure
+	// counter, so legitimate iteration is never blocked.
+	for attempt := 0; attempt < DefaultThreshold; attempt++ {
+		if _, tripped := detector.Observe(errorBody(fmt.Sprintf("error_%d", attempt))); tripped {
 			t.Fatalf("error retry %d tripped early", attempt+1)
 		}
-		if _, tripped := detector.Observe(successBody); tripped {
+		if _, tripped := detector.Observe(successBody(fmt.Sprintf("success_%d", attempt))); tripped {
 			t.Fatalf("successful retry %d tripped", attempt+1)
 		}
 	}
-	body := openAIToolBody("gpt-5.4", "error_final", "run_tests", `{"package":"./..."}`, "exit code 1")
-	if _, tripped := detector.Observe(body); !tripped {
-		t.Fatal("third failing tool call did not trip")
+	if _, tripped := detector.Observe(errorBody("error_final_1")); tripped {
+		t.Fatal("first consecutive error after progress tripped")
+	}
+	if _, tripped := detector.Observe(errorBody("error_final_2")); !tripped {
+		t.Fatal("two consecutive identical errors did not trip")
 	}
 }
 
@@ -332,11 +341,8 @@ func TestDetectorToolErrorWindowExpires(t *testing.T) {
 	if _, tripped := detector.Observe(openAIToolBody("gpt-5.4", "new_1", "run_tests", `{"package":"./internal/guard"}`, "Error: test failed")); tripped {
 		t.Fatal("old tool errors counted after the sliding window")
 	}
-	if _, tripped := detector.Observe(openAIToolBody("gpt-5.4", "new_2", "run_tests", `{"package":"./internal/guard"}`, "Error: test failed")); tripped {
-		t.Fatal("second fresh tool error tripped early")
-	}
-	if _, tripped := detector.Observe(openAIToolBody("gpt-5.4", "new_3", "run_tests", `{"package":"./internal/guard"}`, "Error: test failed")); !tripped {
-		t.Fatal("third fresh tool error did not trip")
+	if _, tripped := detector.Observe(openAIToolBody("gpt-5.4", "new_2", "run_tests", `{"package":"./internal/guard"}`, "Error: test failed")); !tripped {
+		t.Fatal("second fresh identical tool error did not trip")
 	}
 }
 
@@ -362,18 +368,16 @@ func TestDetectorPairsAnthropicAndResponsesToolErrors(t *testing.T) {
 		}`, id, id))
 	}
 
-	for i := 0; i < DefaultThreshold-1; i++ {
-		if _, tripped := detector.Observe(anthropic(fmt.Sprintf("toolu_%d", i))); tripped {
-			t.Fatal("Anthropic tool error tripped early")
-		}
-		if _, tripped := detector.Observe(responses(fmt.Sprintf("call_%d", i))); tripped {
-			t.Fatal("Responses tool error tripped early")
-		}
+	if _, tripped := detector.Observe(anthropic("toolu_0")); tripped {
+		t.Fatal("first Anthropic tool error tripped")
 	}
-	if _, tripped := detector.Observe(anthropic("toolu_final")); !tripped {
+	if _, tripped := detector.Observe(responses("call_0")); tripped {
+		t.Fatal("first Responses tool error tripped")
+	}
+	if _, tripped := detector.Observe(anthropic("toolu_1")); !tripped {
 		t.Fatal("repeated Anthropic failing tool call did not trip")
 	}
-	if _, tripped := detector.Observe(responses("call_final")); !tripped {
+	if _, tripped := detector.Observe(responses("call_1")); !tripped {
 		t.Fatal("repeated Responses failing tool call did not trip")
 	}
 }
@@ -390,10 +394,8 @@ func TestDetectorPairsGeminiFunctionCalls(t *testing.T) {
 			]
 		}`)
 	}
-	for attempt := 0; attempt < DefaultThreshold-1; attempt++ {
-		if _, tripped := detector.Observe(body()); tripped {
-			t.Fatalf("Gemini tool error retry %d tripped early", attempt+1)
-		}
+	if _, tripped := detector.Observe(body()); tripped {
+		t.Fatal("first Gemini tool error tripped")
 	}
 	if _, tripped := detector.Observe(body()); !tripped {
 		t.Fatal("repeated Gemini failing function call did not trip")
@@ -643,5 +645,326 @@ func TestSmartModeLeavesNonCommandToolsExact(t *testing.T) {
 		if _, tripped := detector.Observe(toolCallBody("gpt-5.4", "get_weather", args, "ok", false)); tripped {
 			t.Fatalf("distinct non-command arguments for %q were collapsed", city)
 		}
+	}
+}
+
+func TestTransientStatusClassification(t *testing.T) {
+	tests := []struct {
+		code int
+		want bool
+	}{
+		{408, true},
+		{429, true},
+		{500, true},
+		{502, true},
+		{503, true},
+		{599, true},
+		{200, false},
+		{302, false},
+		{400, false},
+		{404, false},
+	}
+	for _, test := range tests {
+		if got := TransientStatus(test.code); got != test.want {
+			t.Fatalf("TransientStatus(%d) = %t, want %t", test.code, got, test.want)
+		}
+	}
+}
+
+func TestNormalizeErrorText(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			"unix path and line",
+			"/home/alice/project/tests/test_api.py:42:7: AssertionError: expected 1 got 2",
+			"<path>:<line>:<col>: AssertionError: expected 1 got 2",
+		},
+		{
+			"relative path and line",
+			"internal/api/handler.go:5:2: compile error",
+			"<path>:<line>:<col>: compile error",
+		},
+		{
+			"bare file name and line",
+			"main.go:12: compile error",
+			"<path>:<line>: compile error",
+		},
+		{
+			"bare file name and column",
+			"handler_test.go:9:3: assertion failed",
+			"<path>:<line>:<col>: assertion failed",
+		},
+		{
+			"windows path and line",
+			`C:\work\main.go:9:1: syntax error`,
+			"<path>:<line>:<col>: syntax error",
+		},
+		{
+			"line and column words",
+			"line 42 column 7: error",
+			"line <line> column <column>: error",
+		},
+		{
+			"memory address",
+			"panic at 0xdeadbeef",
+			"panic at <addr>",
+		},
+		{
+			"timestamp",
+			"failed at 2026-12-05T10:11:12Z",
+			"failed at <timestamp>",
+		},
+		{
+			"duration",
+			"failed after 1.25s",
+			"failed after <duration>",
+		},
+		{
+			"url",
+			"GET https://example.com/a/b?x=1 failed",
+			"GET <url> failed",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := normalizeErrorText(test.in); got != test.want {
+				t.Fatalf("normalizeErrorText(%q) = %q, want %q", test.in, got, test.want)
+			}
+		})
+	}
+}
+
+func TestSmartModeNormalizesNearIdenticalErrors(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	failure := func(output string) []byte {
+		return toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest tests/test_api.py -q"}`, output, true)
+	}
+
+	first := failure("/home/alice/project/tests/test_api.py:42:7: AssertionError: expected 1 got 2")
+	second := failure("/home/bob/work/tests/test_api.py:99:3: AssertionError: expected 1 got 2")
+
+	if decision := detector.ObserveRequest(first); decision.Tripped {
+		t.Fatal("first normalized error tripped")
+	}
+	decision2 := detector.ObserveRequest(second)
+	if !decision2.Tripped {
+		t.Fatal("near-identical normalized errors did not trip at 2")
+	}
+	if !decision2.Signal.First || decision2.Signal.Count != 2 {
+		t.Fatalf("signal = %+v, want first trip at count 2", decision2.Signal)
+	}
+	if text := fmt.Sprintf("%+v", decision2); strings.Contains(text, "AssertionError") || strings.Contains(text, "/home/") {
+		t.Fatalf("decision leaked raw error text: %s", text)
+	}
+}
+
+func TestSmartModeChangingErrorResetsConsecutiveCounter(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	failure := func(output string) []byte {
+		return toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest"}`, output, true)
+	}
+
+	if _, tripped := detector.Observe(failure("AssertionError: expected 1 got 2")); tripped {
+		t.Fatal("first error tripped")
+	}
+	if _, tripped := detector.Observe(failure("AssertionError: expected 3 got 4")); tripped {
+		t.Fatal("changed error hash did not reset the counter")
+	}
+	signal, tripped := detector.Observe(failure("AssertionError: expected 3 got 4"))
+	if !tripped {
+		t.Fatal("second identical error after a change did not trip")
+	}
+	if !signal.First || signal.Count != 2 {
+		t.Fatalf("signal = %+v, want first trip at count 2", signal)
+	}
+}
+
+func TestContentFreeModeIgnoresErrorContent(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 2, Window: DefaultWindow, Mode: ModeContentFree, Now: clock.Now})
+	failure := func(output string) []byte {
+		return toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest"}`, output, true)
+	}
+
+	if _, tripped := detector.Observe(failure("AssertionError: expected 1 got 2")); tripped {
+		t.Fatal("first content-free observation tripped")
+	}
+	if _, tripped := detector.Observe(failure("AssertionError: expected 3 got 4")); !tripped {
+		t.Fatal("content-free mode should collapse different error content by command")
+	}
+}
+
+func TestTransientTextClassification(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"http 429", "HTTP 429 Too Many Requests", true},
+		{"status 503", "status 503", true},
+		{"error code 502", "error code 502", true},
+		{"named 503", "503 Service Unavailable", true},
+		{"network timeout", "network timeout while contacting registry", true},
+		{"assertion number", "AssertionError: expected 500 but got 501", false},
+		{"timeout filename", "timeout_test.go:12:1: compile error", false},
+		{"deterministic", "AssertionError: expected 1 got 2", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := looksTransientError(test.text); got != test.want {
+				t.Fatalf("looksTransientError(%q) = %t, want %t", test.text, got, test.want)
+			}
+		})
+	}
+}
+
+func TestTransientToolErrorsDoNotCount(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	for _, output := range []string{
+		"HTTP 429 Too Many Requests",
+		"503 Service Unavailable",
+		"network timeout while contacting registry",
+	} {
+		body := toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest"}`, output, true)
+		decision := detector.ObserveRequest(body)
+		if decision.Tripped {
+			t.Fatalf("transient tool error %q tripped the breaker", output)
+		}
+		// The upstream API call carrying the tool result itself succeeded.
+		detector.Complete(decision.Token, false)
+	}
+	deterministic := toolCallBody("claude-sonnet-5", "Bash", `{"command":"go test ./..."}`, "AssertionError: expected 1 got 2", true)
+	if decision := detector.ObserveRequest(deterministic); decision.Tripped {
+		t.Fatal("first deterministic failure tripped")
+	}
+	if decision := detector.ObserveRequest(deterministic); !decision.Tripped {
+		t.Fatal("deterministic failures did not trip after transient errors were ignored")
+	}
+}
+
+func TestExactAndContentFreeModesSkipTransientToolErrors(t *testing.T) {
+	clock := startClock()
+	body := toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest"}`, "HTTP 429 Too Many Requests", true)
+	for _, mode := range []Mode{ModeExact, ModeContentFree} {
+		t.Run(string(mode), func(t *testing.T) {
+			detector := New(Config{Threshold: 1, Window: DefaultWindow, Mode: mode, Now: clock.Now})
+			decision := detector.ObserveRequest(body)
+			if decision.Tripped {
+				t.Fatalf("%s mode counted a transient tool error", mode)
+			}
+			detector.Complete(decision.Token, false)
+		})
+	}
+}
+
+func TestTransientToolErrorBacksOffNextRetry(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	body := toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest"}`, "HTTP 429 Too Many Requests", true)
+
+	transient := detector.ObserveRequest(body)
+	if transient.Tripped {
+		t.Fatal("transient tool error tripped")
+	}
+	detector.Complete(transient.Token, false) // the API call itself succeeded
+
+	retry := detector.ObserveRequest(body)
+	if retry.Tripped {
+		t.Fatal("retry after a transient tool error tripped")
+	}
+	if retry.Backoff < backoffBase || retry.Backoff > backoffBase+backoffBase/2 {
+		t.Fatalf("retry backoff = %s, want [%s, %s]", retry.Backoff, backoffBase, backoffBase+backoffBase/2)
+	}
+	detector.Complete(retry.Token, false)
+}
+
+func TestTransientUpstreamBackoffAndReset(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	body := toolCallBody("claude-sonnet-5", "Bash", `{"command":"pytest"}`, "AssertionError: expected 1 got 2", true)
+
+	first := detector.ObserveRequest(body)
+	if first.Tripped {
+		t.Fatal("first deterministic failure tripped")
+	}
+	detector.Complete(first.Token, true) // upstream 429: discard the observation
+
+	retry1 := detector.ObserveRequest(body)
+	if retry1.Tripped {
+		t.Fatal("retry after 429 tripped")
+	}
+	if retry1.Backoff < backoffBase || retry1.Backoff > backoffBase+backoffBase/2 {
+		t.Fatalf("first backoff = %s, want [%s, %s]", retry1.Backoff, backoffBase, backoffBase+backoffBase/2)
+	}
+	detector.Complete(retry1.Token, true)
+
+	retry2 := detector.ObserveRequest(body)
+	if retry2.Tripped {
+		t.Fatal("second retry after 429 tripped")
+	}
+	if retry2.Backoff <= retry1.Backoff {
+		t.Fatalf("backoff did not grow: %s then %s", retry1.Backoff, retry2.Backoff)
+	}
+	if max := 2 * (backoffBase + backoffBase/2); retry2.Backoff > max {
+		t.Fatalf("second backoff = %s, want <= %s", retry2.Backoff, max)
+	}
+	detector.Complete(retry2.Token, false) // upstream success clears the transient streak
+
+	after := detector.ObserveRequest(body)
+	if after.Tripped {
+		t.Fatal("first failure after transient recovery tripped")
+	}
+	detector.Complete(after.Token, false)
+	if decision := detector.ObserveRequest(body); !decision.Tripped {
+		t.Fatal("second deterministic failure after recovery did not trip")
+	}
+}
+
+func TestToolOutputTextExtraction(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{`{"error":"boom"}`, "boom"},
+		{`{"message":"bad input"}`, "bad input"},
+		{`{"stderr":"line 1"}`, "line 1"},
+		{`"plain text"`, "plain text"},
+		{`[{"type":"text","text":"hello"}]`, "hello"},
+		{`{"ok":false}`, `{"ok":false}`},
+	}
+	for _, test := range tests {
+		if got := toolOutputText(json.RawMessage(test.raw)); got != test.want {
+			t.Fatalf("toolOutputText(%s) = %q, want %q", test.raw, got, test.want)
+		}
+	}
+}
+
+func TestSmartModeDistinguishesStructuredErrors(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	body := func(errText string) []byte {
+		return []byte(fmt.Sprintf(`{
+			"model":"gemini-2.5-flash",
+			"contents":[
+				{"role":"model","parts":[{"functionCall":{"name":"run_command","args":{"command":"pytest"}}}]},
+				{"role":"user","parts":[{"functionResponse":{"name":"run_command","response":{"error":%q}}}]}
+			]
+		}`, errText))
+	}
+
+	if _, tripped := detector.Observe(body("expected 1 got 2")); tripped {
+		t.Fatal("first structured error tripped")
+	}
+	if _, tripped := detector.Observe(body("expected 3 got 4")); tripped {
+		t.Fatal("different structured error collapsed into the same hash")
+	}
+	if _, tripped := detector.Observe(body("expected 3 got 4")); !tripped {
+		t.Fatal("repeated structured error did not trip")
 	}
 }

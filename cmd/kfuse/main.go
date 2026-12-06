@@ -18,14 +18,14 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.1.8"
+var version = "0.1.9"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
 Usage:
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
-  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false]
+  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
   kfuse topup <usd_amount>
   kfuse receipt
   kfuse status
@@ -75,6 +75,16 @@ Optional config (~/.kfuse/config.yaml):
   custom_upstreams:                # /custom/<name>/... routes
     litellm: http://127.0.0.1:4000
   allowlist: AKIAIOSFODNN7EXAMPLE   # substring, or "re:<pattern>"; repeatable
+
+Project overrides (kfuse finds the nearest .kfuse.yaml in the current
+directory or a parent, up to the git repository root):
+  budget: 1.00
+  daily_budget: 5.00
+  loop_threshold: 5
+  # Any global key may be set; unset keys keep their global value.
+  # Generate a template with "kfuse init --local".
+
+Precedence: CLI flags > environment > .kfuse.yaml > ~/.kfuse/config.yaml
 
 Environment overrides (explicit CLI flags still win):
   KFUSE_BUDGET, KFUSE_DAILY_BUDGET, KFUSE_MODE, KFUSE_PORT

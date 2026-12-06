@@ -291,3 +291,57 @@ func TestNormalizeInitShellArguments(t *testing.T) {
 		t.Fatalf("normalized auto args = %v", got)
 	}
 }
+
+func TestInitLocalCreatesProjectTemplateOnly(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	workspace := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := initCommandAt(configPath, workspace, []string{"--local"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --local = %d, stderr: %s", code, stderr.String())
+	}
+	localPath := filepath.Join(workspace, ".kfuse.yaml")
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("init --local did not create %s: %v", localPath, err)
+	}
+	if !strings.Contains(string(data), "# budget:") || !strings.Contains(string(data), "# loop_threshold:") {
+		t.Fatalf("local template is missing example keys:\n%s", data)
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatal("init --local created the global config")
+	}
+	if !strings.Contains(stdout.String(), "Created "+localPath) {
+		t.Fatalf("missing creation notice:\n%s", stdout.String())
+	}
+
+	cfg, err := config.LoadFileOnto(localPath, config.Default())
+	if err != nil {
+		t.Fatalf("created template does not load: %v", err)
+	}
+	if cfg.BudgetUSD != config.DefaultBudgetUSD {
+		t.Fatalf("commented template changed budget to %v", cfg.BudgetUSD)
+	}
+
+	// A second run never overwrites the existing local file.
+	stdout.Reset()
+	stderr.Reset()
+	if code := initCommandAt(configPath, workspace, []string{"--local"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("second init --local = %d, stderr: %s", code, stderr.String())
+	}
+	again, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, again) {
+		t.Fatal("init --local overwrote the existing project config")
+	}
+	if !strings.Contains(stdout.String(), "already exists") {
+		t.Fatalf("missing existing-file notice:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := initCommandAt(configPath, workspace, []string{"--local", "--shell", "zsh"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("--local --shell = %d, want 2", code)
+	}
+}

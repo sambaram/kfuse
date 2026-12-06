@@ -57,7 +57,8 @@ internal/budget/tracker.go    Mutex-protected session/daily spend, SSE/JSON pars
 internal/state/state.go       OS-advisory-locked ~/.kfuse/state.json accounting
 internal/state/lock_*         flock (Unix) / LockFileEx (Windows) lock helpers
 internal/audit/audit.go       Sanitized JSONL audit writer/reader/export helpers
-internal/config/config.go     Defaults + flat-YAML loader (incl. custom_upstreams)
+internal/config/config.go     Defaults + flat-YAML loader (global + project overlay,
+                              custom_upstreams)
 scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
 scripts/install_test.sh     Offline installer matrix + local-release checksum tests
 demo.tape                   VHS recording of redaction + budget hard stop
@@ -70,7 +71,9 @@ launch/                     Enterprise and go-to-market blueprints
 
 ## Request/response flow
 
-1. `cmd/kfuse` loads `~/.kfuse/config.yaml` (if present), then applies
+1. `cmd/kfuse` loads `~/.kfuse/config.yaml` (if present), overlays the nearest
+   project `.kfuse.yaml` (current working directory up to the git repository
+   root; cwd only outside a repo), then applies
    `KFUSE_BUDGET`, `KFUSE_DAILY_BUDGET`, `KFUSE_MODE` (including `shadow`),
    and `KFUSE_PORT`.
    Precedence is CLI flags > environment > config file > defaults. `run` and
@@ -264,12 +267,21 @@ launch/                     Enterprise and go-to-market blueprints
     cursor on every exit, including Ctrl+C.
 24. **Loop detection is content-free.** Fingerprints are SHA-256 over the model,
     tool name, normalized tool arguments, and tool-error flag; generic requests
-    fall back to normalized last user/tool-result content. Successful tool calls
-    cannot trip, so long multi-step sessions with distinct progress continue.
-    Never retain or persist payload text. Threshold/window zero disables
-    detection. The trip body is exactly
+    fall back to normalized last user/tool-result content. Smart mode also
+    combines the command fingerprint with an in-memory hash of normalized error
+    text (paths, line/column numbers, addresses, timestamps, and durations are
+    removed) and trips after two consecutive identical failures; a changed
+    error hash resets that command. `loop_mode` selects `smart` (default),
+    `content-free`, or `exact`; the windowed threshold governs generic traffic
+    and the content-free/exact modes, while smart deterministic failures use
+    the consecutive rule. Transient `429`/`5xx`/timeout responses are not
+    counted and the next identical retry receives bounded exponential backoff
+    with jitter. Successful tool calls cannot trip, so long multi-step sessions
+    with distinct progress continue. Never retain or persist payload or raw
+    error text. Threshold/window zero disables detection. The trip body is
+    exactly
     `{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}`
-    and emits one `loop_trip` audit event per threshold crossing.
+    and emits one `loop_trip` audit event when the breaker first trips.
 25. **Enterprise is a separate module.** The OSS build contains no
     `kfuse-server`, lease issuer, remote policy client, SSO/RBAC, or Enterprise
     dashboard. `internal/extensions` is the only optional commercial hook and

@@ -1932,6 +1932,99 @@ func TestLoopBreakerStopsRepeatedPayloads(t *testing.T) {
 	}
 }
 
+func TestTransientUpstreamErrorsDoNotTripLoopBreaker(t *testing.T) {
+	var hits int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) <= 2 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"rate limited"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	detector := guard.New(guard.Config{
+		Threshold: 3,
+		Window:    time.Minute,
+		Mode:      guard.ModeSmart,
+		Now:       func() time.Time { return now },
+	})
+	var (
+		sleepMu sync.Mutex
+		sleeps  []time.Duration
+	)
+	f := newTrackerFixtureWithConfig(t, scanner.ModeRedact, tracker, upstream, nil, detector,
+		func(cfg *Config) {
+			cfg.Sleep = func(d time.Duration) {
+				if d <= 0 {
+					return
+				}
+				sleepMu.Lock()
+				sleeps = append(sleeps, d)
+				sleepMu.Unlock()
+			}
+		})
+	body := `{"model":"claude-sonnet-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"AssertionError: expected 1 got 2"}]}]}`
+
+	post := func() (int, string) {
+		t.Helper()
+		resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(got)
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		status, got := post()
+		if status != http.StatusTooManyRequests {
+			t.Fatalf("transient attempt %d status = %d, want upstream 429", attempt, status)
+		}
+		if got == loopHardStopJSON {
+			t.Fatalf("transient attempt %d was converted into a loop hard stop", attempt)
+		}
+	}
+	if status, _ := post(); status != http.StatusOK {
+		t.Fatalf("recovery request status = %d, want 200", status)
+	}
+	if status, _ := post(); status != http.StatusOK {
+		t.Fatalf("first deterministic failure after recovery status = %d, want 200", status)
+	}
+	status, got := post()
+	if status != http.StatusTooManyRequests || got != loopHardStopJSON {
+		t.Fatalf("deterministic repeat status = %d body = %q, want loop hard stop", status, got)
+	}
+	if got := atomic.LoadInt32(&hits); got != 4 {
+		t.Fatalf("upstream hits = %d, want 4 (the loop request must not be forwarded)", got)
+	}
+	if stats := f.proxy.Stats(); stats.LoopRejected != 1 {
+		t.Fatalf("loop stats = %+v", stats)
+	}
+	sleepMu.Lock()
+	gotSleeps := append([]time.Duration(nil), sleeps...)
+	sleepMu.Unlock()
+	if len(gotSleeps) < 2 {
+		t.Fatalf("backoff sleeps = %v, want two transient retries", gotSleeps)
+	}
+	if gotSleeps[0] < 250*time.Millisecond || gotSleeps[0] > 375*time.Millisecond {
+		t.Fatalf("first backoff = %s, want [250ms, 375ms]", gotSleeps[0])
+	}
+	if gotSleeps[1] <= gotSleeps[0] || gotSleeps[1] > 750*time.Millisecond {
+		t.Fatalf("second backoff = %s after %s, want growth capped at 750ms", gotSleeps[1], gotSleeps[0])
+	}
+	if warnings := f.warnings.String(); strings.Contains(warnings, "AssertionError") {
+		t.Fatalf("warning log leaked raw error text: %s", warnings)
+	}
+}
+
 func TestLoopBreakerDisabledAllowsRepeats(t *testing.T) {
 	var hits int32
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

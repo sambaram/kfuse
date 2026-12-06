@@ -1,17 +1,20 @@
-// Package config loads kfuse defaults and the optional flat YAML config at
-// ~/.kfuse/config.yaml. It deliberately avoids third-party YAML dependencies;
-// only simple key/value lines are supported.
+// Package config loads kfuse defaults, the optional flat YAML config at
+// ~/.kfuse/config.yaml, and the nearest project-local .kfuse.yaml. It
+// deliberately avoids third-party YAML dependencies; only simple key/value
+// lines are supported.
 package config
 
 import (
 	"bufio"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -36,6 +39,8 @@ const (
 	DefaultLoopWindowSec = 60
 	// DefaultReceipt prints the compact end-of-session receipt.
 	DefaultReceipt = true
+	// ProjectFileName is the per-project override file discovered by Load.
+	ProjectFileName = ".kfuse.yaml"
 )
 
 // Environment overrides applied by Load after the config file is parsed. CLI
@@ -134,14 +139,71 @@ func DefaultPath() (string, error) {
 	return filepath.Join(home, ".kfuse", "config.yaml"), nil
 }
 
-// Load reads the default config path if it exists, then applies KFUSE_*
-// environment overrides. A missing file is not an error; defaults are used.
+// FindLocalPath returns the nearest .kfuse.yaml in start or a parent directory
+// up to and including the git repository root. Outside a git repository only
+// start itself is checked, so an unrelated file in a parent directory can
+// never silently change behavior.
+func FindLocalPath(start string) string {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		dir = start
+	}
+	// Locate the repository root first so the search never escapes the working
+	// directory when there is no repository.
+	root := ""
+	for d := dir; ; {
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+			root = d
+			break
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	for d := dir; ; {
+		candidate := filepath.Join(d, ProjectFileName)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+		if root == "" || d == root {
+			return ""
+		}
+		d = filepath.Dir(d)
+	}
+}
+
+// Load resolves the built-in defaults, ~/.kfuse/config.yaml, the nearest
+// project .kfuse.yaml, and finally KFUSE_* environment overrides. A missing
+// file is not an error. CLI flags default from the resolved config, so an
+// explicit flag still wins over every file and environment layer.
 func Load() (Config, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		// Local discovery is optional; global config and env still apply.
+		cwd = ""
+	}
+	return loadFrom(cwd)
+}
+
+// loadFrom is the testable core of Load. start is the directory used for
+// project config discovery; an empty value skips that layer.
+func loadFrom(start string) (Config, error) {
 	cfg := Default()
 	if path, err := DefaultPath(); err == nil {
-		cfg, err = LoadFile(path)
+		cfg, err = LoadFileOnto(path, cfg)
 		if err != nil {
 			return cfg, err
+		}
+	}
+	if start != "" {
+		if path := FindLocalPath(start); path != "" {
+			var err error
+			cfg, err = LoadFileOnto(path, cfg)
+			if err != nil {
+				return cfg, err
+			}
 		}
 	}
 	return ApplyEnv(cfg)
@@ -197,9 +259,21 @@ func parseEnvFloat(name, raw string, allowZero bool) (float64, error) {
 	return value, nil
 }
 
-// LoadFile reads a flat YAML config file. A missing file returns defaults.
+// LoadFile reads a flat YAML config file on top of the built-in defaults. A
+// missing file returns defaults.
 func LoadFile(path string) (Config, error) {
-	cfg := Default()
+	return LoadFileOnto(path, Default())
+}
+
+// LoadFileOnto reads a flat YAML config file on top of base. Only keys present
+// in the file are applied, so a project .kfuse.yaml can override global values
+// without resetting everything else. Map blocks merge per key and allowlist
+// entries append to the base list.
+func LoadFileOnto(path string, base Config) (Config, error) {
+	cfg := base
+	cfg.CustomUpstreams = maps.Clone(base.CustomUpstreams)
+	cfg.ModelPricing = maps.Clone(base.ModelPricing)
+	cfg.Allowlist = slices.Clone(base.Allowlist)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -221,6 +295,7 @@ func LoadFile(path string) (Config, error) {
 	pricingRatesSeen := 0
 	pricingSeenRates := make(map[string]bool)
 	pricingModels := make(map[string]struct{})
+	seenCustomRoutes := make(map[string]struct{})
 
 	// finishPricingModel stores the model currently being parsed. The block
 	// itself stays open so another model can follow at the same indentation.
@@ -348,9 +423,12 @@ func LoadFile(path string) (Config, error) {
 			if cfg.CustomUpstreams == nil {
 				cfg.CustomUpstreams = make(map[string]string)
 			}
-			if _, duplicate := cfg.CustomUpstreams[name]; duplicate {
+			// Duplicates are rejected within one file only; a project file may
+			// intentionally override a route inherited from the global config.
+			if _, duplicate := seenCustomRoutes[name]; duplicate {
 				return cfg, fmt.Errorf("%s:%d: duplicate custom route %q", path, lineNo, name)
 			}
+			seenCustomRoutes[name] = struct{}{}
 			cfg.CustomUpstreams[name] = target
 			continue
 		}
@@ -450,8 +528,8 @@ func LoadFile(path string) (Config, error) {
 			cfg.LoopWindowSec = v
 		case "loop_mode":
 			mode := strings.ToLower(strings.TrimSpace(raw))
-			if mode != "smart" && mode != "exact" {
-				return cfg, fmt.Errorf("%s:%d: loop_mode must be smart or exact", path, lineNo)
+			if mode != "smart" && mode != "content-free" && mode != "exact" {
+				return cfg, fmt.Errorf("%s:%d: loop_mode must be smart, content-free, or exact", path, lineNo)
 			}
 			cfg.LoopMode = mode
 		case "daily_budget", "daily_budget_usd":
