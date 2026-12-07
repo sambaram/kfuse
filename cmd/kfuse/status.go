@@ -123,6 +123,7 @@ func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time
 			shadowCount, snapshot.ShadowTrips, snapshot.EstimatedSavedUSD)
 	}
 	fmt.Fprintf(w, "  budget trips: %d\n", snapshot.BudgetTrips)
+	fmt.Fprintf(w, "  avoided     : $%.6f (pre-flight & loop stops)\n", snapshot.EstimatedSavedUSD)
 	fmt.Fprintf(w, "  state file  : %s\n", snapshot.StatePath)
 	return 0
 }

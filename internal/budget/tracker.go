@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"sync"
@@ -131,8 +132,21 @@ type Tracker struct {
 	lastModel      string
 	lastCostUSD    float64
 	customPrices   map[string]ModelPrice
+	cloudPrices    map[Provider]map[string]ModelPrice
 	cachedPrices   map[Provider]map[string]ModelPrice
 	cachedFallback map[Provider]ModelPrice
+	// cachedProviderMax and cachedGlobalMax are the highest rates the loaded
+	// catalog offers per provider (and across all providers). They price a
+	// newly released model conservatively so it cannot bypass the budget with
+	// a zero rate.
+	cachedProviderMax  map[Provider]ModelPrice
+	cachedGlobalMax    ModelPrice
+	hasCachedGlobalMax bool
+
+	// warn receives a one-time notice when an unknown model is priced with a
+	// conservative fallback. nil disables the notice.
+	warn         io.Writer
+	warnedModels map[string]struct{}
 
 	sessionWarned bool
 	dailyWarned   bool
@@ -157,7 +171,53 @@ func NewTrackerWithDaily(limitUSD float64, meter DailyMeter, dailyLimitUSD float
 	if dailyLimitUSD > 0 && meter == nil {
 		return nil, fmt.Errorf("daily budget requires persistent daily state")
 	}
-	return &Tracker{limitUSD: limitUSD, dailyMeter: meter, dailyLimitUSD: dailyLimitUSD}, nil
+	return &Tracker{
+		limitUSD:      limitUSD,
+		dailyMeter:    meter,
+		dailyLimitUSD: dailyLimitUSD,
+		warnedModels:  make(map[string]struct{}),
+	}, nil
+}
+
+// SetWarn installs a writer for one-time pricing notices, such as an unknown
+// model falling back to conservative pricing. A nil writer disables notices.
+func (t *Tracker) SetWarn(w io.Writer) {
+	t.mu.Lock()
+	t.warn = w
+	t.mu.Unlock()
+}
+
+// SetCloudPricingOverrides installs pricing pushed by the control plane. Cloud
+// overrides are applied on top of the loaded catalog and embedded rates but
+// below explicit local config model_pricing overrides. An empty map clears them.
+func (t *Tracker) SetCloudPricingOverrides(prices map[Provider]map[string]ModelPrice) error {
+	clean := make(map[Provider]map[string]ModelPrice, len(prices))
+	for provider, models := range prices {
+		if strings.TrimSpace(string(provider)) == "" {
+			return fmt.Errorf("cloud pricing override provider must not be empty")
+		}
+		converted := make(map[string]ModelPrice, len(models))
+		for model, price := range models {
+			key := strings.ToLower(strings.TrimSpace(model))
+			if key == "" {
+				return fmt.Errorf("cloud pricing override model under %q must not be empty", provider)
+			}
+			if _, duplicate := converted[key]; duplicate {
+				return fmt.Errorf("duplicate cloud pricing override %q under %q", key, provider)
+			}
+			if err := validateModelPrice(price); err != nil {
+				return fmt.Errorf("cloud pricing override %s/%s: %w", provider, key, err)
+			}
+			converted[key] = price
+		}
+		if len(converted) > 0 {
+			clean[provider] = converted
+		}
+	}
+	t.mu.Lock()
+	t.cloudPrices = clean
+	t.mu.Unlock()
+	return nil
 }
 
 // SetPricingOverrides replaces custom per-model rates loaded from config.
@@ -231,9 +291,29 @@ func (t *Tracker) SetPricingCache(prices map[Provider]map[string]ModelPrice, fal
 		cachedFallback[provider] = price
 	}
 
+	providerMax := make(map[Provider]ModelPrice, len(cached))
+	var globalMax ModelPrice
+	haveGlobal := false
+	for provider, models := range cached {
+		maxed, ok := maxModelPriceOf(models)
+		if !ok {
+			continue
+		}
+		providerMax[provider] = maxed
+		if !haveGlobal {
+			globalMax = maxed
+			haveGlobal = true
+			continue
+		}
+		globalMax = componentWiseMax(globalMax, maxed)
+	}
+
 	t.mu.Lock()
 	t.cachedPrices = cached
 	t.cachedFallback = cachedFallback
+	t.cachedProviderMax = providerMax
+	t.cachedGlobalMax = globalMax
+	t.hasCachedGlobalMax = haveGlobal
 	t.mu.Unlock()
 	return nil
 }
@@ -244,11 +324,18 @@ func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
 
 	t.mu.Lock()
 	custom := t.customPrices
+	cloud := t.cloudPrices
 	cached := t.cachedPrices
 	cachedFallback := t.cachedFallback
+	providerMax := t.cachedProviderMax
+	globalMax := t.cachedGlobalMax
+	haveGlobal := t.hasCachedGlobalMax
 	t.mu.Unlock()
 
 	if price, ok := lookupPricing(custom, normalized, raw); ok {
+		return price, true
+	}
+	if price, ok := lookupCachedPricing(cloud, provider, normalized, raw); ok {
 		return price, true
 	}
 	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {
@@ -258,10 +345,80 @@ func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
 	if exact {
 		return builtin, true
 	}
+	// Unknown model: use a conservative fallback so a newly released model can
+	// never be priced at $0 and silently bypass the budget. An explicit catalog
+	// fallback wins; otherwise use the highest rate the catalog offers for the
+	// provider (or, for an unknown provider, across the whole catalog), never
+	// lower than the embedded conservative floor.
 	if price, ok := cachedFallback[provider]; ok {
+		t.warnUnknownModel(model)
 		return price, false
 	}
+	if price, ok := providerMax[provider]; ok {
+		t.warnUnknownModel(model)
+		return componentWiseMax(price, builtin), false
+	}
+	if _, standard := fallbackPrices[provider]; !standard && haveGlobal {
+		t.warnUnknownModel(model)
+		return componentWiseMax(globalMax, builtin), false
+	}
+	t.warnUnknownModel(model)
 	return builtin, false
+}
+
+// warnUnknownModel emits one sanitized notice per model per process when an
+// unknown model is priced with a conservative fallback. It never contains a
+// secret and never blocks the caller.
+func (t *Tracker) warnUnknownModel(model string) {
+	name := strings.TrimSpace(model)
+	if name == "" {
+		return
+	}
+	t.mu.Lock()
+	w := t.warn
+	if w == nil {
+		t.mu.Unlock()
+		return
+	}
+	if t.warnedModels == nil {
+		t.warnedModels = make(map[string]struct{})
+	}
+	if _, seen := t.warnedModels[name]; seen {
+		t.mu.Unlock()
+		return
+	}
+	t.warnedModels[name] = struct{}{}
+	t.mu.Unlock()
+	fmt.Fprintf(w, "[KFUSE] Unknown model '%s', using conservative fallback pricing.\n", name)
+}
+
+// componentWiseMax returns the higher of each rate field. It never understates a
+// price relative to either input.
+func componentWiseMax(a, b ModelPrice) ModelPrice {
+	return ModelPrice{
+		Input:      math.Max(a.Input, b.Input),
+		Output:     math.Max(a.Output, b.Output),
+		CacheWrite: math.Max(a.CacheWrite, b.CacheWrite),
+		CacheRead:  math.Max(a.CacheRead, b.CacheRead),
+	}
+}
+
+// maxModelPriceOf returns the component-wise maximum across a provider's models.
+func maxModelPriceOf(models map[string]ModelPrice) (ModelPrice, bool) {
+	if len(models) == 0 {
+		return ModelPrice{}, false
+	}
+	var maxed ModelPrice
+	first := true
+	for _, price := range models {
+		if first {
+			maxed = price
+			first = false
+			continue
+		}
+		maxed = componentWiseMax(maxed, price)
+	}
+	return maxed, true
 }
 
 func lookupCachedPricing(prices map[Provider]map[string]ModelPrice, provider Provider, normalized, raw string) (ModelPrice, bool) {

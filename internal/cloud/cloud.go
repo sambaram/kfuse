@@ -177,12 +177,25 @@ func ValidateCredentials(creds Credentials) error {
 
 // Policy is the sanitized organization policy returned by the control plane.
 type Policy struct {
-	Version         int      `json:"version"`
-	DailyBudgetUSD  *float64 `json:"daily_budget_usd,omitempty"`
-	Mode            string   `json:"mode,omitempty"`
-	Allowlist       []string `json:"allowlist,omitempty"`
-	CustomPatterns  []string `json:"custom_patterns,omitempty"`
-	LeaseTTLSeconds int      `json:"lease_ttl_seconds,omitempty"`
+	Version        int      `json:"version"`
+	DailyBudgetUSD *float64 `json:"daily_budget_usd,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	Allowlist      []string `json:"allowlist,omitempty"`
+	CustomPatterns []string `json:"custom_patterns,omitempty"`
+	// PricingOverrides carries centrally managed per-model rates (USD per
+	// million tokens) that override embedded and cached pricing. The shape
+	// mirrors pricing.json: provider -> model -> rate.
+	PricingOverrides map[string]map[string]ModelRate `json:"pricing_overrides,omitempty"`
+	LeaseTTLSeconds  int                             `json:"lease_ttl_seconds,omitempty"`
+}
+
+// ModelRate is one provider model's USD-per-million-token rates. Field names
+// match the pricing.json catalog so a control plane can push the same shape.
+type ModelRate struct {
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cache_read"`
+	CacheWrite float64 `json:"cache_write"`
 }
 
 // Settings is the local enforcement configuration a policy may tighten.

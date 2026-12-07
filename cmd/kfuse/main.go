@@ -71,7 +71,7 @@ Optional config (~/.kfuse/config.yaml):
   downgrade_at: 0.00               # 0-1 ratio; 0 disables auto-downgrade
   fallback_model: ""               # cheaper model used after the threshold
   port: 8787
-  auto_update_pricing: true        # background refresh every 12h; false=offline
+  auto_update_pricing: true        # background refresh after "kfuse login"; false=offline
   loop_threshold: 3                # identical payloads before a loop hard stop
   loop_window_sec: 60              # sliding window; 0 disables loop detection
   gemini_upstream: https://generativelanguage.googleapis.com

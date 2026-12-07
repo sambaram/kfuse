@@ -358,8 +358,9 @@ mode: redact
 # mode: shadow runs every guard passively without blocking or rewriting.
 port: %d
 
-# Refresh the provider pricing catalog in the background when it is missing
-# or older than 12 hours. Set false in strict air-gapped environments.
+# Refresh the provider pricing catalog in the background only after "kfuse
+# login"; unauthenticated runs stay fully offline. Use "kfuse update-pricing" to
+# refresh on demand. Set false to disable background refresh entirely.
 auto_update_pricing: true
 
 # Print a compact end-of-session receipt from "kfuse run". The standalone

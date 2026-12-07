@@ -2,8 +2,10 @@ package cli
 
 import (
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -61,6 +63,39 @@ func TestApplyPricingCatalogSetsTrackerRates(t *testing.T) {
 	tracker.Charge(budget.ProviderGemini, "unknown-model", budget.Usage{Input: 1_000_000})
 	if got := tracker.Snapshot().SpentUSD; got != 5 {
 		t.Fatalf("converted catalog spend = %v, want 5", got)
+	}
+}
+
+// A local ~/.kfuse/pricing.json loaded at startup must override embedded rates.
+func TestLocalPricingFileOverridesEmbedded(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "pricing.json")
+	body, err := pricing.Encode(pricing.Catalog{
+		Version: pricing.Version,
+		Providers: map[string]map[string]pricing.Rate{
+			"anthropic": {"claude-3-haiku": {Input: 50, Output: 100}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker, err := budget.NewTracker(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{live: io.Discard, tracker: tracker}
+	sess.configurePricing(sessionConfig{
+		PricingCachePath:  cachePath,
+		AutoUpdatePricing: false,
+	})
+
+	tracker.Charge(budget.ProviderAnthropic, "claude-3-haiku", budget.Usage{Input: 1_000_000})
+	if got := tracker.SpentUSD(); math.Abs(got-50) > 1e-9 {
+		t.Fatalf("local pricing override spend = %v, want 50", got)
 	}
 }
 

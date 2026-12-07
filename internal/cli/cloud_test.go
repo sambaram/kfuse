@@ -2,12 +2,14 @@ package cli
 
 import (
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
@@ -49,6 +51,7 @@ func newCloudPolicySession(t *testing.T, status int, upstreamPolicy string, budg
 		Cloud:                client,
 		CloudPolicyTimeout:   time.Second,
 		CloudRefreshInterval: time.Hour,
+		CloudPolicyCachePath: filepath.Join(dir, "cloud-policy.json"),
 		LogPath:              filepath.Join(dir, "latest.log"),
 		StatePath:            filepath.Join(dir, "state.json"),
 		AuditPath:            filepath.Join(dir, "audit.jsonl"),
@@ -99,5 +102,73 @@ func TestCloudPolicyFailureLeavesLocalEnforcement(t *testing.T) {
 	}
 	if got := sess.tracker.Snapshot().DailyLimitUSD; got != 4 {
 		t.Fatalf("daily limit = %v, want 4", got)
+	}
+}
+
+// Pricing pushed through GET /api/v1/policy must override embedded rates.
+func TestCloudPolicyAppliesPricingOverrides(t *testing.T) {
+	sess := newCloudPolicySession(t, http.StatusOK,
+		`{"version":2,"mode":"redact","pricing_overrides":{"anthropic":{"claude-3-haiku":{"input":100}}}}`,
+		10, 0, scanner.ModeRedact)
+
+	sess.tracker.Charge(budget.ProviderAnthropic, "claude-3-haiku", budget.Usage{Input: 1_000_000})
+	if got := sess.tracker.SpentUSD(); math.Abs(got-100) > 1e-9 {
+		t.Fatalf("cloud override spend = %v, want 100", got)
+	}
+}
+
+// When the control plane is unreachable, the last known-good policy (including
+// pushed pricing_overrides) must still apply.
+func TestCloudPolicyOfflineUsesCachedPricing(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "cloud-policy.json")
+	if err := cloud.SavePolicyCache(cachePath, cloud.Policy{
+		Version: 3,
+		Mode:    "redact",
+		PricingOverrides: map[string]map[string]cloud.ModelRate{
+			"anthropic": {"claude-3-haiku": {Input: 100}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client, err := cloud.NewClient(cloud.Credentials{CloudURL: server.URL, Token: "tok_test"}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := newSession(sessionConfig{
+		BudgetUSD:            10,
+		Mode:                 scanner.ModeRedact,
+		Stderr:               io.Discard,
+		AnthropicUpstream:    "http://127.0.0.1:9",
+		OpenAIUpstream:       "http://127.0.0.1:9",
+		GeminiUpstream:       "http://127.0.0.1:9",
+		OpenRouterUpstream:   "http://127.0.0.1:9",
+		GrokUpstream:         "http://127.0.0.1:9",
+		AutoUpdatePricing:    false,
+		LoopThreshold:        3,
+		LoopWindowSec:        60,
+		LoopMode:             "smart",
+		Cloud:                client,
+		CloudPolicyTimeout:   time.Second,
+		CloudRefreshInterval: time.Hour,
+		CloudPolicyCachePath: cachePath,
+		LogPath:              filepath.Join(dir, "latest.log"),
+		StatePath:            filepath.Join(dir, "state.json"),
+		AuditPath:            filepath.Join(dir, "audit.jsonl"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sess.shutdown("") })
+
+	sess.tracker.Charge(budget.ProviderAnthropic, "claude-3-haiku", budget.Usage{Input: 1_000_000})
+	if got := sess.tracker.SpentUSD(); math.Abs(got-100) > 1e-9 {
+		t.Fatalf("offline cached pricing spend = %v, want 100", got)
 	}
 }

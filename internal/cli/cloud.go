@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
@@ -20,6 +21,7 @@ func (s *session) startCloud(cfg sessionConfig) {
 	}
 	s.cloudClient = cfg.Cloud
 	s.cloud = cloud.NewReporter(cfg.Cloud, cloud.FlushInterval)
+	cachePath := cfg.CloudPolicyCachePath
 
 	timeout := cfg.CloudPolicyTimeout
 	if timeout <= 0 {
@@ -30,17 +32,17 @@ func (s *session) startCloud(cfg sessionConfig) {
 	cancel()
 	switch {
 	case fetchErr == nil:
-		if applyErr := s.applyCloudPolicy(policy); applyErr != nil {
-			fmt.Fprintf(s.live, "[KFUSE] warning: cloud policy rejected: %v\n", applyErr)
-		} else {
-			fmt.Fprintf(s.live, "[KFUSE] cloud policy v%d applied | mode %s\n", policy.Version, s.scanner.Mode())
-		}
+		s.applyAndCachePolicy(policy, cachePath, true)
 	case errors.Is(fetchErr, cloud.ErrNoPolicy):
 		fmt.Fprintf(s.live, "[KFUSE] cloud connected; no organization policy published yet\n")
 	case errors.Is(fetchErr, cloud.ErrUnauthorized):
 		fmt.Fprintf(s.live, "[KFUSE] warning: cloud token rejected; run \"kfuse login\" again\n")
 	default:
 		fmt.Fprintf(s.live, "[KFUSE] warning: cloud policy unavailable (%v); local limits remain in force\n", fetchErr)
+		// Offline resilience: keep enforcing the last known-good policy,
+		// including any pushed pricing_overrides, when the control plane cannot
+		// be reached.
+		s.applyCachedPolicy(cachePath)
 	}
 
 	interval := cfg.CloudRefreshInterval
@@ -49,12 +51,41 @@ func (s *session) startCloud(cfg sessionConfig) {
 	}
 	stop := make(chan struct{})
 	s.cloudStop = stop
-	go s.syncCloudPolicy(cfg.Cloud, interval, timeout, stop)
+	go s.syncCloudPolicy(cfg.Cloud, interval, timeout, cachePath, stop)
+}
+
+// applyAndCachePolicy applies a fetched policy and persists it for offline use.
+// verbose controls the one-time startup banner so periodic refreshes stay quiet.
+func (s *session) applyAndCachePolicy(policy cloud.Policy, cachePath string, verbose bool) {
+	if applyErr := s.applyCloudPolicy(policy); applyErr != nil {
+		fmt.Fprintf(s.live, "[KFUSE] warning: cloud policy rejected: %v\n", applyErr)
+		return
+	}
+	if verbose {
+		fmt.Fprintf(s.live, "[KFUSE] cloud policy v%d applied | mode %s\n", policy.Version, s.scanner.Mode())
+	}
+	if err := cloud.SavePolicyCache(cachePath, policy); err != nil && verbose {
+		fmt.Fprintf(s.live, "[KFUSE] warning: could not cache cloud policy: %v\n", err)
+	}
+}
+
+// applyCachedPolicy re-applies the last known-good policy when the control plane
+// is unreachable. A missing or unreadable cache leaves local enforcement intact.
+func (s *session) applyCachedPolicy(cachePath string) {
+	cached, err := cloud.LoadPolicyCache(cachePath)
+	if err != nil {
+		return
+	}
+	if applyErr := s.applyCloudPolicy(cached); applyErr != nil {
+		fmt.Fprintf(s.live, "[KFUSE] warning: cached cloud policy rejected: %v\n", applyErr)
+		return
+	}
+	fmt.Fprintf(s.live, "[KFUSE] cloud offline; applying cached policy v%d\n", cached.Version)
 }
 
 // syncCloudPolicy refreshes the organization policy in the background. Remote
 // failures are fail-open: the last known-good limits stay in force.
-func (s *session) syncCloudPolicy(client *cloud.Client, interval, timeout time.Duration, stop <-chan struct{}) {
+func (s *session) syncCloudPolicy(client *cloud.Client, interval, timeout time.Duration, cachePath string, stop <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	failing := false
@@ -76,9 +107,7 @@ func (s *session) syncCloudPolicy(client *cloud.Client, interval, timeout time.D
 				}
 			default:
 				failing = false
-				if applyErr := s.applyCloudPolicy(policy); applyErr != nil {
-					fmt.Fprintf(s.live, "[KFUSE] warning: cloud policy rejected: %v\n", applyErr)
-				}
+				s.applyAndCachePolicy(policy, cachePath, false)
 			}
 		}
 	}
@@ -112,5 +141,31 @@ func (s *session) applyCloudPolicy(policy cloud.Policy) error {
 			return err
 		}
 	}
-	return nil
+	return s.applyCloudPricing(policy.PricingOverrides)
+}
+
+// applyCloudPricing layers centrally managed per-model rates on top of the
+// local catalog and embedded pricing. Unknown providers are ignored so a bad
+// control-plane value cannot break enforcement.
+func (s *session) applyCloudPricing(overrides map[string]map[string]cloud.ModelRate) error {
+	converted := make(map[budget.Provider]map[string]budget.ModelPrice, len(overrides))
+	for rawProvider, models := range overrides {
+		provider, ok := budgetProvider(rawProvider)
+		if !ok {
+			continue
+		}
+		prices := make(map[string]budget.ModelPrice, len(models))
+		for model, rate := range models {
+			prices[model] = budget.ModelPrice{
+				Input:      rate.Input,
+				Output:     rate.Output,
+				CacheRead:  rate.CacheRead,
+				CacheWrite: rate.CacheWrite,
+			}
+		}
+		if len(prices) > 0 {
+			converted[provider] = prices
+		}
+	}
+	return s.tracker.SetCloudPricingOverrides(converted)
 }

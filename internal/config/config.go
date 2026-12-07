@@ -96,8 +96,10 @@ type Config struct {
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]ModelPricing
 	// AutoUpdatePricing enables a best-effort background refresh of the local
-	// pricing catalog when it is missing or older than 12 hours. Set false in
-	// air-gapped environments; the existing cache is still used.
+	// pricing catalog when it is missing or older than 12 hours. Background
+	// refresh runs only after "kfuse login" so an unauthenticated run stays
+	// fully offline; use "kfuse update-pricing" to refresh on demand. The
+	// existing cache is always used.
 	AutoUpdatePricing bool
 	// Receipt prints the compact end-of-session receipt for `kfuse run`.
 	Receipt bool

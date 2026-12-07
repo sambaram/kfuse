@@ -61,6 +61,10 @@ type sessionConfig struct {
 	// timings, which keeps tests fast and deterministic.
 	CloudPolicyTimeout   time.Duration
 	CloudRefreshInterval time.Duration
+	// CloudPolicyCachePath overrides where the last known-good organization
+	// policy is cached for offline resilience. Empty means
+	// ~/.kfuse/cloud-policy.json.
+	CloudPolicyCachePath string
 	LogPath              string
 	StatePath            string
 	AuditPath            string
@@ -178,6 +182,9 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.tracker = tracker
+	// Unknown-model pricing notices are one-time and go to the terminal. Live
+	// proxy alerts stay on the session log so a full-screen agent keeps stderr.
+	tracker.SetWarn(sess.ui)
 	if sess.ledger != nil {
 		// Let a running session observe `kfuse topup` without a restart while
 		// keeping the hot path entirely in memory.
@@ -353,7 +360,11 @@ func (s *session) configurePricing(cfg sessionConfig) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(s.live, "[KFUSE] warning: pricing cache ignored: %v\n", err)
 	}
-	if !cfg.AutoUpdatePricing {
+	// Background pricing refresh runs only for authenticated control-plane
+	// users. An unauthenticated local user makes no background network calls;
+	// `kfuse update-pricing` refreshes on demand and a local pricing.json is
+	// still loaded above.
+	if !cfg.AutoUpdatePricing || cfg.Cloud == nil {
 		return
 	}
 	pricing.RefreshIfStaleAsync(pricing.Options{

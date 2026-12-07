@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/sambaram/kfuse/internal/pricing"
 )
@@ -48,7 +49,8 @@ func updatePricingCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
 	}
-	return runPricingUpdate(context.Background(), path, pricing.DefaultRemoteURL, nil, stdout, stderr)
+	return runPricingUpdate(context.Background(), path, pricing.DefaultRemoteURL,
+		&http.Client{Timeout: 10 * time.Second}, stdout, stderr)
 }
 
 func runPricingUpdate(ctx context.Context, path, source string, client *http.Client, stdout, stderr io.Writer) int {

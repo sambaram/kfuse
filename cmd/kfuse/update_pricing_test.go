@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -63,5 +64,41 @@ func TestRunPricingUpdateWritesCacheAndHandles304(t *testing.T) {
 	}
 	if atomic.LoadInt32(&requests) != 2 {
 		t.Fatalf("requests = %d, want 2", requests)
+	}
+}
+
+// A corrupted download must never overwrite a valid local cache.
+func TestRunPricingUpdateRejectsInvalidJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pricing.json")
+	valid, err := pricing.Encode(pricing.Catalog{
+		Version:   pricing.Version,
+		Providers: map[string]map[string]pricing.Rate{"openai": {"gpt-test": {Input: 1, Output: 2}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, valid, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":1,"providers":`)) // truncated / invalid
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	if code := runPricingUpdate(context.Background(), path, server.URL, server.Client(), &stdout, &stderr); code != 1 {
+		t.Fatalf("invalid download exit = %d, want 1 (stderr: %s)", code, stderr.String())
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("invalid download overwrote the valid cache")
 	}
 }

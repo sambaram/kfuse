@@ -842,6 +842,87 @@ func TestBudgetBreakerTerminatesStreamAndRejectsNextRequest(t *testing.T) {
 	}
 }
 
+// TestPreflightHardStopRecordsAvoidedSpend guards the Recorder wiring for a
+// pre-flight hard stop: the estimated input cost the request would have spent
+// must reach RecordPreflightReject so "Estimated saved" reflects it.
+func TestPreflightHardStopRecordsAvoidedSpend(t *testing.T) {
+	tracker, err := budget.NewTracker(0.001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// $1 per input token makes any non-trivial request exceed the tiny cap at
+	// the pre-flight stage, after admission has already succeeded.
+	if err := tracker.SetPricingOverrides(map[string]budget.ModelPrice{
+		"pricey-model": {Input: 1_000_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("upstream must not be reached on a pre-flight hard stop")
+	})
+	recorder := &captureRecorder{}
+	f := newTrackerFixture(t, scanner.ModeRedact, tracker, upstream, recorder, nil)
+
+	body := strings.NewReader(`{"model":"pricey-model","messages":[{"role":"user","content":"hi"}]}`)
+	req, _ := http.NewRequest(http.MethodPost, f.front.URL+"/anthropic/v1/messages", body)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		responseBody, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 429; body=%s", resp.StatusCode, responseBody)
+	}
+
+	rejects := recorder.preflightRejectsSnapshot()
+	if len(rejects) != 1 {
+		t.Fatalf("pre-flight rejects = %d, want 1 (%v)", len(rejects), rejects)
+	}
+	if rejects[0] != "anthropic/pricey-model" {
+		t.Fatalf("recorded pre-flight reject = %q, want anthropic/pricey-model", rejects[0])
+	}
+	if !f.tracker.Tripped() {
+		t.Fatal("pre-flight stop must trip the breaker")
+	}
+}
+
+// An unknown model flowing through the proxy must be priced conservatively
+// (never $0), warn exactly once, and still return a normal upstream response.
+func TestUnknownModelPricedConservativelyThroughProxy(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"type":"message","model":"brand-new-model","usage":{"input_tokens":10,"output_tokens":5}}`)
+	})
+	tracker, err := budget.NewTracker(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warn := &lockedBuffer{}
+	tracker.SetWarn(warn)
+	f := newTrackerFixture(t, scanner.ModeRedact, tracker, upstream, nil, nil)
+
+	body := strings.NewReader(`{"model":"brand-new-model","messages":[{"role":"user","content":"hi"}]}`)
+	req, _ := http.NewRequest(http.MethodPost, f.front.URL+"/anthropic/v1/messages", body)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		responseBody, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, responseBody)
+	}
+	if got := f.tracker.SpentUSD(); got <= 0 {
+		t.Fatalf("unknown model charged $0: %v", got)
+	}
+	if count := strings.Count(warn.String(), "Unknown model 'brand-new-model'"); count != 1 {
+		t.Fatalf("warning count = %d, want 1:\n%s", count, warn.String())
+	}
+}
+
 func TestConcurrentStreamsAtBudgetBoundaryDoNotOverspendOrDeadlock(t *testing.T) {
 	const boundary = (4_000_000*0.25 + 1*1.25) / 1_000_000
 	started := make(chan struct{}, 2)
@@ -1283,15 +1364,16 @@ func TestNonStreamingErrorJSONIsNotCharged(t *testing.T) {
 }
 
 type captureRecorder struct {
-	mu             sync.Mutex
-	provider       string
-	findings       []scanner.Finding
-	blocked        bool
-	trips          []budget.Snapshot
-	loops          []string
-	shadowFindings []scanner.Finding
-	shadowTrips    []string
-	downgrades     []string
+	mu               sync.Mutex
+	provider         string
+	findings         []scanner.Finding
+	blocked          bool
+	trips            []budget.Snapshot
+	loops            []string
+	preflightRejects []string
+	shadowFindings   []scanner.Finding
+	shadowTrips      []string
+	downgrades       []string
 }
 
 func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Finding, blocked bool) {
@@ -1314,7 +1396,17 @@ func (r *captureRecorder) RecordLoopTrip(provider, model, tool string, count int
 	r.loops = append(r.loops, provider+"/"+model)
 }
 
-func (r *captureRecorder) RecordPreflightReject(provider, model string, estimatedCostUSD float64) {}
+func (r *captureRecorder) RecordPreflightReject(provider, model string, estimatedCostUSD float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.preflightRejects = append(r.preflightRejects, provider+"/"+model)
+}
+
+func (r *captureRecorder) preflightRejectsSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.preflightRejects...)
+}
 
 func (r *captureRecorder) RecordShadowSecrets(provider string, findings []scanner.Finding) {
 	r.mu.Lock()

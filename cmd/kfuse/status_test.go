@@ -73,6 +73,7 @@ func TestPrintStatusWithoutDailyCapOrState(t *testing.T) {
 		"last session: none today",
 		"secrets     : none recorded today",
 		"budget trips: 0",
+		"avoided     : $0.000000",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("status missing %q:\n%s", want, text)
@@ -144,6 +145,39 @@ func TestPrintStatusShowsTopUps(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("status missing %q:\n%s", want, text)
 		}
+	}
+}
+
+// The total avoided spend from pre-flight and loop stops must be visible in
+// `kfuse status`, matching the receipt and share card.
+func TestPrintStatusShowsAvoidedSpend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	store, err := state.New(state.Options{
+		Path:      path,
+		LimitUSD:  2,
+		SessionID: "avoided-session",
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordLoopTrip("bash", 0.75); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSaved(0.25); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if code := printStatus(&out, config.Config{}, path, now); code != 0 {
+		t.Fatalf("printStatus = %d", code)
+	}
+	if !strings.Contains(out.String(), "avoided     : $1.000000") {
+		t.Fatalf("avoided spend missing:\n%s", out.String())
 	}
 }
 

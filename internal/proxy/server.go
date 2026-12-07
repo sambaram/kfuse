@@ -436,12 +436,16 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	if model == "" {
 		model = modelHintFromPath(route, upstreamPath)
 	}
-	reservation, allowed := s.tracker.PreflightPrice(route.Provider, model, estimateInputTokens(bodyToForward))
+	inputTokens := estimateInputTokens(bodyToForward)
+	reservation, allowed := s.tracker.PreflightPrice(route.Provider, model, inputTokens)
 	if !allowed {
 		if s.shadow {
 			s.observeShadowBudget(route.Name, model)
 		} else {
 			s.incBudgetRejected()
+			// Persist the conservative input-cost estimate the pre-flight stop
+			// prevented from reaching upstream so "Estimated saved" reflects it.
+			s.recordPreflightReject(route.Name, model, s.tracker.EstimateInputUSD(route.Provider, model, inputTokens))
 			s.reportTrip()
 			s.reportSoftWarnings()
 			s.setBudgetHeaders(w.Header())
@@ -486,6 +490,15 @@ func (s *Server) recordShadowSecrets(provider string, findings []scanner.Finding
 	if recorder != nil {
 		recorder.RecordShadowSecrets(provider, findings)
 	}
+}
+
+// recordPreflightReject forwards a pre-flight hard stop to the optional
+// recorder so the avoided input-cost estimate reaches the local audit trail.
+func (s *Server) recordPreflightReject(provider, model string, estimatedCostUSD float64) {
+	if s.recorder == nil {
+		return
+	}
+	s.recorder.RecordPreflightReject(provider, model, estimatedCostUSD)
 }
 
 func (s *Server) recordModelDowngrade(provider, original, fallback string, remainingUSD float64) {
