@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-05T19:39:54Z",
+  "generated_at": "2026-12-07T05:03:40Z",
   "source": "https://openrouter.ai/api/v1/models",
   "currency": "USD",
   "unit": "USD per 1M tokens",
@@ -286,8 +286,8 @@
       },
       "gemma-3-27b-it": {
         "input": 0.08,
-        "output": 0.45,
-        "cache_read": 0.04,
+        "output": 0.16,
+        "cache_read": 0,
         "cache_write": 0
       },
       "gemma-3-4b-it": {
@@ -523,10 +523,10 @@
         "cache_write": 0.25
       },
       "gpt-5.6-sol": {
-        "input": 5,
-        "output": 30,
-        "cache_read": 0.5,
-        "cache_write": 6.25
+        "input": 5.5,
+        "output": 33,
+        "cache_read": 0.55,
+        "cache_write": 6.875
       },
       "gpt-5.6-sol-pro": {
         "input": 5,
