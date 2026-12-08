@@ -750,6 +750,64 @@ func (t *Tracker) EstimateInputUSD(provider Provider, model string, inputTokens 
 	return cost
 }
 
+// EstimateAvoidedUSD prices input and output tokens for a request that a loop
+// or budget stop never sent upstream. Matched catalog, override, and built-in
+// rates are used when the model is known. An unmatched model uses
+// SavingsFallback (Claude Sonnet or GPT-4o) so a receipt still shows the
+// avoided cost when earlier attempts recorded no usage, without applying the
+// higher charging fallback or warning about it.
+func (t *Tracker) EstimateAvoidedUSD(provider Provider, model string, inputTokens, outputTokens int64) float64 {
+	if t == nil {
+		return 0
+	}
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if inputTokens == 0 && outputTokens == 0 {
+		return 0
+	}
+	price, matched := t.matchedPrice(provider, model)
+	if !matched || (price.Input <= 0 && price.Output <= 0) {
+		price = SavingsFallback(provider)
+	}
+	cost := (float64(inputTokens)*price.Input + float64(outputTokens)*price.Output) / tokensPerMillion
+	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return 0
+	}
+	return cost
+}
+
+// matchedPrice returns a catalog, override, or built-in rate only when the
+// model is known. It does not apply charging fallbacks and does not warn.
+func (t *Tracker) matchedPrice(provider Provider, model string) (ModelPrice, bool) {
+	normalized := normalizeModel(provider, model)
+	raw := strings.ToLower(strings.TrimSpace(model))
+
+	t.mu.Lock()
+	custom := t.customPrices
+	cloud := t.cloudPrices
+	cached := t.cachedPrices
+	t.mu.Unlock()
+
+	if price, ok := lookupPricing(custom, normalized, raw); ok {
+		return price, true
+	}
+	if price, ok := lookupCachedPricing(cloud, provider, normalized, raw); ok {
+		return price, true
+	}
+	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {
+		return price, true
+	}
+	builtin, exact := PriceFor(provider, model)
+	if exact {
+		return builtin, true
+	}
+	return ModelPrice{}, false
+}
+
 // SpentUSD returns the in-memory session spend without consulting daily state.
 // It is used by the quota-lease manager to measure utilization without
 // re-entering the top-up provider.

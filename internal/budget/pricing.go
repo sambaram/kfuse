@@ -144,6 +144,28 @@ var fallbackPrices = map[Provider]ModelPrice{
 	ProviderCustom:     {Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50},
 }
 
+// SavingsFallback is the mid-tier rate used only to estimate spend that a
+// loop or budget stop kept off the wire when the model is not in the catalog.
+// Charging an unknown model still uses fallbackPrices, which is intentionally
+// higher so a new model cannot slip under the cap.
+//
+// Anthropic and custom routes fall back to Claude Sonnet (claude-sonnet-4).
+// OpenAI and OpenRouter fall back to GPT-4o. Gemini and Grok use their
+// current standard flash/grok-3 rates, which are the same kind of widely
+// deployed default.
+func SavingsFallback(provider Provider) ModelPrice {
+	switch provider {
+	case ProviderOpenAI, ProviderOpenRouter:
+		return ModelPrice{Input: 2.50, Output: 10}
+	case ProviderGemini:
+		return ModelPrice{Input: 0.30, Output: 2.50}
+	case ProviderGrok:
+		return ModelPrice{Input: 3, Output: 15}
+	default:
+		return ModelPrice{Input: 3, Output: 15}
+	}
+}
+
 var dateSuffixPattern = regexp.MustCompile(`(?:-\d{4}-\d{2}-\d{2}|-\d{8})$`)
 
 // PriceFor returns pricing for a model and whether the exact model was found.

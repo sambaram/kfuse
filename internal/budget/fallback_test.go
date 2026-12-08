@@ -128,3 +128,41 @@ func TestSetCloudPricingOverridesRejectsInvalid(t *testing.T) {
 		t.Fatal("negative cloud rate must be rejected")
 	}
 }
+
+func TestEstimateAvoidedUSDUsesCatalogOrMidTierFallback(t *testing.T) {
+	tracker := mustTracker(t, 100)
+	// claude-sonnet-4 is $3 / $15 per million tokens. gpt-4o is $2.50 / $10.
+	if got := tracker.EstimateAvoidedUSD(ProviderAnthropic, "claude-sonnet-4", 1_000_000, 1_000_000); math.Abs(got-18) > testEpsilon {
+		t.Fatalf("matched sonnet = %v, want 18", got)
+	}
+	if got := tracker.EstimateAvoidedUSD(ProviderOpenAI, "gpt-4o", 1_000_000, 1_000_000); math.Abs(got-12.5) > testEpsilon {
+		t.Fatalf("matched gpt-4o = %v, want 12.5", got)
+	}
+
+	// Unknown models use the mid-tier savings rate, not $0 and not the
+	// higher charging ceiling ($15/$75 anthropic, $30/$180 openai).
+	if got := tracker.EstimateAvoidedUSD(ProviderAnthropic, "brand-new-model", 1_000_000, 1_000_000); math.Abs(got-18) > testEpsilon {
+		t.Fatalf("anthropic savings fallback = %v, want sonnet 18", got)
+	}
+	if got := tracker.EstimateInputUSD(ProviderAnthropic, "brand-new-model", 1_000_000); math.Abs(got-15) > testEpsilon {
+		t.Fatalf("charging fallback changed: %v, want 15", got)
+	}
+	if got := tracker.EstimateAvoidedUSD(ProviderOpenAI, "brand-new-model", 1_000_000, 1_000_000); math.Abs(got-12.5) > testEpsilon {
+		t.Fatalf("openai savings fallback = %v, want gpt-4o 12.5", got)
+	}
+	if tracker.EstimateAvoidedUSD(ProviderAnthropic, "claude-sonnet-4", 0, 0) != 0 {
+		t.Fatal("zero tokens priced above zero")
+	}
+
+	if err := tracker.SetPricingCache(map[Provider]map[string]ModelPrice{
+		ProviderAnthropic: {"custom-sonnet": {Input: 4, Output: 20}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := tracker.EstimateAvoidedUSD(ProviderAnthropic, "custom-sonnet", 1_000_000, 1_000_000); math.Abs(got-24) > testEpsilon {
+		t.Fatalf("catalog rate = %v, want 24", got)
+	}
+	if got := tracker.EstimateAvoidedUSD(ProviderAnthropic, "still-unknown", 1_000_000, 0); math.Abs(got-3) > testEpsilon {
+		t.Fatalf("catalog miss = %v, want sonnet input 3", got)
+	}
+}

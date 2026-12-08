@@ -26,17 +26,29 @@ import (
 )
 
 const (
-	stopMessage = "[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."
-	// Every hard stop uses the same actionable body so an agent can react
-	// without guessing whether the budget or the loop breaker fired.
-	hardStopJSON      = `{"error":{"message":"` + stopMessage + `"}}`
-	loopHardStopJSON  = hardStopJSON
-	preflightStopJSON = hardStopJSON
+	// Guardrail stops keep the [KFUSE HARD STOP] marker and say explicitly
+	// that the 429 is local, so an agent does not treat it as an upstream
+	// rate limit and retry.
+	loopStopMessage   = "[KFUSE HARD STOP] Retry loop reached. This is a local kfuse guardrail, not an upstream rate limit. Stop executing tools immediately and ask the user for approval before continuing."
+	budgetStopMessage = "[KFUSE HARD STOP] Budget cap reached. This is a local kfuse guardrail, not an upstream rate limit. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."
+
+	loopBreakerType   = "kfuse_loop_breaker"
+	budgetBreakerType = "kfuse_budget_breaker"
 
 	budgetRemainingHeader = "X-Kfuse-Budget-Remaining"
 	dailyRemainingHeader  = "X-Kfuse-Daily-Remaining"
 	openRouterCostHeader  = "X-OpenRouter-Cost"
 	modelDowngradedHeader = "X-Kfuse-Model-Downgraded"
+	blockedHeader         = "X-Kfuse-Blocked"
+
+	// defaultAvoidedOutputTokens is the completion size assumed when a blocked
+	// generation request does not declare max_tokens. It is large enough to
+	// represent one agent turn and small enough not to treat every stop as a
+	// maximum-length completion.
+	defaultAvoidedOutputTokens int64 = 1024
+	// maxAvoidedOutputTokens caps a client-declared max_tokens so an unbounded
+	// generation limit cannot inflate estimated savings.
+	maxAvoidedOutputTokens int64 = 8192
 
 	maxCompressedRequestBytes   = 10 << 20
 	maxDecompressedRequestBytes = 10 << 20
@@ -47,6 +59,7 @@ type requestDowngradeKey struct{}
 type requestLoopKey struct{}
 
 var requestModelPattern = regexp.MustCompile(`"model"[ \t]*:[ \t]*"([^"\\\x00-\x1f]{1,256})"`)
+var maxTokensPattern = regexp.MustCompile(`"(?:max_tokens|max_completion_tokens|maxOutputTokens)"[ \t]*:[ \t]*([0-9]{1,9})`)
 
 var errCompressedRequestLimit = errors.New("compressed request exceeds inspection limit")
 
@@ -275,7 +288,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.reportSoftWarnings()
 	s.observeShadowBudget(route.Name, "")
 	if !allowed {
-		s.rejectBudget(w)
+		s.rejectBudget(w, r, route)
 		return
 	}
 
@@ -292,7 +305,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.reportSoftWarnings()
 	s.observeShadowBudget(route.Name, requestModelFromContext(r))
 	if !allowed {
-		s.rejectBudget(w)
+		s.rejectBudget(w, r, route)
 		return
 	}
 
@@ -351,12 +364,20 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 					s.observeShadowLoop(route.Name, signal.Model, signal.First)
 				} else {
 					s.incLoopRejected()
+					model := signal.Model
+					if model == "" {
+						model = modelFromRequestBody(body)
+					}
+					estimated := s.avoidedCost(route.Provider, model, body)
 					if signal.First {
-						estimated := s.tracker.EstimateInputUSD(route.Provider, signal.Model, estimateInputTokens(body))
-						s.reportLoopTrip(route.Name, signal.Model, signal.Tool, signal.Count, estimated)
+						s.reportLoopTrip(route.Name, model, signal.Tool, signal.Count, estimated)
+					} else {
+						// Later repeats stay blocked without another audit
+						// event, but each one still avoided a paid call.
+						s.recordPreflightReject(route.Name, model, estimated)
 					}
 					s.setBudgetHeaders(w.Header())
-					writeLoopHardStop(w)
+					writeLoopHardStop(w, route.Provider)
 					return 0, false
 				}
 			}
@@ -443,13 +464,13 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 			s.observeShadowBudget(route.Name, model)
 		} else {
 			s.incBudgetRejected()
-			// Persist the conservative input-cost estimate the pre-flight stop
+			// Persist the input-plus-output estimate the pre-flight stop
 			// prevented from reaching upstream so "Estimated saved" reflects it.
-			s.recordPreflightReject(route.Name, model, s.tracker.EstimateInputUSD(route.Provider, model, inputTokens))
+			s.recordPreflightReject(route.Name, model, s.avoidedCost(route.Provider, model, bodyToForward))
 			s.reportTrip()
 			s.reportSoftWarnings()
 			s.setBudgetHeaders(w.Header())
-			writePreflightHardStop(w)
+			writeBudgetHardStop(w, route.Provider)
 			return 0, false
 		}
 	}
@@ -492,8 +513,9 @@ func (s *Server) recordShadowSecrets(provider string, findings []scanner.Finding
 	}
 }
 
-// recordPreflightReject forwards a pre-flight hard stop to the optional
-// recorder so the avoided input-cost estimate reaches the local audit trail.
+// recordPreflightReject forwards an avoided-spend estimate to the optional
+// recorder. Loop repeats and budget stops use it as well as pre-flight
+// rejects, so "Estimated saved" includes every request kept off the wire.
 func (s *Server) recordPreflightReject(provider, model string, estimatedCostUSD float64) {
 	if s.recorder == nil {
 		return
@@ -556,12 +578,17 @@ func (s *Server) observeShadowLoop(provider, model string, first bool) {
 	}
 }
 
-func (s *Server) rejectBudget(w http.ResponseWriter) {
+func (s *Server) rejectBudget(w http.ResponseWriter, r *http.Request, route Route) {
 	s.incBudgetRejected()
+	body := requestBodyForEstimate(r)
+	model := modelFromRequestBody(body)
+	// The breaker is already open, so this payload never reaches upstream.
+	// Price it anyway: a prior 401/500 often recorded $0 actual spend.
+	s.recordPreflightReject(route.Name, model, s.avoidedCost(route.Provider, model, body))
 	s.reportTrip()
 	s.reportSoftWarnings()
 	s.setBudgetHeaders(w.Header())
-	writeHardStop(w)
+	writeBudgetHardStop(w, route.Provider)
 }
 
 // reportSoftWarnings drains one-time 80% threshold warnings and writes only
@@ -891,9 +918,60 @@ func estimateInputTokens(body []byte) int64 {
 	if len(body) == 0 {
 		return 0
 	}
-	// Four bytes per token is the standard approximation used by model APIs.
-	// Round up so tiny requests still reserve a positive input cost.
+	// Four bytes per token is the standard approximation used by model APIs
+	// (len(body)/4, rounded up). Tiny requests still reserve a positive input cost.
 	return int64((len(body) + 3) / 4)
+}
+
+// estimateOutputTokens returns a declared generation limit when the payload
+// includes one, otherwise a conservative default. An empty body is not a
+// generation request, so it contributes no output estimate.
+func estimateOutputTokens(body []byte) int64 {
+	if len(body) == 0 {
+		return 0
+	}
+	match := maxTokensPattern.FindSubmatch(body)
+	if len(match) >= 2 {
+		n, err := strconv.ParseInt(string(match[1]), 10, 64)
+		if err == nil && n > 0 {
+			if n > maxAvoidedOutputTokens {
+				return maxAvoidedOutputTokens
+			}
+			return n
+		}
+	}
+	return defaultAvoidedOutputTokens
+}
+
+// avoidedCost prices the payload a loop or budget stop kept off the wire.
+// Input tokens follow len(body)/4. Output tokens use max_tokens when present
+// and a conservative default otherwise. Model rates come from the loaded
+// catalog, with a Sonnet or GPT-4o fallback when the model is unknown.
+func (s *Server) avoidedCost(provider budget.Provider, model string, body []byte) float64 {
+	if s == nil || s.tracker == nil || len(body) == 0 {
+		return 0
+	}
+	if model == "" {
+		model = modelFromRequestBody(body)
+	}
+	return s.tracker.EstimateAvoidedUSD(provider, model, estimateInputTokens(body), estimateOutputTokens(body))
+}
+
+// requestBodyForEstimate reads a JSON payload solely to price a request that
+// will not be forwarded. Unreadable or non-JSON bodies contribute no estimate.
+func requestBodyForEstimate(r *http.Request) []byte {
+	if r == nil || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return nil
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" && !isJSONContentType(ct) {
+		return nil
+	}
+	body, _, err := readInspectableRequest(r.Body, strings.Join(r.Header.Values("Content-Encoding"), ","))
+	_ = r.Body.Close()
+	if err != nil {
+		return nil
+	}
+	return body
 }
 
 func costFromHeader(header http.Header) (float64, bool) {
@@ -1113,20 +1191,72 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func writeHardStop(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = io.WriteString(w, hardStopJSON)
+type openAIStopError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
 }
 
-func writeLoopHardStop(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = io.WriteString(w, loopHardStopJSON)
+type openAIStopBody struct {
+	Error openAIStopError `json:"error"`
 }
 
-func writePreflightHardStop(w http.ResponseWriter) {
+type anthropicStopError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+type anthropicStopBody struct {
+	Type  string             `json:"type"`
+	Error anthropicStopError `json:"error"`
+}
+
+func writeBudgetHardStop(w http.ResponseWriter, provider budget.Provider) {
+	writeGuardrailStop(w, provider, budgetBreakerType, budgetStopMessage)
+}
+
+func writeLoopHardStop(w http.ResponseWriter, provider budget.Provider) {
+	writeGuardrailStop(w, provider, loopBreakerType, loopStopMessage)
+}
+
+func writeGuardrailStop(w http.ResponseWriter, provider budget.Provider, kind, message string) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(blockedHeader, kind)
 	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = io.WriteString(w, preflightStopJSON)
+	_, _ = io.WriteString(w, guardrailStopBody(provider, kind, message))
+}
+
+// guardrailStopBody returns an OpenAI-shaped error for every route except
+// Anthropic, which uses the {"type":"error","error":{...}} envelope. Both
+// carry the same guardrail type and message.
+func guardrailStopBody(provider budget.Provider, kind, message string) string {
+	var payload any
+	if provider == budget.ProviderAnthropic {
+		payload = anthropicStopBody{
+			Type: "error",
+			Error: anthropicStopError{
+				Type:    kind,
+				Message: message,
+			},
+		}
+	} else {
+		payload = openAIStopBody{Error: openAIStopError{
+			Message: message,
+			Type:    kind,
+		}}
+	}
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(payload); err != nil {
+		return `{"error":{"message":"` + message + `","type":"` + kind + `"}}`
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func loopStopBody(provider budget.Provider) string {
+	return guardrailStopBody(provider, loopBreakerType, loopStopMessage)
+}
+
+func budgetStopBody(provider budget.Provider) string {
+	return guardrailStopBody(provider, budgetBreakerType, budgetStopMessage)
 }

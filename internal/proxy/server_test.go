@@ -831,8 +831,11 @@ func TestBudgetBreakerTerminatesStreamAndRejectsNextRequest(t *testing.T) {
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", resp2.StatusCode)
 	}
-	if strings.TrimSpace(string(responseBody)) != hardStopJSON {
-		t.Fatalf("429 body = %q, want %q", responseBody, hardStopJSON)
+	if strings.TrimSpace(string(responseBody)) != budgetStopBody(budget.ProviderAnthropic) {
+		t.Fatalf("429 body = %q, want %q", responseBody, budgetStopBody(budget.ProviderAnthropic))
+	}
+	if got := resp2.Header.Get(blockedHeader); got != budgetBreakerType {
+		t.Fatalf("blocked header = %q", got)
 	}
 	if atomic.LoadInt32(&hits) != 1 {
 		t.Fatalf("upstream hits = %d, want 1 (second request must be rejected locally)", hits)
@@ -1325,8 +1328,11 @@ func TestNonStreamingJSONUsageTripsBreakerAndRejectsNextRequest(t *testing.T) {
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", resp2.StatusCode)
 	}
-	if strings.TrimSpace(string(responseBody2)) != hardStopJSON {
-		t.Fatalf("429 body = %q, want %q", responseBody2, hardStopJSON)
+	if strings.TrimSpace(string(responseBody2)) != budgetStopBody(budget.ProviderAnthropic) {
+		t.Fatalf("429 body = %q, want %q", responseBody2, budgetStopBody(budget.ProviderAnthropic))
+	}
+	if got := resp2.Header.Get(blockedHeader); got != budgetBreakerType {
+		t.Fatalf("blocked header = %q", got)
 	}
 	if atomic.LoadInt32(&hits) != 1 {
 		t.Fatalf("upstream hits = %d, want 1 (second request must be rejected locally)", hits)
@@ -1370,7 +1376,9 @@ type captureRecorder struct {
 	blocked          bool
 	trips            []budget.Snapshot
 	loops            []string
+	loopCosts        []float64
 	preflightRejects []string
+	preflightCosts   []float64
 	shadowFindings   []scanner.Finding
 	shadowTrips      []string
 	downgrades       []string
@@ -1394,12 +1402,14 @@ func (r *captureRecorder) RecordLoopTrip(provider, model, tool string, count int
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.loops = append(r.loops, provider+"/"+model)
+	r.loopCosts = append(r.loopCosts, estimatedCostUSD)
 }
 
 func (r *captureRecorder) RecordPreflightReject(provider, model string, estimatedCostUSD float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.preflightRejects = append(r.preflightRejects, provider+"/"+model)
+	r.preflightCosts = append(r.preflightCosts, estimatedCostUSD)
 }
 
 func (r *captureRecorder) preflightRejectsSnapshot() []string {
@@ -1430,6 +1440,18 @@ func (r *captureRecorder) loopsSnapshot() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.loops...)
+}
+
+func (r *captureRecorder) loopCostsSnapshot() []float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]float64(nil), r.loopCosts...)
+}
+
+func (r *captureRecorder) preflightCostsSnapshot() []float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]float64(nil), r.preflightCosts...)
 }
 
 func (r *captureRecorder) secretsSnapshot() (string, []scanner.Finding, bool) {
@@ -1853,8 +1875,11 @@ func TestDailyBudgetRejectsRequestBeforeUpstream(t *testing.T) {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", resp.StatusCode)
 	}
-	if strings.TrimSpace(string(body)) != hardStopJSON {
-		t.Fatalf("429 body = %q, want %q", body, hardStopJSON)
+	if strings.TrimSpace(string(body)) != budgetStopBody(budget.ProviderAnthropic) {
+		t.Fatalf("429 body = %q, want %q", body, budgetStopBody(budget.ProviderAnthropic))
+	}
+	if got := resp.Header.Get(blockedHeader); got != budgetBreakerType {
+		t.Fatalf("blocked header = %q", got)
 	}
 	if atomic.LoadInt32(&hits) != 0 {
 		t.Fatal("daily-exhausted request reached upstream")
@@ -1992,8 +2017,11 @@ func TestLoopBreakerStopsRepeatedPayloads(t *testing.T) {
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("loop trip status = %d, want 429", resp.StatusCode)
 	}
-	if string(got) != loopHardStopJSON {
-		t.Fatalf("loop 429 body = %q, want %q", got, loopHardStopJSON)
+	if string(got) != loopStopBody(budget.ProviderAnthropic) {
+		t.Fatalf("loop 429 body = %q, want %q", got, loopStopBody(budget.ProviderAnthropic))
+	}
+	if header := resp.Header.Get(blockedHeader); header != loopBreakerType {
+		t.Fatalf("blocked header = %q", header)
 	}
 	if atomic.LoadInt32(&hits) != 2 {
 		t.Fatalf("upstream hits = %d, want 2 (loop request must not be forwarded)", hits)
@@ -2080,7 +2108,7 @@ func TestTransientUpstreamErrorsDoNotTripLoopBreaker(t *testing.T) {
 		if status != http.StatusTooManyRequests {
 			t.Fatalf("transient attempt %d status = %d, want upstream 429", attempt, status)
 		}
-		if got == loopHardStopJSON {
+		if got == loopStopBody(budget.ProviderAnthropic) {
 			t.Fatalf("transient attempt %d was converted into a loop hard stop", attempt)
 		}
 	}
@@ -2091,7 +2119,7 @@ func TestTransientUpstreamErrorsDoNotTripLoopBreaker(t *testing.T) {
 		t.Fatalf("first deterministic failure after recovery status = %d, want 200", status)
 	}
 	status, got := post()
-	if status != http.StatusTooManyRequests || got != loopHardStopJSON {
+	if status != http.StatusTooManyRequests || got != loopStopBody(budget.ProviderAnthropic) {
 		t.Fatalf("deterministic repeat status = %d body = %q, want loop hard stop", status, got)
 	}
 	if got := atomic.LoadInt32(&hits); got != 4 {
@@ -2254,15 +2282,50 @@ func TestDailyRemainingHeaderAndWarning(t *testing.T) {
 }
 
 func TestHardStopBodyCarriesActionableAgentInstruction(t *testing.T) {
-	want := `{"error":{"message":"[KFUSE HARD STOP] Budget cap or retry loop reached. Stop executing tools immediately and ask the user for approval (or run 'kfuse topup <amount>') to continue."}}`
-	if hardStopJSON != want {
-		t.Fatalf("budget hard stop = %q", hardStopJSON)
-	}
-	if loopHardStopJSON != want {
-		t.Fatalf("loop hard stop = %q", loopHardStopJSON)
-	}
-	if preflightStopJSON != want {
-		t.Fatalf("preflight hard stop = %q", preflightStopJSON)
+	for _, provider := range []budget.Provider{
+		budget.ProviderAnthropic,
+		budget.ProviderOpenAI,
+		budget.ProviderGemini,
+		budget.ProviderCustom,
+	} {
+		for _, sample := range []struct {
+			kind    string
+			message string
+			body    string
+		}{
+			{budgetBreakerType, budgetStopMessage, budgetStopBody(provider)},
+			{loopBreakerType, loopStopMessage, loopStopBody(provider)},
+		} {
+			if !strings.Contains(sample.body, "[KFUSE HARD STOP]") {
+				t.Fatalf("%s %s missing guardrail marker: %s", provider, sample.kind, sample.body)
+			}
+			if !strings.Contains(sample.body, "not an upstream rate limit") {
+				t.Fatalf("%s %s does not distinguish a guardrail stop: %s", provider, sample.kind, sample.body)
+			}
+			if !strings.Contains(sample.body, sample.kind) || !strings.Contains(sample.body, sample.message) {
+				t.Fatalf("%s %s body = %s", provider, sample.kind, sample.body)
+			}
+			if sample.kind == budgetBreakerType && !strings.Contains(sample.body, "kfuse topup") {
+				t.Fatalf("budget stop missing topup guidance: %s", sample.body)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(sample.body), &parsed); err != nil {
+				t.Fatalf("stop body is not JSON: %v (%s)", err, sample.body)
+			}
+			if provider == budget.ProviderAnthropic {
+				if parsed["type"] != "error" {
+					t.Fatalf("anthropic envelope = %#v", parsed)
+				}
+				continue
+			}
+			if _, ok := parsed["type"]; ok {
+				t.Fatalf("non-anthropic body used an anthropic envelope: %s", sample.body)
+			}
+			errObj, _ := parsed["error"].(map[string]any)
+			if errObj["type"] != sample.kind || errObj["message"] != sample.message {
+				t.Fatalf("openai error = %#v", errObj)
+			}
+		}
 	}
 }
 
@@ -2427,5 +2490,161 @@ func TestShadowModePassesThroughSecretLoopBudgetAndStreamMutation(t *testing.T) 
 	findings, trips := recorder.shadowSnapshot()
 	if len(findings) != 1 || findings[0].Type != scanner.TypeOpenAI || len(trips) == 0 {
 		t.Fatalf("shadow recorder findings=%+v trips=%v", findings, trips)
+	}
+}
+
+func TestEstimateOutputTokensUsesDeclaredLimit(t *testing.T) {
+	declared := []byte(`{"model":"gpt-4o","max_tokens":128,"messages":[]}`)
+	if got := estimateOutputTokens(declared); got != 128 {
+		t.Fatalf("declared output tokens = %d, want 128", got)
+	}
+	capped := []byte(`{"max_tokens":999999}`)
+	if got := estimateOutputTokens(capped); got != maxAvoidedOutputTokens {
+		t.Fatalf("capped output tokens = %d, want %d", got, maxAvoidedOutputTokens)
+	}
+	if estimateOutputTokens(nil) != 0 {
+		t.Fatal("empty body estimated an output")
+	}
+	plain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	if got := estimateOutputTokens(plain); got != defaultAvoidedOutputTokens {
+		t.Fatalf("default output tokens = %d, want %d", got, defaultAvoidedOutputTokens)
+	}
+}
+
+// Upstream 401s record no usage. The loop stop must still price the payload
+// (input bytes/4 plus a default output) so Estimated saved is not $0.
+func TestLoopStopAfterUnchargedErrorsRecordsAvoidedSpend(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`)
+	})
+	recorder := &captureRecorder{}
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	detector := guard.New(guard.Config{
+		Threshold: 3,
+		Window:    time.Minute,
+		Now:       func() time.Time { return now },
+	})
+	f := newConfiguredFixture(t, scanner.ModeRedact, 10, upstream, recorder, detector)
+	body := `{"model":"claude-sonnet-4","messages":[{"role":"user","content":"same failing edit"}]}`
+	payload := []byte(body)
+	input := estimateInputTokens(payload)
+	output := estimateOutputTokens(payload)
+	want := (float64(input)*3 + float64(output)*15) / 1_000_000
+	if priced := f.tracker.EstimateAvoidedUSD(budget.ProviderAnthropic, "claude-sonnet-4", input, output); math.Abs(priced-want) > 1e-12 || want <= 0 {
+		t.Fatalf("priced = %v, manual = %v", priced, want)
+	}
+
+	post := func() *http.Response {
+		t.Helper()
+		resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		resp := post()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", attempt, resp.StatusCode)
+		}
+	}
+	if got := f.tracker.SpentUSD(); got != 0 {
+		t.Fatalf("uncharged 401s recorded spend %v", got)
+	}
+
+	resp := post()
+	gotBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("loop status = %d body %s", resp.StatusCode, gotBody)
+	}
+	if string(gotBody) != loopStopBody(budget.ProviderAnthropic) {
+		t.Fatalf("loop body = %s", gotBody)
+	}
+	if got := resp.Header.Get(blockedHeader); got != loopBreakerType {
+		t.Fatalf("blocked header = %q", got)
+	}
+	costs := recorder.loopCostsSnapshot()
+	if len(costs) != 1 || math.Abs(costs[0]-want) > 1e-12 {
+		t.Fatalf("loop saved = %v, want %v", costs, want)
+	}
+
+	resp = post()
+	repeatBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || string(repeatBody) != loopStopBody(budget.ProviderAnthropic) {
+		t.Fatalf("repeat status = %d body = %s", resp.StatusCode, repeatBody)
+	}
+	if loops := recorder.loopsSnapshot(); len(loops) != 1 {
+		t.Fatalf("loop events = %v", loops)
+	}
+	repeats := recorder.preflightCostsSnapshot()
+	if len(repeats) != 1 || math.Abs(repeats[0]-want) > 1e-12 {
+		t.Fatalf("repeat saved = %v, want %v", repeats, want)
+	}
+	if f.tracker.SpentUSD() != 0 {
+		t.Fatal("loop stop charged the session")
+	}
+}
+
+func TestBudgetStopRecordsPayloadSavingsAndOpenAIError(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("blocked request reached upstream")
+	})
+	tracker, err := budget.NewTracker(0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A prior upstream failure can leave actual spend at the cap with no
+	// useful per-request cost. The next blocked payload is still priced.
+	if !tracker.ChargeUSD(budget.ProviderOpenAI, "gpt-4o", 0.5) {
+		t.Fatal("precharge did not trip the breaker")
+	}
+	recorder := &captureRecorder{}
+	f := newTrackerFixture(t, scanner.ModeRedact, tracker, upstream, recorder, nil)
+	body := `{"model":"mystery-model","messages":[{"role":"user","content":"keep going anyway"}]}`
+	payload := []byte(body)
+	input := estimateInputTokens(payload)
+	output := estimateOutputTokens(payload)
+	want := (float64(input)*2.50 + float64(output)*10) / 1_000_000
+	charging := (float64(input)*30 + float64(output)*180) / 1_000_000
+	if math.Abs(want-charging) < 1e-12 || want <= 0 {
+		t.Fatalf("savings rate collapsed onto the charging ceiling: want %v charging %v", want, charging)
+	}
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	gotBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d body %s", resp.StatusCode, gotBody)
+	}
+	if string(gotBody) != budgetStopBody(budget.ProviderOpenAI) {
+		t.Fatalf("budget body = %s", gotBody)
+	}
+	if got := resp.Header.Get(blockedHeader); got != budgetBreakerType {
+		t.Fatalf("blocked header = %q", got)
+	}
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(gotBody, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Error.Type != budgetBreakerType || !strings.Contains(parsed.Error.Message, "not an upstream rate limit") {
+		t.Fatalf("openai error = %+v", parsed.Error)
+	}
+	costs := recorder.preflightCostsSnapshot()
+	if len(costs) != 1 || math.Abs(costs[0]-want) > 1e-12 {
+		t.Fatalf("budget saved = %v, want %v", costs, want)
 	}
 }
