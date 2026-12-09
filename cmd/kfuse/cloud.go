@@ -27,7 +27,7 @@ After login, new sessions:
 Prompts, request bodies, source code, file paths, and secret values are never
 uploaded. Local budgets, loop breaking, and redaction keep working offline.
 
-Need org-wide budget locks and Slack alerts? Request kfuse-cloud early access at: https://form.typeform.com/to/HNCsGAjQ
+Need org-wide budget locks and Slack alerts? Request kfuse-cloud early access at: https://sambaram.github.io/kfuse/teams
 
 Flags:
   --cloud-url URL  control plane base URL, for example https://kfuse.example.com
@@ -72,7 +72,7 @@ func loginCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if creds.CloudURL == "" || creds.Token == "" {
 		fmt.Fprintln(stderr, "kfuse: --cloud-url and --token are required")
-		fmt.Fprintln(stderr, "Need org-wide budget locks and Slack alerts? Request kfuse-cloud early access at: https://form.typeform.com/to/HNCsGAjQ")
+		fmt.Fprintln(stderr, "Need org-wide budget locks and Slack alerts? Request kfuse-cloud early access at: https://sambaram.github.io/kfuse/teams")
 		fmt.Fprint(stderr, loginUsage)
 		return 2
 	}

@@ -59,7 +59,7 @@ Then set the client’s OpenAI-compatible base URL to:
 http://127.0.0.1:8787/openai/v1
 ```
 
-*Using kfuse across an engineering team? [Join the kfuse-cloud Early Access Waitlist →](https://form.typeform.com/to/HNCsGAjQ)*
+*Using kfuse across an engineering team? [Join the kfuse-cloud Early Access Waitlist →](https://sambaram.github.io/kfuse/teams)*
 
 ## Basic Usage
 
@@ -154,7 +154,7 @@ The enterprise control plane is a separate, privately developed product
 - Centralized compliance audit logs across the whole team.
 
 > **Request early access.** Org-wide budget locks and Slack alerts are in private early access for engineering leads and security teams.
-> [Join the kfuse-cloud Early Access Waitlist →](https://form.typeform.com/to/HNCsGAjQ)
+> [Join the kfuse-cloud Early Access Waitlist →](https://sambaram.github.io/kfuse/teams)
 
 Connect a machine only when you choose to:
 
