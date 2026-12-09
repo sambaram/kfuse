@@ -34,6 +34,9 @@ type ServeOptions struct {
 	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
+	Guardrails         bool
+	DenyShell          []string
+	DenyPaths          []string
 	DowngradeAt        float64
 	FallbackModel      string
 	RulesDir           string
@@ -136,6 +139,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		GrokUpstream:         opts.GrokUpstream,
 		CustomUpstreams:      opts.CustomUpstreams,
 		Allowlist:            opts.Allowlist,
+		Guardrails:           opts.Guardrails,
+		DenyShell:            opts.DenyShell,
+		DenyPaths:            opts.DenyPaths,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
 		RulesDir:             opts.RulesDir,

@@ -33,6 +33,9 @@ const (
 	// `kfuse topup`. EstimatedCostUSD carries the top-up amount; no body,
 	// prompt, or credential value is ever recorded.
 	EventBudgetTopUp = "budget_topup"
+	// EventGuardrailBlocked records a tool call replaced on the SSE stream.
+	// ActionTaken is the rule id. Commands, paths, and prompts are never stored.
+	EventGuardrailBlocked = "guardrail_blocked"
 )
 
 const (
@@ -98,7 +101,7 @@ func (l *Logger) Path() string { return l.path }
 func (l *Logger) Log(event Event) error {
 	switch event.EventType {
 	case EventSessionSummary, EventBudgetTrip, EventLoopTrip, EventSecretRedacted, EventSecretBlocked,
-		EventBudgetTopUp, EventModelDowngrade, EventShadowBlock, EventShadowTrip:
+		EventBudgetTopUp, EventModelDowngrade, EventShadowBlock, EventShadowTrip, EventGuardrailBlocked:
 	default:
 		return fmt.Errorf("unknown audit event type %q", event.EventType)
 	}
@@ -195,20 +198,21 @@ func FilterSince(events []Event, cutoff *time.Time) ([]Event, error) {
 // redaction, block, and trip events are counted, not priced, to avoid double
 // counting cumulative session totals.
 type Summary struct {
-	Events         int
-	Sessions       int
-	SpendUSD       float64
-	Redacted       map[string]int
-	Blocked        map[string]int
-	BudgetTrips    int
-	LoopTrips      int
-	Downgrades     int
-	ShadowBlocks   map[string]int
-	ShadowTrips    int
-	BudgetTopUps   int
-	TopUpUSD       float64
-	FirstTimestamp string
-	LastTimestamp  string
+	Events          int
+	Sessions        int
+	SpendUSD        float64
+	Redacted        map[string]int
+	Blocked         map[string]int
+	BudgetTrips     int
+	LoopTrips       int
+	Downgrades      int
+	GuardrailBlocks int
+	ShadowBlocks    map[string]int
+	ShadowTrips     int
+	BudgetTopUps    int
+	TopUpUSD        float64
+	FirstTimestamp  string
+	LastTimestamp   string
 }
 
 // Summarize aggregates a filtered event list.
@@ -233,6 +237,8 @@ func Summarize(events []Event) Summary {
 			summary.TopUpUSD += event.EstimatedCostUSD
 		case EventModelDowngrade:
 			summary.Downgrades++
+		case EventGuardrailBlocked:
+			summary.GuardrailBlocks++
 		case EventShadowBlock:
 			if event.SecretType != "" {
 				summary.ShadowBlocks[event.SecretType]++

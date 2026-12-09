@@ -68,6 +68,9 @@ type sessionConfig struct {
 	LogPath              string
 	StatePath            string
 	AuditPath            string
+	Guardrails           bool
+	DenyShell            []string
+	DenyPaths            []string
 }
 
 // session wires the tracker, scanner, proxy, live-alert log, persistent state,
@@ -271,6 +274,11 @@ func newSession(cfg sessionConfig) (*session, error) {
 		FallbackModel:    cfg.FallbackModel,
 		Recorder:         sess,
 		Stderr:           live,
+		Policy: guard.Policy{
+			Enabled:   cfg.Guardrails,
+			DenyShell: cfg.DenyShell,
+			DenyPaths: cfg.DenyPaths,
+		},
 	})
 	if err != nil {
 		sess.closeLocalLogs()
@@ -613,6 +621,36 @@ func (s *session) RecordModelDowngrade(provider, original, fallback string, rema
 	})
 }
 
+// RecordGuardrail persists a metadata-only tool denial. ruleID is a stable
+// token such as destructive_shell. The command and path are not recorded.
+func (s *session) RecordGuardrail(provider, model, ruleID string, shadow bool) {
+	if ruleID == "" {
+		return
+	}
+	if shadow {
+		s.logAudit(audit.Event{
+			EventType:   audit.EventShadowBlock,
+			Provider:    provider,
+			Model:       model,
+			ActionTaken: ruleID,
+		})
+		return
+	}
+	if s.ledger != nil {
+		s.ledger.RecordGuardrail()
+	} else if s.state != nil {
+		if err := s.state.RecordGuardrail(); err != nil {
+			s.warnState(err)
+		}
+	}
+	s.logAudit(audit.Event{
+		EventType:   audit.EventGuardrailBlocked,
+		Provider:    provider,
+		Model:       model,
+		ActionTaken: ruleID,
+	})
+}
+
 // RecordBudgetTrip persists the hard-stop counter and audit event.
 func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
 	if s.ledger != nil {
@@ -698,6 +736,7 @@ func (s *session) receiptData() receipt.Data {
 		data.DailySpendUSD = ledger.DailySpendUSD
 		data.EstimatedSavedUSD = ledger.EstimatedSavedUSD + snapshot.ShadowSavedUSD
 		data.LoopsBroken = ledger.DailyLoopTrips
+		data.ToolsBlocked = ledger.GuardrailBlocks
 		data.BudgetTrips = ledger.BudgetTrips
 		data.SecretsRedacted = sumIntCounts(ledger.SecretRedacted)
 		data.SecretsBlocked = sumIntCounts(ledger.SecretBlocked)
@@ -711,6 +750,7 @@ func (s *session) receiptData() receipt.Data {
 		if stored, err := state.LoadAt(s.statePath, time.Now()); err == nil {
 			data.EstimatedSavedUSD = stored.EstimatedSavedUSD
 			data.LoopsBroken = stored.DailyLoopTrips
+			data.ToolsBlocked = stored.GuardrailBlocks
 			data.BudgetTrips = stored.BudgetTrips
 			data.SecretsRedacted = sumIntCounts(stored.SecretRedacted)
 			data.SecretsBlocked = sumIntCounts(stored.SecretBlocked)

@@ -682,6 +682,55 @@ func TestProviderSSEPayloadsPassThroughByteForByte(t *testing.T) {
 	}
 }
 
+func TestGuardrailBlocksToolCallAndRecordsMetadata(t *testing.T) {
+	payload := "event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{}}}\n\n" +
+		"event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"rm -rf ./data\\\"}\"}}\n\n" +
+		"event: content_block_stop\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+		"event: message_delta\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, payload)
+	})
+	recorder := &captureRecorder{}
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newTrackerFixtureWithConfig(t, scanner.ModeRedact, tracker, upstream, recorder, nil,
+		func(cfg *Config) {
+			cfg.Policy = guard.Policy{Enabled: true}
+		})
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("guarded stream aborted: %v", err)
+	}
+	text := string(got)
+	if !strings.Contains(text, "kfuse blocked this tool call (destructive_shell)") ||
+		!strings.Contains(text, `"stop_reason":"end_turn"`) {
+		t.Fatalf("missing clean guardrail splice:\n%s", text)
+	}
+	if strings.Contains(text, "rm -rf") || strings.Contains(text, `"stop_reason":"tool_use"`) {
+		t.Fatalf("denied tool leaked:\n%s", text)
+	}
+	guardrails := recorder.guardrailsSnapshot()
+	if len(guardrails) != 1 || guardrails[0] != "anthropic//destructive_shell" {
+		t.Fatalf("guardrail metadata = %v", guardrails)
+	}
+	if !strings.Contains(f.warnings.String(), "guardrail blocked (destructive_shell)") {
+		t.Fatalf("missing guardrail warning:\n%s", f.warnings.String())
+	}
+}
+
 func TestSSEChunksAreFlushedWithoutWaitingForCompletion(t *testing.T) {
 	release := make(chan struct{})
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1382,6 +1431,7 @@ type captureRecorder struct {
 	shadowFindings   []scanner.Finding
 	shadowTrips      []string
 	downgrades       []string
+	guardrails       []string
 }
 
 func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Finding, blocked bool) {
@@ -1434,6 +1484,21 @@ func (r *captureRecorder) RecordModelDowngrade(provider, original, fallback stri
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.downgrades = append(r.downgrades, provider+"/"+original+"/"+fallback)
+}
+
+func (r *captureRecorder) RecordGuardrail(provider, model, ruleID string, shadow bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if shadow {
+		ruleID = "shadow/" + ruleID
+	}
+	r.guardrails = append(r.guardrails, provider+"/"+model+"/"+ruleID)
+}
+
+func (r *captureRecorder) guardrailsSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.guardrails...)
 }
 
 func (r *captureRecorder) loopsSnapshot() []string {

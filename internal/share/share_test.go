@@ -14,18 +14,29 @@ func TestRenderShareCardIsSanitizedAndShareable(t *testing.T) {
 	}{
 		{
 			name: "normal",
-			data: Data{EstimatedSavedUSD: 12.34, LoopsBroken: 7, SecretsPrevented: 3},
-			want: []string{"~$12.34", "7", "3", "Free forever", "MIT", "github.com/sambaram/kfuse"},
+			data: Data{
+				EstimatedSavedUSD: 12.34,
+				LoopsBroken:       7,
+				SecretsPrevented:  3,
+				ToolsBlocked:      2,
+				SessionSpendUSD:   0.40,
+				SessionLimitUSD:   2,
+				Mode:              "redact",
+			},
+			want: []string{
+				"+$12.34", "LOOPS BROKEN", "DESTRUCTIVE TOOLS BLOCKED",
+				"$0.40 / $2.00", "REDACT", "kfuse.dev", "MIT",
+			},
 		},
 		{
 			name: "empty",
 			data: Data{},
-			want: []string{"~$0.00", "Tool loops broken      0", "Secret leaks stopped   0"},
+			want: []string{"+$0.00", "LOOPS BROKEN", "DESTRUCTIVE TOOLS BLOCKED", "kfuse.dev"},
 		},
 		{
 			name: "negative values are clamped",
 			data: Data{EstimatedSavedUSD: -1, LoopsBroken: -2, SecretsPrevented: -3},
-			want: []string{"~$0.00", "Tool loops broken      0", "Secret leaks stopped   0"},
+			want: []string{"+$0.00", "LOOPS BROKEN", "SECRET LEAKS STOPPED"},
 		},
 	}
 	for _, test := range tests {
@@ -46,6 +57,26 @@ func TestRenderShareCardIsSanitizedAndShareable(t *testing.T) {
 			if strings.Contains(text, "\x1b[") {
 				t.Fatal("share card contains ANSI escapes")
 			}
+			if lines := strings.Count(strings.TrimSpace(text), "\n") + 1; lines > 18 {
+				t.Fatalf("share card is not compact: %d lines\n%s", lines, text)
+			}
 		})
+	}
+}
+
+func TestColorAddsANSIToTheSameCard(t *testing.T) {
+	var out bytes.Buffer
+	Render(&out, Data{
+		EstimatedSavedUSD: 1,
+		SessionSpendUSD:   0.1,
+		SessionLimitUSD:   1,
+		Mode:              "block",
+		Color:             true,
+	})
+	text := out.String()
+	for _, want := range []string{"\x1b[", "$ SAVED", "$0.10 / $1.00", "BLOCK", "kfuse.dev"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("colored card missing %q:\n%s", want, text)
+		}
 	}
 }

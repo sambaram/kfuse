@@ -41,6 +41,61 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("default downgrade config = %+v", cfg)
 	}
+	if cfg.Guardrails {
+		t.Fatal("guardrails must default to false")
+	}
+}
+
+func TestGuardrailConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(
+		"guardrails: true\n"+
+			"deny_shell:\n"+
+			"  - \"rm -r\"\n"+
+			"  - docker rm\n"+
+			"deny_paths:\n"+
+			"  - .github/workflows/\n"+
+			"  - .kfuse.yaml\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Guardrails || !slices.Equal(cfg.DenyShell, []string{"rm -r", "docker rm"}) ||
+		!slices.Equal(cfg.DenyPaths, []string{".github/workflows/", ".kfuse.yaml"}) {
+		t.Fatalf("guardrail config = %+v", cfg)
+	}
+
+	inline := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(inline, []byte(
+		"guardrails: true\ndeny_shell: git push --force\ndeny_paths: secrets/\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadFile(inline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.DenyShell, []string{"git push --force"}) || !slices.Equal(cfg.DenyPaths, []string{"secrets/"}) {
+		t.Fatalf("inline guardrail config = %+v", cfg)
+	}
+}
+
+func TestGuardrailConfigRejectsInvalidValues(t *testing.T) {
+	for _, content := range []string{
+		"guardrails: sometimes\n",
+		"guardrails: true\ndeny_paths:\n  - \" \"\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFile(path); err == nil {
+			t.Fatalf("invalid guardrail config accepted: %q", content)
+		}
+	}
 }
 
 func TestShadowAndDowngradeConfig(t *testing.T) {

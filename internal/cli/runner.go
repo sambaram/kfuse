@@ -78,6 +78,10 @@ type Options struct {
 	// locations. Empty means ~/.kfuse/state.json and ~/.kfuse/audit.jsonl.
 	StatePath string
 	AuditPath string
+	// Guardrails enables SSE tool denial loaded from .kfuse.yaml.
+	Guardrails bool
+	DenyShell  []string
+	DenyPaths  []string
 	// Receipt prints the compact end-of-session ASCII receipt.
 	Receipt bool
 }
@@ -184,6 +188,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		LoopThreshold:        opts.LoopThreshold,
 		LoopWindowSec:        opts.LoopWindowSec,
 		LoopMode:             opts.LoopMode,
+		Guardrails:           opts.Guardrails,
+		DenyShell:            opts.DenyShell,
+		DenyPaths:            opts.DenyPaths,
 		Extension:            opts.Extension,
 		AgentType:            opts.AgentType,
 		Cloud:                opts.Cloud,

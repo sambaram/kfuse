@@ -20,6 +20,7 @@ type Data struct {
 	DailyLimitUSD     float64
 	EstimatedSavedUSD float64
 	LoopsBroken       int
+	ToolsBlocked      int
 	BudgetTrips       int
 	SecretsRedacted   int
 	SecretsBlocked    int
@@ -42,6 +43,7 @@ func Render(w io.Writer, data Data) {
 	fmt.Fprintln(w, row(pair("Daily spend", moneyPair(data.DailySpendUSD, data.DailyLimitUSD))))
 	fmt.Fprintln(w, row(pair("Estimated saved", fmt.Sprintf("~$%.2f", data.EstimatedSavedUSD))))
 	fmt.Fprintln(w, row(pair("Loops broken", fmt.Sprintf("%d", data.LoopsBroken))))
+	fmt.Fprintln(w, row(pair("Tools blocked", fmt.Sprintf("%d", data.ToolsBlocked))))
 	fmt.Fprintln(w, row(pair("Budget stops", fmt.Sprintf("%d", data.BudgetTrips))))
 	fmt.Fprintln(w, row(pair("Secrets", fmt.Sprintf("%d redacted / %d blocked",
 		data.SecretsRedacted, data.SecretsBlocked))))

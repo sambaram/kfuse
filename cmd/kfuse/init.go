@@ -18,7 +18,7 @@ const initUsage = `Usage:
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
 port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
-model auto-downgrade disabled)
+guardrails disabled, model auto-downgrade disabled)
 if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 Init never prompts and never enables network reporting; kfuse runs fully local
@@ -60,6 +60,14 @@ const localConfigTemplate = `# kfuse project overrides
 # loop_threshold: 3
 # loop_window_sec: 60
 # loop_mode: smart
+# guardrails: true
+# deny_shell:
+#   - rm -r
+#   - git push --force
+# deny_paths:
+#   - .github/workflows/
+#   - .git/
+#   - .kfuse.yaml
 # downgrade_at: 0
 # fallback_model: ""
 `
@@ -373,6 +381,17 @@ receipt: true
 loop_threshold: 3
 loop_window_sec: 60
 loop_mode: smart
+
+# Tool-call firewall. Completed shell/file tool blocks are replaced with a
+# harmless assistant turn before they reach the agent executor.
+guardrails: false
+# Empty deny lists use rm -r, git push --force, git push -f, and
+# git reset --hard, plus .github/workflows/, .git/, and .kfuse.yaml.
+# deny_shell:
+#   - docker rm
+# deny_paths:
+#   - secrets/
+
 # Auto-downgrade is off by default. Set downgrade_at to a ratio from 0 to 1
 # and provide fallback_model to enable it.
 downgrade_at: 0

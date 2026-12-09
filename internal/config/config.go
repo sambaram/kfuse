@@ -103,6 +103,11 @@ type Config struct {
 	AutoUpdatePricing bool
 	// Receipt prints the compact end-of-session receipt for `kfuse run`.
 	Receipt bool
+	// Guardrails turns on SSE tool-call denial. Empty deny lists use the
+	// built-in shell verbs and protected-path prefixes.
+	Guardrails bool
+	DenyShell  []string
+	DenyPaths  []string
 }
 
 // ModelPricing is a user-supplied USD per million token rate set.
@@ -304,6 +309,8 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 	cfg.CustomUpstreams = maps.Clone(base.CustomUpstreams)
 	cfg.ModelPricing = maps.Clone(base.ModelPricing)
 	cfg.Allowlist = slices.Clone(base.Allowlist)
+	cfg.DenyShell = slices.Clone(base.DenyShell)
+	cfg.DenyPaths = slices.Clone(base.DenyPaths)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -316,7 +323,7 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 
 	sc := bufio.NewScanner(f)
 	lineNo := 0
-	inAllowlist := false
+	listName := ""
 	inCustomUpstreams := false
 	inModelPricing := false
 	pricingModel := ""
@@ -465,20 +472,31 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 		inCustomUpstreams = false
 
 		if strings.HasPrefix(line, "- ") || line == "-" {
-			if !inAllowlist {
-				return cfg, fmt.Errorf("%s:%d: list item outside allowlist", path, lineNo)
-			}
 			item, err := unquote(stripComment(strings.TrimSpace(strings.TrimPrefix(line, "-"))))
 			if err != nil {
 				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 			}
-			if err := validateAllowlistEntry(item); err != nil {
-				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			switch listName {
+			case "allowlist":
+				if err := validateAllowlistEntry(item); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				cfg.Allowlist = append(cfg.Allowlist, item)
+			case "deny_shell", "deny_paths":
+				if err := validateDenyEntry(item); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				if listName == "deny_shell" {
+					cfg.DenyShell = append(cfg.DenyShell, item)
+				} else {
+					cfg.DenyPaths = append(cfg.DenyPaths, item)
+				}
+			default:
+				return cfg, fmt.Errorf("%s:%d: list item outside allowlist", path, lineNo)
 			}
-			cfg.Allowlist = append(cfg.Allowlist, item)
 			continue
 		}
-		inAllowlist = false
+		listName = ""
 
 		key, raw, ok := strings.Cut(line, ":")
 		if !ok {
@@ -595,10 +613,29 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: receipt must be true or false", path, lineNo)
 			}
 			cfg.Receipt = value
+		case "guardrails":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: guardrails must be true or false", path, lineNo)
+			}
+			cfg.Guardrails = value
+		case "deny_shell", "deny_paths":
+			if rawText == "" {
+				listName = strings.ToLower(key)
+				continue
+			}
+			if err := validateDenyEntry(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			}
+			if strings.EqualFold(key, "deny_shell") {
+				cfg.DenyShell = append(cfg.DenyShell, raw)
+			} else {
+				cfg.DenyPaths = append(cfg.DenyPaths, raw)
+			}
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.
-				inAllowlist = true
+				listName = "allowlist"
 				continue
 			}
 			if err := validateAllowlistEntry(raw); err != nil {
@@ -664,6 +701,21 @@ func validateUpstream(raw string) error {
 	}
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return fmt.Errorf("must be an origin URL without a path, query, fragment, or user info")
+	}
+	return nil
+}
+
+// validateDenyEntry keeps policy entries small and control-character free so
+// they cannot inject terminal content through configuration errors.
+func validateDenyEntry(entry string) error {
+	if strings.TrimSpace(entry) == "" {
+		return fmt.Errorf("guardrail entry must not be empty")
+	}
+	if strings.IndexFunc(entry, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return fmt.Errorf("guardrail entry contains control characters")
+	}
+	if len(entry) > 512 {
+		return fmt.Errorf("guardrail entry is too long")
 	}
 	return nil
 }

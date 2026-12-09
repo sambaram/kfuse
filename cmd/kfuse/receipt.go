@@ -55,7 +55,7 @@ func receiptCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if *shareCard {
-		return printShare(stdout, statePath, time.Now())
+		return printShare(stdout, cfg, statePath, time.Now())
 	}
 	return printReceipt(stdout, cfg, statePath, time.Now())
 }
@@ -76,6 +76,7 @@ func receiptDataFromSnapshot(cfg config.Config, snapshot state.Snapshot) receipt
 		DailySpendUSD:     snapshot.DailySpendUSD,
 		EstimatedSavedUSD: snapshot.EstimatedSavedUSD,
 		LoopsBroken:       snapshot.DailyLoopTrips,
+		ToolsBlocked:      snapshot.GuardrailBlocks,
 		BudgetTrips:       snapshot.BudgetTrips,
 		SecretsRedacted:   sumCounts(snapshot.SecretRedacted),
 		SecretsBlocked:    sumCounts(snapshot.SecretBlocked),
@@ -95,6 +96,9 @@ func receiptDataFromSnapshot(cfg config.Config, snapshot state.Snapshot) receipt
 	} else {
 		data.SessionSpendUSD = snapshot.LastSessionSpendUSD
 		data.SessionLimitUSD = cfg.BudgetUSD
+		if snapshot.LastSessionLimitUSD > 0 {
+			data.SessionLimitUSD = snapshot.LastSessionLimitUSD
+		}
 	}
 	return data
 }

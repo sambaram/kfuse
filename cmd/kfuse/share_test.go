@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/state"
 )
 
@@ -38,16 +39,22 @@ func seedShareState(t *testing.T) (string, time.Time) {
 func TestPrintShareCard(t *testing.T) {
 	path, now := seedShareState(t)
 	var out bytes.Buffer
-	if code := printShare(&out, path, now); code != 0 {
+	if code := printShare(&out, config.Config{BudgetUSD: 5, Mode: "redact"}, path, now); code != 0 {
 		t.Fatalf("printShare = %d", code)
 	}
 	text := out.String()
 	for _, want := range []string{
 		"KFUSE STOPPED THE BLEED",
-		"~$12.34",
-		"Tool loops broken      1",
-		"Secret leaks stopped   3",
-		"Free forever for individual developers",
+		"$ SAVED",
+		"+$12.34",
+		"LOOPS BROKEN",
+		"DESTRUCTIVE TOOLS BLOCKED",
+		"SECRET LEAKS STOPPED",
+		"SESSION BUDGET",
+		"$0.00 / $5.00",
+		"MODE",
+		"REDACT",
+		"kfuse.dev",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("share output missing %q:\n%s", want, text)
@@ -81,7 +88,7 @@ func TestShareCommandUsesHomeState(t *testing.T) {
 	if code := run([]string{"share"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("share = %d, stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "~$0.75") {
+	if !strings.Contains(stdout.String(), "+$0.75") {
 		t.Fatalf("share output = %s", stdout.String())
 	}
 }
@@ -101,7 +108,37 @@ func TestReceiptShareFlag(t *testing.T) {
 	if code := run([]string{"receipt", "--share"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("receipt --share = %d, stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "KFUSE STOPPED THE BLEED") {
-		t.Fatalf("receipt --share output = %s", stdout.String())
+	text := stdout.String()
+	for _, want := range []string{
+		"KFUSE STOPPED THE BLEED",
+		"SESSION BUDGET",
+		"$0.00 / $2.00",
+		"MODE",
+		"REDACT",
+		"kfuse.dev",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("receipt --share missing %q:\n%s", want, text)
+		}
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("receipt --share wrote logs to stderr: %s", stderr.String())
+	}
+	if lines := strings.Count(strings.TrimSpace(stripANSI(text)), "\n") + 1; lines > 18 {
+		t.Fatalf("receipt --share is not compact: %d lines\n%s", lines, text)
+	}
+}
+
+func stripANSI(text string) string {
+	for {
+		start := strings.Index(text, "\x1b[")
+		if start < 0 {
+			return text
+		}
+		end := strings.IndexByte(text[start:], 'm')
+		if end < 0 {
+			return text[:start]
+		}
+		text = text[:start] + text[start+end+1:]
 	}
 }

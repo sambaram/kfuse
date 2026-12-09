@@ -1,182 +1,149 @@
 # kfuse
 
-**Never wake up to a $200 Claude Code bill.** kfuse is a local-first Go proxy
-that enforces hard USD budgets, stops failing tool-call retry loops, and
-redacts or blocks secrets before requests reach an AI provider.
+**Never wake up to a $200 Claude Code bill or a nuked repo.**
 
-<p align="center">
-  <img src="./assets/demo.gif" alt="kfuse demo" width="900">
-</p>
-
-## Key Features
-
-- Hard session and daily USD budget caps with real-time accounting.
-- Smart loop detection for repeated failing commands, tool calls, and file edits.
-- Secret redaction or blocking, including workspace `.env` canaries and custom rules.
-- Auto-downgrade, shadow mode, audit logs, ASCII receipts, and share cards.
-
-## Quick Start
-
-### 1. Install
-
-macOS or Linux with Homebrew:
+kfuse is one local Go binary that puts hard limits and a pre-execution tool
+firewall between your coding agent and its provider. It stops runaway spend,
+breaks retry loops, catches secrets, and replaces dangerous streamed tool calls
+before the agent can execute them.
 
 ```bash
 brew install sambaram/tap/kfuse
-```
-
-Or install with Go 1.22+:
-
-```bash
-go install github.com/sambaram/kfuse/cmd/kfuse@latest
-```
-
-### 2. Run your agent behind kfuse
-
-No configuration is required. `kfuse -- <command>` runs with a $10.00 session
-budget in `redact` mode:
-
-```bash
 kfuse -- claude
 ```
 
-Prefer an explicit configuration file? Create one and use `kfuse run`:
+No account, daemon, telemetry, or config is required. The zero-config run starts
+with a **$10 session cap**. Add a project policy when you want the guardrail
+committed beside the code:
+
+```yaml
+# .kfuse.yaml
+budget: 5.00
+loop_threshold: 3
+guardrails: true
+deny_shell:
+  - rm -r
+  - git push --force
+  - git reset --hard
+deny_paths:
+  - .github/workflows/
+  - .git/
+  - .kfuse.yaml
+```
+
+Then run normally:
 
 ```bash
-kfuse init
-kfuse run -- claude
+kfuse -- claude
+kfuse receipt --share   # compact screenshot card
 ```
 
-For IDE clients, start the fixed-port proxy instead:
+<p align="center">
+  <img src="./assets/demo.gif" alt="kfuse catching spend and dangerous tool calls" width="900">
+</p>
 
-```bash
-kfuse serve --port 8787
+## What It Catches
+
+- **Hard USD caps.** Session and daily budgets are enforced from provider usage,
+  including streamed usage events. The tracker charges first and stops on the
+  boundary rather than trusting an agent to notice a warning.
+- **Retry loops.** Repeated failing commands, tool calls, edits, and equivalent
+  payloads trip a local breaker before another paid request goes upstream.
+- **Dangerous tool calls.** In enforce mode, kfuse holds each completed
+  Anthropic `tool_use` or OpenAI `tool_calls` block for a policy check. Allowed
+  blocks are forwarded byte-for-byte. Denied blocks become a normal assistant
+  text turn with `end_turn`, so the agent stops cleanly instead of retrying.
+- **Secret egress.** Requests can have detected credentials redacted or blocked
+  before they leave your machine.
+
+The tool-call firewall keeps ordinary text streaming zero-latency: `text_delta`
+events bypass policy decoding and are forwarded as soon as an SSE line is
+complete. Only active tool blocks are held, up to 256 KiB.
+
+## Threat Model
+
+kfuse is an **HTTP-stream pre-execution guard**, not an OS syscall sandbox.
+
+- The guard sees the assistant response before the coding client receives the
+  completed tool block. A denied `rm -rf` or a write to `.github/workflows/`
+  never reaches the client's executor, including when the agent runs with
+  `--dangerously-skip-permissions` or in a headless mode that skips confirmation.
+- Repo-local policy travels with the repository. A cloud gateway cannot apply
+  this `.kfuse.yaml`, and it sees prompts that kfuse can keep local.
+- Tool arguments are inspected in memory. The audit log records only stable rule
+  IDs such as `destructive_shell` and `protected_path`; it never records the raw
+  command, target path, prompt, request body, or matched secret.
+- Shadow mode evaluates and logs the same policy decisions while forwarding the
+  original stream unchanged.
+
+This boundary has limits. The agent must use the proxy endpoints kfuse provides.
+A tool that is already running can make its own network connection, modify local
+state, or bypass the client protocol entirely. kfuse does not constrain kernel
+syscalls, containers, SSH sessions, or arbitrary child processes. For hostile
+code, use an OS sandbox or disposable VM in addition to kfuse.
+
+The built-in shell parser fails closed for malformed quoting, command
+substitution, newlines, `eval`, and denied commands hidden behind
+`bash -lc`/`sh -c` wrappers. Shell tokenization and path policy are defense in
+depth for model-generated tool calls, not a complete shell parser.
+
+## Configuration
+
+kfuse reads the nearest `.kfuse.yaml` from the current directory up to the git
+repository root. Values there override `~/.kfuse/config.yaml`; explicit CLI
+flags still win.
+
+```yaml
+budget: 10.00                  # hard session cap
+daily_budget: 25.00            # hard local-day cap; 0 disables
+loop_threshold: 5              # repeated failing calls before a hard stop
+guardrails: true               # no policy rewriting when false
+deny_shell:
+  - docker rm
+deny_paths:
+  - secrets/
 ```
 
-Then set the client’s OpenAI-compatible base URL to:
+An empty `deny_shell` uses the built-in destructive shell verbs. An empty
+`deny_paths` protects `.github/workflows/`, `.git/`, and `.kfuse.yaml`.
 
-```text
-http://127.0.0.1:8787/openai/v1
-```
-
-*Using kfuse across an engineering team? [Join the kfuse-cloud Early Access Waitlist →](https://sambaram.github.io/kfuse/teams)*
-
-## Basic Usage
-
-Enforce a $5 session budget:
-
-```bash
-kfuse run --budget 5.00 -- claude
-```
-
-The same thing without a subcommand:
-
-```bash
-kfuse --budget 5.00 -- claude   # shorthand for: kfuse run --budget 5.00 -- claude
-```
-
-Expected startup output:
-
-```text
-[KFUSE] listening on 127.0.0.1:49231 (loopback only)
-[KFUSE] ANTHROPIC_BASE_URL=http://127.0.0.1:49231/anthropic
-[KFUSE] OPENAI_BASE_URL=http://127.0.0.1:49231/openai
-[KFUSE] budget $5.00 | mode redact
-```
-
-Inspect local protection results:
-
-```bash
-kfuse status
-kfuse receipt
-```
-
-Create optional project-specific limits in `.kfuse.yaml`:
+Generate a template with:
 
 ```bash
 kfuse init --local
 ```
 
-```yaml
-budget: 10.00
-daily_budget: 25.00
-loop_threshold: 5
-```
+## Other Ways To Run
 
-Commit `.kfuse.yaml` when the whole team should share the same repository
-budget and loop policy. Values there override `~/.kfuse/config.yaml`, while
-CLI flags still take precedence.
-
-## Enterprise gateways (LiteLLM, Bedrock, Azure)
-
-Point the built-in routes at your own gateway without editing a config file:
+Install with Go 1.22 or newer:
 
 ```bash
-export ANTHROPIC_UPSTREAM_URL=https://litellm.internal.example.com   # Anthropic-compatible gateway
-export OPENAI_UPSTREAM_URL=https://my-resource.openai.azure.com      # Azure OpenAI / OpenAI-compatible
-kfuse -- claude
+go install github.com/sambaram/kfuse/cmd/kfuse@latest
 ```
 
-Both variables take an http(s) **origin** — no path, query, or user info. The
-route prefixes your agent uses stay the same:
-
-| Variable | Route | Typical gateway |
-| --- | --- | --- |
-| `ANTHROPIC_UPSTREAM_URL` | `http://127.0.0.1:<port>/anthropic` | LiteLLM, Bedrock proxy, Anthropic-compatible gateway |
-| `OPENAI_UPSTREAM_URL` | `http://127.0.0.1:<port>/openai` | LiteLLM, Azure OpenAI, vLLM, OpenAI-compatible gateway |
-
-For a gateway with its own path or auth shape (Bedrock runtime, an internal
-router), add a custom route instead:
-
-```yaml
-# ~/.kfuse/config.yaml
-custom_upstreams:
-  litellm: http://127.0.0.1:4000
-  bedrock: https://bedrock-runtime.us-east-1.amazonaws.com
-```
-
-Then point the agent at `http://127.0.0.1:8787/custom/litellm/...`. Budgets, loop
-detection, redaction, and the local audit log apply to gateway traffic exactly as
-they do to direct provider traffic.
-
-## kfuse for Teams & Enterprise
-
-kfuse is Open Core. Everything in this repository is the **Local CLI**: MIT
-licensed, offline, and complete on its own. Budgets, loop breaks, secret
-redaction, and audit logs run on your machine with no account and no background
-telemetry.
-
-The enterprise control plane is a separate, privately developed product
-(`kfuse-cloud`). It adds the org layer a single laptop cannot hold:
-
-- Org-wide USD budget caps and policy locks pushed to every developer.
-- Real-time Slack alerts for retry loops and secret leaks.
-- Centralized compliance audit logs across the whole team.
-
-> **Request early access.** Org-wide budget locks and Slack alerts are in private early access for engineering leads and security teams.
-> [Join the kfuse-cloud Early Access Waitlist →](https://sambaram.github.io/kfuse/teams)
-
-Connect a machine only when you choose to:
+For IDE clients, run the fixed-port proxy:
 
 ```bash
-kfuse login --cloud-url https://kfuse.example.com --token <device-token>
-kfuse logout
+kfuse serve --port 8787
 ```
 
-After login:
+Point an Anthropic-compatible client at `http://127.0.0.1:8787/anthropic` or an
+OpenAI-compatible client at `http://127.0.0.1:8787/openai/v1`. Cline, Cursor,
+Gemini, OpenRouter, Grok, and custom upstream routes are also supported.
 
-- **Policy Lock** — organization policy is a floor, not a suggestion. A local
-  `--budget`, `--daily-budget`, or `--mode` flag (or a `.kfuse.yaml`) can make
-  enforcement stricter, never weaker.
-- **Metadata-only reporting** — sanitized events (event types, provider and model
-  labels, USD amounts, secret *types*) are uploaded to `POST /api/v1/events`.
-  Prompts, request bodies, source code, file paths, and secret values never leave
-  the machine.
-- **Offline stays offline** — without `kfuse login` the CLI makes no
-  control-plane calls at all, and a slow or unreachable control plane never
-  weakens local enforcement.
+## Teams & Enterprise
 
-Credentials live in `~/.kfuse/cloud.json` with mode `0600` and are never printed.
+The CLI is local-first, MIT licensed, and complete on its own. For centralized
+team policy, org-wide budgets, audit export, and Slack alerts, visit
+[kfuse.dev/teams](https://kfuse.dev/teams) or email
+[founder@kfuse.dev](mailto:founder@kfuse.dev).
+
+## Development
+
+```bash
+go test -race ./...
+go build ./...
+```
 
 ## License
 

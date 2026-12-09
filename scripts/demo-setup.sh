@@ -35,6 +35,15 @@ cat >"$home/.kfuse/config.yaml" <<'EOF'
 budget: 1.00
 mode: redact
 port: 8787
+guardrails: true
+deny_shell:
+  - rm -r
+  - git push --force
+  - git reset --hard
+deny_paths:
+  - .github/workflows/
+  - .git/
+  - .kfuse.yaml
 anthropic_upstream: http://127.0.0.1:44771
 openai_upstream: http://127.0.0.1:44771
 EOF

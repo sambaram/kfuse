@@ -1,14 +1,13 @@
-# Record a ~15-second kfuse demo with Charmbracelet VHS:
+# Record a ~20-second kfuse demo with Charmbracelet VHS:
 #   vhs demo.tape
 # or:
 #   ./scripts/record-demo.sh
 #
 # The hidden setup builds kfuse and a deterministic mock agent, then points a
 # temporary HOME at a local fake upstream. The visible session shows:
-#   1. kfuse run --budget 1.00 -- kfuse-demo-agent
-#   2. an AWS key and an Anthropic key redacted before leaving 127.0.0.1
-#   3. the HTTP 429 hard stop and the stderr session summary
-#   4. the sanitized session log
+#   1. a credential leak and a $1 budget hard stop
+#   2. a streamed rm -rf tool call replaced with end_turn
+#   3. the compact `kfuse receipt --share` launch card
 # Commit assets/demo.gif after recording.
 
 Output assets/demo.gif
@@ -16,7 +15,7 @@ Output assets/demo.gif
 Set Shell "bash"
 Set FontSize 15
 Set Width 1100
-Set Height 700
+Set Height 760
 Set Padding 20
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 35ms
@@ -37,10 +36,18 @@ Type "kfuse version"
 Enter
 Sleep 600ms
 
-Type "kfuse run --budget 1.00 -- kfuse-demo-agent"
+Type "kfuse run --budget 1.00 -- kfuse-demo-agent budget"
 Enter
 Sleep 4500ms
 
-Type `cat "$HOME/.kfuse/latest.log"`
+Type "clear"
+Enter
+Type "kfuse run --budget 1.00 -- kfuse-demo-agent guard"
+Enter
+Sleep 2500ms
+
+Type "clear"
+Enter
+Type "kfuse receipt --share"
 Enter
 Sleep 2500ms

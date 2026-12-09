@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/share"
 	"github.com/sambaram/kfuse/internal/state"
 )
@@ -39,24 +40,40 @@ func shareCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "kfuse: share takes no positional arguments")
 		return 2
 	}
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "kfuse: config: %v\n", err)
+		return 1
+	}
 	statePath, err := state.DefaultPath()
 	if err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
 	}
-	return printShare(stdout, statePath, time.Now())
+	return printShare(stdout, cfg, statePath, time.Now())
 }
 
-func printShare(w io.Writer, statePath string, now time.Time) int {
+func printShare(w io.Writer, cfg config.Config, statePath string, now time.Time) int {
 	snapshot, err := state.LoadAt(statePath, now)
 	if err != nil {
 		fmt.Fprintf(w, "kfuse: share: %v\n", err)
 		return 1
 	}
-	share.Render(w, share.Data{
-		EstimatedSavedUSD: snapshot.EstimatedSavedUSD,
-		LoopsBroken:       snapshot.DailyLoopTrips,
-		SecretsPrevented:  sumCounts(snapshot.SecretRedacted),
-	})
+	data := shareDataFromSnapshot(cfg, snapshot)
+	data.Color = true
+	share.Render(w, data)
 	return 0
+}
+
+func shareDataFromSnapshot(cfg config.Config, snapshot state.Snapshot) share.Data {
+	receiptData := receiptDataFromSnapshot(cfg, snapshot)
+	return share.Data{
+		EstimatedSavedUSD: receiptData.EstimatedSavedUSD,
+		LoopsBroken:       receiptData.LoopsBroken,
+		SecretsPrevented:  receiptData.SecretsRedacted,
+		ToolsBlocked:      receiptData.ToolsBlocked,
+		SessionSpendUSD:   receiptData.SessionSpendUSD,
+		SessionLimitUSD:   receiptData.SessionLimitUSD,
+		Mode:              cfg.Mode,
+	}
 }

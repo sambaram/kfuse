@@ -73,6 +73,7 @@ type Recorder interface {
 	RecordShadowSecrets(provider string, findings []scanner.Finding)
 	RecordShadowTrip(provider, model, reason string, snapshot budget.Snapshot)
 	RecordModelDowngrade(provider, original, fallback string, remainingUSD float64)
+	RecordGuardrail(provider, model, ruleID string, shadow bool)
 }
 
 // Config configures the loopback proxy.
@@ -97,6 +98,9 @@ type Config struct {
 	Stderr        io.Writer
 	// Sleep is a test seam for transient retry backoff. nil means time.Sleep.
 	Sleep func(time.Duration)
+	// Policy rewrites denied tool blocks on the SSE response. A disabled
+	// policy leaves response bytes unchanged.
+	Policy guard.Policy
 }
 
 // Stats is a sanitized snapshot of session counters.
@@ -129,6 +133,7 @@ type Server struct {
 	fallbackModel string
 	shadow        bool
 	sleep         func(time.Duration)
+	policy        guard.Policy
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -193,6 +198,7 @@ func New(cfg Config) (*Server, error) {
 		fallbackModel: cfg.FallbackModel,
 		shadow:        cfg.Scanner.Mode() == scanner.ModeShadow,
 		sleep:         cfg.Sleep,
+		policy:        cfg.Policy.Resolved(),
 	}
 	for _, route := range router.Routes() {
 		route := route
@@ -249,7 +255,7 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 				if !hasReportedCost {
 					parser = budget.NewStreamParserWithModel(route.Provider, s.tracker, model)
 				}
-				resp.Body = &trackedSSEBody{
+				body := &trackedSSEBody{
 					body:     resp.Body,
 					parser:   parser,
 					tracker:  s.tracker,
@@ -257,6 +263,15 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 					provider: route.Name,
 					model:    model,
 				}
+				if s.policy.Enabled {
+					resp.Header.Del("Content-Length")
+					resp.ContentLength = -1
+					body.assembler = guard.NewAssembler(route.Provider, s.policy, s.shadow, func(v guard.Verdict) {
+						modelName := body.model
+						body.server.recordGuardrail(body.provider, modelName, v.RuleID, v.Shadow)
+					})
+				}
+				resp.Body = body
 				return nil
 			}
 			if resp.StatusCode == http.StatusOK && isJSONContentType(contentType) && !hasReportedCost {
@@ -1119,13 +1134,17 @@ func (b *replacedBody) Close() error {
 }
 
 type trackedSSEBody struct {
-	body     io.ReadCloser
-	parser   *budget.StreamParser
-	tracker  *budget.Tracker
-	server   *Server
-	provider string
-	model    string
-	done     bool
+	body      io.ReadCloser
+	parser    *budget.StreamParser
+	tracker   *budget.Tracker
+	server    *Server
+	provider  string
+	model     string
+	assembler *guard.Assembler
+	pending   []byte
+	scratch   []byte
+	eof       bool
+	done      bool
 }
 
 func (b *trackedSSEBody) Read(p []byte) (int, error) {
@@ -1140,27 +1159,83 @@ func (b *trackedSSEBody) Read(p []byte) (int, error) {
 		b.server.reportSoftWarnings()
 		return 0, budget.ErrBudgetExceeded
 	}
+	if b.assembler == nil {
+		return b.readDirect(p)
+	}
+	return b.readGuarded(p)
+}
 
+func (b *trackedSSEBody) readDirect(p []byte) (int, error) {
 	n, err := b.body.Read(p)
-	if n > 0 {
-		tripped := b.tracker.Tripped()
-		if b.parser != nil {
-			tripped = b.parser.Feed(p[:n])
-			if learned := b.parser.Model(); learned != "" {
-				b.model = learned
-			}
-		}
-		b.server.observeShadowBudget(b.provider, b.model)
-		b.server.reportSoftWarnings()
-		if tripped {
-			b.done = true
-			b.server.reportTrip()
-			// Drop this chunk rather than forwarding bytes observed after the
-			// breaker crossed its limit.
-			return 0, budget.ErrBudgetExceeded
-		}
+	if n > 0 && b.observe(p[:n]) {
+		return 0, budget.ErrBudgetExceeded
 	}
 	return n, err
+}
+
+func (b *trackedSSEBody) readGuarded(p []byte) (int, error) {
+	if len(b.pending) == 0 && !b.eof {
+		if cap(b.scratch) < len(p) {
+			b.scratch = make([]byte, len(p))
+		}
+		tmp := b.scratch[:len(p)]
+		n, err := b.body.Read(tmp)
+		if n > 0 && b.observe(tmp[:n]) {
+			return 0, budget.ErrBudgetExceeded
+		}
+		if n > 0 {
+			b.pending = append(b.pending, b.assembler.Push(tmp[:n])...)
+		}
+		if err == io.EOF {
+			b.pending = append(b.pending, b.assembler.Finish()...)
+			b.eof = true
+		} else if err != nil && len(b.pending) == 0 {
+			return 0, err
+		}
+	}
+	if len(b.pending) == 0 {
+		if b.eof {
+			return 0, io.EOF
+		}
+		return 0, nil
+	}
+	n := copy(p, b.pending)
+	b.pending = b.pending[n:]
+	if b.eof && len(b.pending) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *Server) recordGuardrail(provider, model, ruleID string, shadow bool) {
+	if ruleID == "" {
+		return
+	}
+	if s.recorder != nil {
+		s.recorder.RecordGuardrail(provider, model, ruleID, shadow)
+	}
+	if shadow {
+		fmt.Fprintf(s.stderr, "[KFUSE] shadow: guardrail would block (%s)\n", ruleID)
+		return
+	}
+	fmt.Fprintf(s.stderr, "[KFUSE] guardrail blocked (%s)\n", ruleID)
+}
+
+func (b *trackedSSEBody) observe(chunk []byte) bool {
+	tripped := b.tracker.Tripped()
+	if b.parser != nil {
+		tripped = b.parser.Feed(chunk)
+		if learned := b.parser.Model(); learned != "" {
+			b.model = learned
+		}
+	}
+	b.server.observeShadowBudget(b.provider, b.model)
+	b.server.reportSoftWarnings()
+	if tripped {
+		b.done = true
+		b.server.reportTrip()
+	}
+	return tripped
 }
 
 func (b *trackedSSEBody) Close() error {

@@ -50,6 +50,7 @@ type LedgerSnapshot struct {
 	DailySpendUSD     float64
 	EstimatedSavedUSD float64
 	DailyLoopTrips    int
+	GuardrailBlocks   int
 	BudgetTrips       int
 	ShadowTrips       int
 	SecretRedacted    map[string]int
@@ -70,6 +71,7 @@ type ledgerDelta struct {
 	savedMicros        int64
 	budgetTrips        int
 	loopTrips          int
+	guardrailBlocks    int
 	shadowTrips        int
 	secretRedacted     map[string]int
 	secretBlocked      map[string]int
@@ -89,6 +91,7 @@ type ledgerBase struct {
 	dailySavedMicros   int64
 	dailyBudgetTrips   int
 	dailyLoopTrips     int
+	guardrailBlocks    int
 	shadowTrips        int
 	secretRedacted     map[string]int
 	secretBlocked      map[string]int
@@ -453,6 +456,17 @@ func (l *Ledger) RecordLoopTrip(tool string, savedUSD float64) {
 	}
 }
 
+// RecordGuardrail counts one denied tool call. The rule id stays in the audit
+// log; this counter is a number only.
+func (l *Ledger) RecordGuardrail() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.currentDeltaLocked(l.now()).guardrailBlocks++
+	l.mu.Unlock()
+}
+
 // RecordSaved adds a conservative avoided-spend estimate, for example a
 // pre-flight request stopped before egress.
 func (l *Ledger) RecordSaved(savedUSD float64) {
@@ -507,6 +521,7 @@ func (l *Ledger) Snapshot() LedgerSnapshot {
 		DailySpendUSD:     MicrosToUSD(l.base.dailySpendMicros),
 		EstimatedSavedUSD: MicrosToUSD(l.base.dailySavedMicros),
 		DailyLoopTrips:    l.base.dailyLoopTrips,
+		GuardrailBlocks:   l.base.guardrailBlocks,
 		BudgetTrips:       l.base.dailyBudgetTrips,
 		ShadowTrips:       l.base.shadowTrips,
 		SecretRedacted:    cloneCounts(l.base.secretRedacted),
@@ -524,6 +539,7 @@ func (l *Ledger) Snapshot() LedgerSnapshot {
 		out.DailySpendUSD = 0
 		out.EstimatedSavedUSD = 0
 		out.DailyLoopTrips = 0
+		out.GuardrailBlocks = 0
 		out.BudgetTrips = 0
 		out.ShadowTrips = 0
 		out.SecretRedacted = nil
@@ -540,6 +556,7 @@ func (l *Ledger) Snapshot() LedgerSnapshot {
 			out.DailySpendUSD += MicrosToUSD(delta.spendMicros)
 			out.EstimatedSavedUSD += MicrosToUSD(delta.savedMicros)
 			out.DailyLoopTrips += delta.loopTrips
+			out.GuardrailBlocks += delta.guardrailBlocks
 			out.BudgetTrips += delta.budgetTrips
 			out.ShadowTrips += delta.shadowTrips
 			mergeCounts(&out.SecretRedacted, delta.secretRedacted)
@@ -569,7 +586,7 @@ func (l *Ledger) currentDeltaLocked(now time.Time) *ledgerDelta {
 
 func (d *ledgerDelta) empty() bool {
 	return d.spendMicros == 0 && d.savedMicros == 0 && d.budgetTrips == 0 &&
-		d.loopTrips == 0 && d.shadowTrips == 0 && len(d.secretRedacted) == 0 &&
+		d.loopTrips == 0 && d.guardrailBlocks == 0 && d.shadowTrips == 0 && len(d.secretRedacted) == 0 &&
 		len(d.secretBlocked) == 0 && len(d.shadowBlocked) == 0 &&
 		len(d.modelMicros) == 0 && len(d.toolLoops) == 0 &&
 		d.sessionSpendMicros == 0 && d.sessionSavedMicros == 0 &&
@@ -585,6 +602,7 @@ func (d *ledgerDelta) merge(other *ledgerDelta) {
 	d.savedMicros += other.savedMicros
 	d.budgetTrips += other.budgetTrips
 	d.loopTrips += other.loopTrips
+	d.guardrailBlocks += other.guardrailBlocks
 	d.shadowTrips += other.shadowTrips
 	d.sessionSpendMicros += other.sessionSpendMicros
 	d.sessionSavedMicros += other.sessionSavedMicros
@@ -605,6 +623,7 @@ func (d *ledgerDelta) toDelta(day, sessionID string) Delta {
 		SavedMicros:        d.savedMicros,
 		BudgetTrips:        d.budgetTrips,
 		LoopTrips:          d.loopTrips,
+		GuardrailBlocks:    d.guardrailBlocks,
 		ShadowTrips:        d.shadowTrips,
 		SecretRedacted:     cloneCounts(d.secretRedacted),
 		SecretBlocked:      cloneCounts(d.secretBlocked),
@@ -626,6 +645,7 @@ func (b *ledgerBase) setSnapshot(snapshot Snapshot, sessionID string) {
 	b.dailySavedMicros = USDToMicros(snapshot.EstimatedSavedUSD)
 	b.dailyBudgetTrips = snapshot.BudgetTrips
 	b.dailyLoopTrips = snapshot.DailyLoopTrips
+	b.guardrailBlocks = snapshot.GuardrailBlocks
 	b.shadowTrips = snapshot.ShadowTrips
 	b.secretRedacted = cloneCounts(snapshot.SecretRedacted)
 	b.secretBlocked = cloneCounts(snapshot.SecretBlocked)
@@ -656,6 +676,7 @@ func (b *ledgerBase) apply(day string, delta *ledgerDelta, result MergeResult) {
 		b.dailySavedMicros += delta.savedMicros
 		b.dailyBudgetTrips += delta.budgetTrips
 		b.dailyLoopTrips += delta.loopTrips
+		b.guardrailBlocks += delta.guardrailBlocks
 		b.shadowTrips += delta.shadowTrips
 		mergeCounts(&b.secretRedacted, delta.secretRedacted)
 		mergeCounts(&b.secretBlocked, delta.secretBlocked)

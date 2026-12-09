@@ -29,7 +29,7 @@ Usage:
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
   kfuse topup <usd_amount>
-  kfuse receipt
+  kfuse receipt [--share]
   kfuse status
   kfuse share
   kfuse watch
@@ -47,6 +47,7 @@ Examples:
   kfuse serve --port 8787 --daily-budget 10.00
   kfuse topup 2.00
   kfuse receipt
+  kfuse receipt --share
   kfuse status
   kfuse share
   kfuse watch
@@ -74,6 +75,14 @@ Optional config (~/.kfuse/config.yaml):
   auto_update_pricing: true        # background refresh after "kfuse login"; false=offline
   loop_threshold: 3                # identical payloads before a loop hard stop
   loop_window_sec: 60              # sliding window; 0 disables loop detection
+  guardrails: false                # true holds completed tool calls for policy checks
+  deny_shell:                      # empty uses built-in destructive verbs
+    - rm -r
+    - git push --force
+  deny_paths:                      # empty uses workflow/.git/.kfuse.yaml defaults
+    - .github/workflows/
+    - .git/
+    - .kfuse.yaml
   gemini_upstream: https://generativelanguage.googleapis.com
   openrouter_upstream: https://openrouter.ai
   grok_upstream: https://api.x.ai
@@ -86,6 +95,13 @@ directory or a parent, up to the git repository root):
   budget: 1.00
   daily_budget: 5.00
   loop_threshold: 5
+  guardrails: true
+  deny_shell:
+    - rm -r
+    - git push --force
+  deny_paths:
+    - .github/workflows/
+    - .kfuse.yaml
   # Any global key may be set; unset keys keep their global value.
   # Generate a template with "kfuse init --local".
 
@@ -302,6 +318,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
 		LoopMode:           cfg.LoopMode,
+		Guardrails:         cfg.Guardrails,
+		DenyShell:          cfg.DenyShell,
+		DenyPaths:          cfg.DenyPaths,
 		Cloud:              loadCloudClient(stderr),
 	})
 
@@ -419,6 +438,9 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		LoopThreshold:      cfg.LoopThreshold,
 		LoopWindowSec:      cfg.LoopWindowSec,
 		LoopMode:           cfg.LoopMode,
+		Guardrails:         cfg.Guardrails,
+		DenyShell:          cfg.DenyShell,
+		DenyPaths:          cfg.DenyPaths,
 		Cloud:              loadCloudClient(stderr),
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)

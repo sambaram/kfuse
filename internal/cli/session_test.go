@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -157,5 +158,66 @@ func TestRecordSecretsCountsOccurrencesInStateAndAudit(t *testing.T) {
 	}
 	if counts[audit.EventSecretBlocked+"/AWS_ACCESS_KEY_ID"] != 1 {
 		t.Fatalf("blocked events = %v", counts)
+	}
+}
+
+func TestRecordGuardrailStoresMetadataOnly(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	logger, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.New(state.Options{
+		Path: statePath, LimitUSD: 1, SessionID: "guardrail", Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{
+		live:      io.Discard,
+		state:     store,
+		statePath: statePath,
+		audit:     logger,
+		auditPath: auditPath,
+	}
+	sess.RecordGuardrail("anthropic", "claude-test", "destructive_shell", false)
+	sess.RecordGuardrail("openai", "gpt-test", "protected_path", true)
+	if err := store.EndSession(); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := state.LoadAt(statePath, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.GuardrailBlocks != 1 {
+		t.Fatalf("guardrail blocks = %d, want 1", snapshot.GuardrailBlocks)
+	}
+	events, err := audit.Read(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 ||
+		events[0].EventType != audit.EventGuardrailBlocked || events[0].ActionTaken != "destructive_shell" ||
+		events[1].EventType != audit.EventShadowBlock || events[1].ActionTaken != "protected_path" {
+		t.Fatalf("guardrail events = %+v", events)
+	}
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"rm -rf", ".github", ".kfuse.yaml", "prompt", "sk-"} {
+		if strings.Contains(string(data), forbidden) {
+			t.Fatalf("guardrail audit leaked %q:\n%s", forbidden, data)
+		}
 	}
 }

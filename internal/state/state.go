@@ -39,12 +39,13 @@ const (
 type Day struct {
 	SpendUSD float64 `json:"spend_usd"`
 	// SecretRedacted and SecretBlocked count sanitized findings by type.
-	SecretRedacted map[string]int `json:"secret_redacted,omitempty"`
-	SecretBlocked  map[string]int `json:"secret_blocked,omitempty"`
-	ShadowBlocked  map[string]int `json:"shadow_would_block,omitempty"`
-	BudgetTrips    int            `json:"budget_trips,omitempty"`
-	ShadowTrips    int            `json:"shadow_would_trip,omitempty"`
-	LoopTrips      int            `json:"loop_trips,omitempty"`
+	SecretRedacted  map[string]int `json:"secret_redacted,omitempty"`
+	SecretBlocked   map[string]int `json:"secret_blocked,omitempty"`
+	ShadowBlocked   map[string]int `json:"shadow_would_block,omitempty"`
+	BudgetTrips     int            `json:"budget_trips,omitempty"`
+	ShadowTrips     int            `json:"shadow_would_trip,omitempty"`
+	LoopTrips       int            `json:"loop_trips,omitempty"`
+	GuardrailBlocks int            `json:"guardrail_blocks,omitempty"`
 	// EstimatedSavedUSD is a conservative estimate of spend avoided by loop
 	// and pre-flight hard stops on this date.
 	EstimatedSavedUSD float64 `json:"estimated_saved_usd,omitempty"`
@@ -58,6 +59,7 @@ type Day struct {
 	// LastSessionSpendUSD / LastSessionEndedAt describe the most recently
 	// finished session on this date.
 	LastSessionSpendUSD float64 `json:"last_session_spend_usd,omitempty"`
+	LastSessionLimitUSD float64 `json:"last_session_limit_usd,omitempty"`
 	LastSessionEndedAt  string  `json:"last_session_ended_at,omitempty"`
 }
 
@@ -98,6 +100,7 @@ type Snapshot struct {
 	DailySpendUSD       float64
 	DailyTopUpUSD       float64
 	DailyLoopTrips      int
+	GuardrailBlocks     int
 	DailyModelCosts     map[string]float64
 	DailyToolLoops      map[string]int
 	SecretRedacted      map[string]int
@@ -108,6 +111,7 @@ type Snapshot struct {
 	EstimatedSavedUSD   float64
 	ActiveSessions      []Session
 	LastSessionSpendUSD float64
+	LastSessionLimitUSD float64
 	LastSessionEndedAt  string
 	StatePath           string
 }
@@ -115,17 +119,18 @@ type Snapshot struct {
 // Delta is one in-memory accounting batch merged into state.json under the
 // advisory lock. Money uses integer micro-USD to avoid hot-path float drift.
 type Delta struct {
-	Day            string
-	SpendMicros    int64
-	SavedMicros    int64
-	BudgetTrips    int
-	LoopTrips      int
-	ShadowTrips    int
-	SecretRedacted map[string]int
-	SecretBlocked  map[string]int
-	ShadowBlocked  map[string]int
-	ModelMicros    map[string]int64
-	ToolLoops      map[string]int
+	Day             string
+	SpendMicros     int64
+	SavedMicros     int64
+	BudgetTrips     int
+	LoopTrips       int
+	GuardrailBlocks int
+	ShadowTrips     int
+	SecretRedacted  map[string]int
+	SecretBlocked   map[string]int
+	ShadowBlocked   map[string]int
+	ModelMicros     map[string]int64
+	ToolLoops       map[string]int
 
 	SessionID          string
 	SessionSpendMicros int64
@@ -404,6 +409,14 @@ func (s *Store) RecordLoopTrip(tool string, savedUSD float64) error {
 	})
 }
 
+// RecordGuardrail increments the metadata-only count of denied tool calls.
+func (s *Store) RecordGuardrail() error {
+	return s.update(func(st *fileState, now time.Time) error {
+		dayFor(st, now).GuardrailBlocks++
+		return nil
+	})
+}
+
 // RecordSaved persists a conservative avoided-spend estimate, such as a
 // pre-flight request stopped before egress.
 func (s *Store) RecordSaved(savedUSD float64) error {
@@ -510,6 +523,7 @@ func (s *Store) MergeDelta(d Delta, now time.Time) (MergeResult, error) {
 		day.EstimatedSavedUSD += MicrosToUSD(d.SavedMicros)
 		day.BudgetTrips += d.BudgetTrips
 		day.LoopTrips += d.LoopTrips
+		day.GuardrailBlocks += d.GuardrailBlocks
 		day.ShadowTrips += d.ShadowTrips
 		mergeCounts(&day.SecretRedacted, d.SecretRedacted)
 		mergeCounts(&day.SecretBlocked, d.SecretBlocked)
@@ -600,6 +614,7 @@ func (s *Store) EndSession() error {
 		}
 		day := dayFor(st, now)
 		day.LastSessionSpendUSD = session.SpendUSD
+		day.LastSessionLimitUSD = session.LimitUSD + session.TopUpUSD
 		day.LastSessionEndedAt = now.Format(time.RFC3339)
 		delete(st.Sessions, s.id)
 		return nil
@@ -634,6 +649,7 @@ func snapshotFrom(st *fileState, path string, now time.Time) Snapshot {
 		snapshot.DailySpendUSD = day.SpendUSD
 		snapshot.DailyTopUpUSD = day.TopUpUSD
 		snapshot.DailyLoopTrips = day.LoopTrips
+		snapshot.GuardrailBlocks = day.GuardrailBlocks
 		snapshot.DailyModelCosts = cloneCosts(day.ModelCosts)
 		snapshot.DailyToolLoops = cloneCounts(day.ToolLoops)
 		snapshot.SecretRedacted = cloneCounts(day.SecretRedacted)
@@ -643,6 +659,7 @@ func snapshotFrom(st *fileState, path string, now time.Time) Snapshot {
 		snapshot.ShadowTrips = day.ShadowTrips
 		snapshot.EstimatedSavedUSD = day.EstimatedSavedUSD
 		snapshot.LastSessionSpendUSD = day.LastSessionSpendUSD
+		snapshot.LastSessionLimitUSD = day.LastSessionLimitUSD
 		snapshot.LastSessionEndedAt = day.LastSessionEndedAt
 	}
 	for _, session := range st.Sessions {
