@@ -75,7 +75,7 @@ Optional config (~/.kfuse/config.yaml):
   auto_update_pricing: true        # background refresh after "kfuse login"; false=offline
   loop_threshold: 3                # identical payloads before a loop hard stop
   loop_window_sec: 60              # sliding window; 0 disables loop detection
-  guardrails: false                # true holds completed tool calls for policy checks
+  guardrails: true                 # false lets completed tool calls through unchanged
   deny_shell:                      # empty uses built-in destructive verbs
     - rm -r
     - git push --force

@@ -137,6 +137,10 @@ func Default() Config {
 		FallbackModel:      "",
 		AutoUpdatePricing:  true,
 		Receipt:            DefaultReceipt,
+		// Guardrails are on with no config file. Empty deny lists resolve to
+		// the built-in shell verbs and protected paths. An explicit
+		// guardrails: false in a config file still turns them off.
+		Guardrails: true,
 	}
 }
 

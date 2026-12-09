@@ -126,6 +126,13 @@ var pricing = map[string]ModelPrice{
 	"grok-3":      {3, 15, 0, 0.75},
 	"grok-3-mini": {0.30, 0.50, 0, 0.075},
 
+	// DeepSeek (USD / MTok): cache-miss input, output, no cache-write charge,
+	// cache-hit input. Chat and reasoner use the published card. Flash uses
+	// the same card so an Anthropic-compatible gateway is not priced as unknown.
+	"deepseek-chat":     {0.28, 0.42, 0, 0.028},
+	"deepseek-reasoner": {0.28, 0.42, 0, 0.028},
+	"deepseek-flash":    {0.28, 0.42, 0, 0.028},
+
 	// Dotted OpenRouter/Anthropic aliases.
 	"claude-3.7-sonnet": {3, 15, 3.75, 0.30},
 	"claude-3.5-sonnet": {3, 15, 3.75, 0.30},

@@ -41,8 +41,11 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("default downgrade config = %+v", cfg)
 	}
-	if cfg.Guardrails {
-		t.Fatal("guardrails must default to false")
+	if !cfg.Guardrails {
+		t.Fatal("guardrails must default to true")
+	}
+	if len(cfg.DenyShell) != 0 || len(cfg.DenyPaths) != 0 {
+		t.Fatalf("default deny lists = shell %v paths %v, want empty so built-ins apply", cfg.DenyShell, cfg.DenyPaths)
 	}
 }
 
@@ -142,6 +145,12 @@ func TestZeroConfigBudgetWhenNoFileExists(t *testing.T) {
 	}
 	if cfg.Mode != DefaultMode {
 		t.Fatalf("zero-config mode = %q, want %q", cfg.Mode, DefaultMode)
+	}
+	if !cfg.Guardrails {
+		t.Fatal("zero-config guardrails must be on")
+	}
+	if len(cfg.DenyShell) != 0 || len(cfg.DenyPaths) != 0 {
+		t.Fatalf("zero-config deny lists = shell %v paths %v, want empty so built-ins apply", cfg.DenyShell, cfg.DenyPaths)
 	}
 }
 

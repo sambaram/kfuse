@@ -360,3 +360,38 @@ func TestPatchToolBlocksProtectedFiles(t *testing.T) {
 		t.Fatalf("apply_patch allowed=%t rule=%s", allowed, rule)
 	}
 }
+
+func TestChainedShellDeniesEverySegment(t *testing.T) {
+	p := enforcePolicy()
+	denied := []struct {
+		command string
+		rule    string
+	}{
+		{`mkdir foo && rm -rf ./foo`, RuleDestructiveShell},
+		{`mkdir foo || rm -rf ./foo`, RuleDestructiveShell},
+		{`mkdir foo; rm -rf ./foo`, RuleDestructiveShell},
+		{`echo ok | rm -rf ./foo`, RuleDestructiveShell},
+		{`echo ok && git push -f origin main`, RuleDestructiveShell},
+		{`echo ok && git reset --hard`, RuleDestructiveShell},
+		{`echo ok && cp notes .github/workflows/deploy.yml`, RuleProtectedPath},
+		{`echo ok &&`, RuleUnparseableShell},
+		{`&& rm -rf ./foo`, RuleUnparseableShell},
+	}
+	for _, tc := range denied {
+		t.Run(tc.command, func(t *testing.T) {
+			allowed, rule := p.Evaluate("Bash", `{"command":"`+tc.command+`"}`)
+			if allowed || rule != tc.rule {
+				t.Fatalf("allowed=%t rule=%s, want %s", allowed, rule, tc.rule)
+			}
+		})
+	}
+
+	allowed, rule := p.Evaluate("Bash", `{"command":"mkdir foo && ls foo"}`)
+	if !allowed || rule != "" {
+		t.Fatalf("safe chain denied as %s", rule)
+	}
+	allowed, rule = p.Evaluate("Bash", `{"command":"echo \"safe && still safe\" && pwd"}`)
+	if !allowed || rule != "" {
+		t.Fatalf("quoted operator chain denied as %s", rule)
+	}
+}

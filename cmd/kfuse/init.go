@@ -18,7 +18,7 @@ const initUsage = `Usage:
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
 port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
-guardrails disabled, model auto-downgrade disabled)
+guardrails enabled, model auto-downgrade disabled)
 if it does not already exist, then prints setup snippets for
 Claude Code, Cline, Cursor, Gemini, OpenRouter, and custom upstreams.
 Init never prompts and never enables network reporting; kfuse runs fully local
@@ -384,7 +384,7 @@ loop_mode: smart
 
 # Tool-call firewall. Completed shell/file tool blocks are replaced with a
 # harmless assistant turn before they reach the agent executor.
-guardrails: false
+guardrails: true
 # Empty deny lists use rm -r, git push --force, git push -f, and
 # git reset --hard, plus .github/workflows/, .git/, and .kfuse.yaml.
 # deny_shell:

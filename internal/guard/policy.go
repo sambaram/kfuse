@@ -123,14 +123,26 @@ func (p Policy) Evaluate(toolName, inputJSON string) (allowed bool, ruleID strin
 		if !parsed || strings.TrimSpace(command) == "" {
 			return false, RuleUnparseableShell
 		}
-		if denied, rule := inspectCommand(command, 0, p.DenyPaths); denied {
-			return false, rule
+		// A safe command chained in front of a destructive one is still
+		// destructive. Every unquoted segment is judged on its own, and one
+		// denied or malformed segment rejects the whole tool call.
+		segments, err := commandSegments(command)
+		if err != nil || len(segments) == 0 {
+			return false, RuleUnparseableShell
 		}
-		collapsed := collapseSpace(command)
-		for _, phrase := range p.DenyShell {
-			phrase = collapseSpace(phrase)
-			if phrase != "" && strings.Contains(collapsed, phrase) {
-				return false, RuleDestructiveShell
+		for _, segment := range segments {
+			if denied, rule := inspectCommand(segment, 0, p.DenyPaths); denied {
+				return false, rule
+			}
+			collapsed := collapseSpace(segment)
+			for _, phrase := range p.DenyShell {
+				phrase = collapseSpace(phrase)
+				if phrase != "" && strings.Contains(collapsed, phrase) {
+					return false, RuleDestructiveShell
+				}
+			}
+			if segmentArgDenied(segment, p.DenyPaths) {
+				return false, RuleProtectedPath
 			}
 		}
 	}
@@ -331,6 +343,66 @@ func operatorAt(s string) (string, int, bool) {
 	default:
 		return "", 0, false
 	}
+}
+
+// commandSegments splits a shell command on unquoted &&, ||, ;, and |.
+// Operators inside quotes stay in their segment. An empty segment, such as
+// a leading, doubled, or trailing operator, is malformed.
+func commandSegments(command string) ([]string, error) {
+	argv, err := tokenize(command)
+	if err != nil {
+		return nil, err
+	}
+	var segments []string
+	var cur []string
+	flush := func() error {
+		if len(cur) == 0 {
+			return errUnparseable
+		}
+		segments = append(segments, strings.Join(cur, " "))
+		cur = nil
+		return nil
+	}
+	sawOperator := false
+	for _, token := range argv {
+		if token == "&&" || token == "||" || token == ";" || token == "|" {
+			sawOperator = true
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		cur = append(cur, token)
+	}
+	if len(cur) == 0 {
+		if sawOperator || len(segments) == 0 {
+			return nil, errUnparseable
+		}
+		return segments, nil
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return segments, nil
+}
+
+func segmentArgDenied(segment string, rules []string) bool {
+	argv, err := tokenize(segment)
+	if err != nil {
+		return false
+	}
+	for _, word := range argv {
+		if word == "&&" || word == "||" || word == ";" || word == "|" || word == ">" || word == ">>" {
+			continue
+		}
+		if strings.HasPrefix(word, "-") && word != "-" {
+			continue
+		}
+		if pathDenied(word, rules) {
+			return true
+		}
+	}
+	return false
 }
 
 func splitSegments(argv []string) [][]string {
