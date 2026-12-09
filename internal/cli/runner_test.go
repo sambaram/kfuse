@@ -447,11 +447,68 @@ func countEnv(env []string, key string) int {
 	return count
 }
 
-func lookupEnv(env []string, key string) (string, bool) {
-	for _, entry := range env {
-		if k, v, ok := strings.Cut(entry, "="); ok && k == key {
-			return v, true
-		}
+func TestInheritUpstreamFromEnvAndClaudeSettings(t *testing.T) {
+	settings := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(settings, []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://api.deepseek.com/anthropic/"}}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	return "", false
+
+	got := applyInheritedUpstreams(Options{
+		Env: []string{
+			"ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic",
+			"OPENAI_BASE_URL=http://127.0.0.1:11434/v1",
+		},
+		ClaudeSettingsPath: settings,
+	})
+	if got.AnthropicUpstream != "https://api.deepseek.com/anthropic" {
+		t.Fatalf("anthropic upstream = %q", got.AnthropicUpstream)
+	}
+	if got.OpenAIUpstream != "http://127.0.0.1:11434" {
+		t.Fatalf("openai upstream = %q", got.OpenAIUpstream)
+	}
+
+	loopback := applyInheritedUpstreams(Options{
+		Env: []string{
+			"ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic",
+			"OPENAI_BASE_URL=http://localhost:8787/openai/v1",
+		},
+		ClaudeSettingsPath: settings,
+	})
+	if loopback.AnthropicUpstream != "" || loopback.OpenAIUpstream != "" {
+		t.Fatalf("kfuse base URL was inherited: anthropic=%q openai=%q", loopback.AnthropicUpstream, loopback.OpenAIUpstream)
+	}
+
+	fromSettings := applyInheritedUpstreams(Options{
+		Env:                []string{"PATH=/usr/bin"},
+		ClaudeSettingsPath: settings,
+	})
+	if fromSettings.AnthropicUpstream != "https://api.deepseek.com/anthropic" {
+		t.Fatalf("settings anthropic upstream = %q", fromSettings.AnthropicUpstream)
+	}
+	if fromSettings.OpenAIUpstream != "" {
+		t.Fatalf("settings supplied an openai upstream: %q", fromSettings.OpenAIUpstream)
+	}
+
+	kept := applyInheritedUpstreams(Options{
+		AnthropicUpstream:  "https://enterprise.example",
+		Env:                []string{"ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic"},
+		ClaudeSettingsPath: settings,
+	})
+	if kept.AnthropicUpstream != "https://enterprise.example" {
+		t.Fatalf("configured anthropic upstream = %q", kept.AnthropicUpstream)
+	}
+
+	explicit := applyInheritedUpstreams(Options{
+		AnthropicUpstream: "https://gateway.example/anthropic",
+		OpenAIUpstream:    "https://gateway.example",
+		ExplicitUpstream:  true,
+		Env: []string{
+			"ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic",
+			"OPENAI_BASE_URL=http://127.0.0.1:11434/v1",
+		},
+		ClaudeSettingsPath: settings,
+	})
+	if explicit.AnthropicUpstream != "https://gateway.example/anthropic" || explicit.OpenAIUpstream != "https://gateway.example" {
+		t.Fatalf("explicit upstream changed: anthropic=%q openai=%q", explicit.AnthropicUpstream, explicit.OpenAIUpstream)
+	}
 }

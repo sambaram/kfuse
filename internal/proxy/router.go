@@ -235,8 +235,14 @@ func parseTarget(name, raw string) (*url.URL, error) {
 	if u.Host == "" {
 		return nil, fmt.Errorf("%s upstream is missing a host", name)
 	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return nil, fmt.Errorf("%s upstream must be an origin URL without a path, query, fragment, or user info", name)
+	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("%s upstream must not contain a query, fragment, or user info", name)
 	}
-	return &url.URL{Scheme: u.Scheme, Host: u.Host}, nil
+	// Keep a path prefix so an inherited base such as
+	// https://api.deepseek.com/anthropic is not flattened to the origin.
+	basePath := strings.TrimSuffix(u.EscapedPath(), "/")
+	if basePath == "/" {
+		basePath = ""
+	}
+	return &url.URL{Scheme: u.Scheme, Host: u.Host, Path: basePath}, nil
 }

@@ -2713,3 +2713,68 @@ func TestBudgetStopRecordsPayloadSavingsAndOpenAIError(t *testing.T) {
 		t.Fatalf("budget saved = %v, want %v", costs, want)
 	}
 }
+
+func TestInheritedUpstreamPathAndAuthHeaders(t *testing.T) {
+	const bearer = "Bearer kfuse-test-token"
+	const apiKey = "kfuse-test-api-key"
+	var gotPath, gotAuth, gotKey string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotKey = r.Header.Get("X-Api-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newTrackerFixtureWithConfig(t, scanner.ModeRedact, tracker, upstream, nil, nil, func(cfg *Config) {
+		cfg.AnthropicTarget = strings.TrimRight(cfg.AnthropicTarget, "/") + "/anthropic"
+	})
+
+	req, err := http.NewRequest(http.MethodPost, f.front.URL+"/anthropic/v1/messages", strings.NewReader(`{"model":"claude","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", bearer)
+	req.Header.Set("X-Api-Key", apiKey)
+	resp, err := f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic status = %d", resp.StatusCode)
+	}
+	if gotPath != "/anthropic/v1/messages" {
+		t.Fatalf("anthropic upstream path = %q", gotPath)
+	}
+	if gotAuth != bearer || gotKey != apiKey {
+		t.Fatal("client auth headers were not forwarded unchanged")
+	}
+
+	t.Setenv("OPENAI_API_KEY", "kfuse-test-openai-key")
+	req, err = http.NewRequest(http.MethodPost, f.front.URL+"/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-test","messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("openai status = %d", resp.StatusCode)
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("openai upstream path = %q", gotPath)
+	}
+	if gotAuth != "Bearer kfuse-test-openai-key" || gotKey != "" {
+		t.Fatal("openai request did not receive the environment bearer token")
+	}
+}

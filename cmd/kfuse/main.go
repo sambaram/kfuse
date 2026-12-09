@@ -140,6 +140,9 @@ Flags:
   --fallback-model M  cheaper model used after the downgrade threshold
   --receipt           force the end-of-session ASCII receipt
   --no-receipt        suppress the end-of-session ASCII receipt
+  --upstream URL      send /anthropic and /openai to this base URL
+                      (otherwise kfuse inherits ANTHROPIC_BASE_URL,
+                      OPENAI_BASE_URL, or ~/.claude/settings.json)
 
 Everything after -- is executed as the child agent command.
 `
@@ -168,6 +171,9 @@ Flags:
   --shadow            shorthand for --mode shadow
   --downgrade-at N    switch models at a 0.0-1.0 budget ratio (0 disables)
   --fallback-model M  cheaper model used after the downgrade threshold
+  --upstream URL      send /anthropic and /openai to this base URL
+                      (otherwise kfuse inherits ANTHROPIC_BASE_URL,
+                      OPENAI_BASE_URL, or ~/.claude/settings.json)
 
 Press Ctrl+C to stop and print the session summary.
 `
@@ -260,6 +266,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	fallbackModel := fs.String("fallback-model", cfg.FallbackModel, "fallback model after the downgrade threshold")
 	forceReceipt := fs.Bool("receipt", false, "force the end-of-session receipt")
 	noReceipt := fs.Bool("no-receipt", false, "suppress the end-of-session receipt")
+	upstream := fs.String("upstream", "", "explicit base URL for the anthropic and openai routes")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -287,6 +294,19 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+	anthropicUpstream := cfg.AnthropicUpstream
+	openAIUpstream := cfg.OpenAIUpstream
+	explicitUpstream := false
+	if strings.TrimSpace(*upstream) != "" {
+		normalized, err := cli.ExplicitUpstreamURL(*upstream)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: %v\n", err)
+			return 2
+		}
+		anthropicUpstream = normalized
+		openAIUpstream = normalized
+		explicitUpstream = true
+	}
 	command := fs.Args()
 	if len(command) == 0 {
 		fmt.Fprintln(stderr, "kfuse: no command supplied")
@@ -304,8 +324,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		Stdout:             stdout,
 		Stderr:             stderr,
 		Env:                os.Environ(),
-		AnthropicUpstream:  cfg.AnthropicUpstream,
-		OpenAIUpstream:     cfg.OpenAIUpstream,
+		AnthropicUpstream:  anthropicUpstream,
+		OpenAIUpstream:     openAIUpstream,
+		ExplicitUpstream:   explicitUpstream,
 		GeminiUpstream:     cfg.GeminiUpstream,
 		OpenRouterUpstream: cfg.OpenRouterUpstream,
 		GrokUpstream:       cfg.GrokUpstream,
@@ -379,11 +400,25 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	shadow := fs.Bool("shadow", cfg.Mode == "shadow", "passive dry-run; never block or rewrite")
 	downgradeAt := fs.Float64("downgrade-at", cfg.DowngradeAt, "budget ratio for automatic model downgrade; 0 disables")
 	fallbackModel := fs.String("fallback-model", cfg.FallbackModel, "fallback model after the downgrade threshold")
+	upstream := fs.String("upstream", "", "explicit base URL for the anthropic and openai routes")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+	anthropicUpstream := cfg.AnthropicUpstream
+	openAIUpstream := cfg.OpenAIUpstream
+	explicitUpstream := false
+	if strings.TrimSpace(*upstream) != "" {
+		normalized, err := cli.ExplicitUpstreamURL(*upstream)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: %v\n", err)
+			return 2
+		}
+		anthropicUpstream = normalized
+		openAIUpstream = normalized
+		explicitUpstream = true
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "kfuse: serve takes no positional arguments")
@@ -424,8 +459,9 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		Mode:               mode,
 		Port:               *port,
 		Stderr:             stderr,
-		AnthropicUpstream:  cfg.AnthropicUpstream,
-		OpenAIUpstream:     cfg.OpenAIUpstream,
+		AnthropicUpstream:  anthropicUpstream,
+		OpenAIUpstream:     openAIUpstream,
+		ExplicitUpstream:   explicitUpstream,
 		GeminiUpstream:     cfg.GeminiUpstream,
 		OpenRouterUpstream: cfg.OpenRouterUpstream,
 		GrokUpstream:       cfg.GrokUpstream,

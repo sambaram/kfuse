@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -207,6 +208,70 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+func joinUpstreamPath(basePath, suffix string) string {
+	basePath = strings.TrimSuffix(basePath, "/")
+	if suffix == "" {
+		suffix = "/"
+	}
+	if basePath == "" {
+		return suffix
+	}
+	if suffix == "/" {
+		return basePath
+	}
+	if !strings.HasPrefix(suffix, "/") {
+		suffix = "/" + suffix
+	}
+	return basePath + suffix
+}
+
+func forwardAuthHeaders(dst, src http.Header) {
+	if src == nil {
+		return
+	}
+	for _, key := range []string{"Authorization", "X-Api-Key"} {
+		values := src.Values(key)
+		if len(values) == 0 {
+			continue
+		}
+		dst.Del(key)
+		for _, value := range values {
+			dst.Add(key, value)
+		}
+	}
+}
+
+func ensureAuthFromEnv(header http.Header, provider budget.Provider) {
+	if header.Get("Authorization") != "" || header.Get("X-Api-Key") != "" {
+		return
+	}
+	switch provider {
+	case budget.ProviderAnthropic:
+		if token := bearerToken(os.Getenv("ANTHROPIC_AUTH_TOKEN")); token != "" {
+			header.Set("Authorization", token)
+			return
+		}
+		if key := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); key != "" {
+			header.Set("X-Api-Key", key)
+		}
+	case budget.ProviderOpenAI, budget.ProviderOpenRouter, budget.ProviderGrok, budget.ProviderCustom:
+		if token := bearerToken(os.Getenv("OPENAI_API_KEY")); token != "" {
+			header.Set("Authorization", token)
+		}
+	}
+}
+
+func bearerToken(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if len(raw) >= 7 && strings.EqualFold(raw[:7], "bearer ") {
+		return raw
+	}
+	return "Bearer " + raw
+}
+
 func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 	target := route.Target
 	return &httputil.ReverseProxy{
@@ -214,6 +279,13 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 			pr.Out.URL.Scheme = target.Scheme
 			pr.Out.URL.Host = target.Host
 			pr.Out.Host = target.Host
+			pr.Out.URL.Path = joinUpstreamPath(target.Path, pr.Out.URL.Path)
+			pr.Out.URL.RawPath = ""
+			// Auth headers are cloned with the request. Copy them again so a
+			// later rewrite cannot drop x-api-key or Authorization, then fill
+			// from the process environment only when the client sent neither.
+			forwardAuthHeaders(pr.Out.Header, pr.In.Header)
+			ensureAuthFromEnv(pr.Out.Header, route.Provider)
 			// Force an inspectable, uncompressed SSE byte stream.
 			pr.Out.Header.Set("Accept-Encoding", "identity")
 		},

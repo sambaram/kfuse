@@ -34,6 +34,7 @@ type ServeOptions struct {
 	GrokUpstream       string
 	CustomUpstreams    map[string]string
 	Allowlist          []string
+	ExplicitUpstream   bool
 	Guardrails         bool
 	DenyShell          []string
 	DenyPaths          []string
@@ -120,6 +121,15 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	if opts.Port < 0 || opts.Port > 65535 {
 		return ServeSummary{}, fmt.Errorf("port must be between 0 and 65535")
 	}
+
+	inherited := applyInheritedUpstreams(Options{
+		AnthropicUpstream: opts.AnthropicUpstream,
+		OpenAIUpstream:    opts.OpenAIUpstream,
+		ExplicitUpstream:  opts.ExplicitUpstream,
+		Env:               os.Environ(),
+	})
+	opts.AnthropicUpstream = inherited.AnthropicUpstream
+	opts.OpenAIUpstream = inherited.OpenAIUpstream
 
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
 	listener, err := net.Listen("tcp", listenAddr)

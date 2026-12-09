@@ -3,6 +3,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cloud"
+	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/receipt"
@@ -82,6 +85,12 @@ type Options struct {
 	Guardrails bool
 	DenyShell  []string
 	DenyPaths  []string
+	// ExplicitUpstream means --upstream was passed. Inheritance from
+	// ANTHROPIC_BASE_URL, OPENAI_BASE_URL, and Claude settings is skipped.
+	ExplicitUpstream bool
+	// ClaudeSettingsPath overrides ~/.claude/settings.json for tests.
+	// Empty uses the home-directory file.
+	ClaudeSettingsPath string
 	// Receipt prints the compact end-of-session ASCII receipt.
 	Receipt bool
 }
@@ -165,6 +174,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	// Live alerts must never touch the child's terminal: full-screen agents
 	// own stderr while they run. Sanitized alerts go to the session log and
 	// stderr is reserved for pre-launch notices and the post-exit summary.
+	opts = applyInheritedUpstreams(opts)
 	sess, err := newSession(sessionConfig{
 		BudgetUSD:            opts.BudgetUSD,
 		DailyBudgetUSD:       opts.DailyBudgetUSD,
@@ -224,7 +234,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 
 	baseURL := "http://" + listener.Addr().String()
 	anthropicBase := baseURL + proxy.AnthropicPrefix
-	openAIBase := baseURL + proxy.OpenAIPrefix
+	// Codex and other OpenAI clients append /chat/completions when the base
+	// already ends in /v1. The route still accepts both forms.
+	openAIBase := baseURL + proxy.OpenAIPrefix + "/v1"
 
 	fmt.Fprintf(sess.ui, "[KFUSE] listening on %s (loopback only)\n", listener.Addr().String())
 	fmt.Fprintf(sess.ui, "[KFUSE] ANTHROPIC_BASE_URL=%s\n", anthropicBase)
@@ -440,6 +452,123 @@ func watchSignals(child *exec.Cmd) func() {
 		}
 	}()
 	return stop
+}
+
+func lookupEnv(env []string, key string) (string, bool) {
+	value := ""
+	found := false
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && k == key {
+			value, found = v, true
+		}
+	}
+	return value, found
+}
+
+// ExplicitUpstreamURL validates --upstream and returns the base stored for
+// both the Anthropic and OpenAI routes. A trailing /v1 is removed so the
+// local route suffix is not doubled. Loopback kfuse URLs are rejected.
+func ExplicitUpstreamURL(raw string) (string, error) {
+	next, ok := inheritedUpstream(raw)
+	if !ok {
+		return "", fmt.Errorf("--upstream must be an http(s) URL without a query, fragment, or user info, and must not point at kfuse")
+	}
+	return next, nil
+}
+
+// applyInheritedUpstreams points the Anthropic and OpenAI routes at an
+// existing provider base URL. A non-default upstream already loaded from
+// config, or ExplicitUpstream from --upstream, wins. Loopback kfuse URLs are
+// ignored so a previous session cannot proxy to itself.
+func applyInheritedUpstreams(opts Options) Options {
+	if opts.ExplicitUpstream {
+		return opts
+	}
+	env := opts.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	if !explicitOrigin(opts.AnthropicUpstream, config.DefaultAnthropic) {
+		if value, ok := lookupEnv(env, "ANTHROPIC_BASE_URL"); ok && strings.TrimSpace(value) != "" {
+			if next, good := inheritedUpstream(value); good {
+				opts.AnthropicUpstream = next
+			}
+		} else if value := claudeSettingsAnthropicBase(opts.ClaudeSettingsPath); value != "" {
+			if next, good := inheritedUpstream(value); good {
+				opts.AnthropicUpstream = next
+			}
+		}
+	}
+	if !explicitOrigin(opts.OpenAIUpstream, config.DefaultOpenAI) {
+		if value, ok := lookupEnv(env, "OPENAI_BASE_URL"); ok && strings.TrimSpace(value) != "" {
+			if next, good := inheritedUpstream(value); good {
+				opts.OpenAIUpstream = next
+			}
+		}
+	}
+	return opts
+}
+
+func explicitOrigin(value, fallback string) bool {
+	value = strings.TrimSpace(value)
+	return value != "" && value != fallback
+}
+
+func inheritedUpstream(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || isKfuseBaseURL(raw) {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+	path = strings.TrimSuffix(path, "/v1")
+	if path == "/" {
+		path = ""
+	}
+	return u.Scheme + "://" + u.Host + path, true
+}
+
+func isKfuseBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return false
+	}
+	path := strings.TrimSuffix(u.Path, "/")
+	return path == proxy.AnthropicPrefix || strings.HasPrefix(path, proxy.AnthropicPrefix+"/") ||
+		path == proxy.OpenAIPrefix || strings.HasPrefix(path, proxy.OpenAIPrefix+"/")
+}
+
+func claudeSettingsAnthropicBase(path string) string {
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		path = filepath.Join(home, ".claude", "settings.json")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 || len(data) > 1<<20 {
+		return ""
+	}
+	var settings struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(settings.Env["ANTHROPIC_BASE_URL"])
 }
 
 func envWithOverrides(base []string, overrides ...[2]string) []string {
