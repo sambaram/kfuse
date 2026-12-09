@@ -385,8 +385,9 @@ loop_mode: smart
 # Tool-call firewall. Completed shell/file tool blocks are replaced with a
 # harmless assistant turn before they reach the agent executor.
 guardrails: true
-# Empty deny lists use rm -r, git push --force, git push -f, and
-# git reset --hard, plus .github/workflows/, .git/, and .kfuse.yaml.
+# Empty deny lists use rm -r, git push --force, git push -f, git reset --hard,
+# Remove-Item -Recurse/-Force, rd/rmdir/del /s, plus .github/workflows/, .git/,
+# and .kfuse.yaml.
 # deny_shell:
 #   - docker rm
 # deny_paths:

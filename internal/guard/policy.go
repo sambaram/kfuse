@@ -37,7 +37,12 @@ func DefaultPaths() []string {
 // DefaultShell is the phrase list used when deny_shell is omitted.
 // The argv matcher covers the same verbs when the caller supplies its own list.
 func DefaultShell() []string {
-	return []string{"rm -r", "git push --force", "git push -f", "git reset --hard"}
+	return []string{
+		"rm -r", "rm -recurse",
+		"git push --force", "git push -f", "git reset --hard",
+		"remove-item -recurse", "remove-item -r", "remove-item -force",
+		"rd /s", "rmdir /s", "del /s",
+	}
 }
 
 // Resolved fills built-in lists when guardrails are enabled and a list is empty.
@@ -134,9 +139,9 @@ func (p Policy) Evaluate(toolName, inputJSON string) (allowed bool, ruleID strin
 			if denied, rule := inspectCommand(segment, 0, p.DenyPaths); denied {
 				return false, rule
 			}
-			collapsed := collapseSpace(segment)
+			collapsed := strings.ToLower(collapseSpace(segment))
 			for _, phrase := range p.DenyShell {
-				phrase = collapseSpace(phrase)
+				phrase = strings.ToLower(collapseSpace(phrase))
 				if phrase != "" && strings.Contains(collapsed, phrase) {
 					return false, RuleDestructiveShell
 				}
@@ -527,15 +532,49 @@ func destructiveArgv(words []string) bool {
 	if len(words) == 0 {
 		return false
 	}
-	base := path.Base(strings.ReplaceAll(words[0], `\`, `/`))
+	base := strings.ToLower(path.Base(strings.ReplaceAll(words[0], `\`, `/`)))
+	base = strings.TrimSuffix(base, ".exe")
 	switch base {
 	case "rm":
-		return rmRecursive(words[1:])
+		return rmRecursive(words[1:]) || removeItemDestructive(words[1:])
+	case "remove-item":
+		return removeItemDestructive(words[1:])
+	case "rd", "rmdir", "del":
+		return cmdRecursiveSwitch(words[1:])
 	case "git":
 		return gitDestructive(words)
 	default:
 		return false
 	}
+}
+
+// removeItemDestructive matches PowerShell Remove-Item (and its rm alias)
+// when the call recurses or forces deletion. Matching is case-insensitive.
+func removeItemDestructive(args []string) bool {
+	for _, arg := range args {
+		flag := strings.ToLower(arg)
+		if flag == "-r" || strings.HasPrefix(flag, "-recurse") || strings.HasPrefix(flag, "-force") {
+			return true
+		}
+	}
+	return false
+}
+
+// cmdRecursiveSwitch matches CMD's recursive delete switch on rd, rmdir, and del.
+func cmdRecursiveSwitch(args []string) bool {
+	for _, arg := range args {
+		if len(arg) < 2 || arg[0] != '/' {
+			continue
+		}
+		body := strings.ToLower(arg[1:])
+		if i := strings.IndexByte(body, ':'); i >= 0 {
+			body = body[:i]
+		}
+		if strings.ContainsRune(body, 's') {
+			return true
+		}
+	}
+	return false
 }
 
 func rmRecursive(args []string) bool {

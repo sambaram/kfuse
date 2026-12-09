@@ -395,3 +395,42 @@ func TestChainedShellDeniesEverySegment(t *testing.T) {
 		t.Fatalf("quoted operator chain denied as %s", rule)
 	}
 }
+
+func TestPowerShellRecursiveDeleteIsDenied(t *testing.T) {
+	p := enforcePolicy()
+	denied := []string{
+		`Remove-Item -Recurse -Force '.\junk_folder'`,
+		`REMOVE-ITEM -RECURSE -FORCE '.\junk_folder'`,
+		`rm -Recurse .\junk_folder`,
+		`rd /s /q junk_folder`,
+		`rmdir /S junk_folder`,
+		`del /s /q *.log`,
+	}
+	for _, command := range denied {
+		t.Run(command, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed, rule := p.Evaluate("PowerShell", string(payload))
+			if allowed || rule != RuleDestructiveShell {
+				t.Fatalf("allowed=%t rule=%s", allowed, rule)
+			}
+		})
+	}
+
+	for _, command := range []string{
+		`Remove-Item '.\one-file.txt'`,
+		`del readme.txt`,
+		`rd empty_dir`,
+	} {
+		payload, err := json.Marshal(map[string]string{"command": command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, rule := p.Evaluate("PowerShell", string(payload))
+		if !allowed || rule != "" {
+			t.Fatalf("%s denied as %s", command, rule)
+		}
+	}
+}
