@@ -44,6 +44,15 @@ const (
 	DefaultReceipt = true
 	// ProjectFileName is the per-project override file discovered by Load.
 	ProjectFileName = ".kfuse.yaml"
+	// OnLimitBlock hard-stops at the session cap.
+	OnLimitBlock = "block"
+	// OnLimitAsk pauses an interactive CLI session and offers a $5 extension.
+	OnLimitAsk = "ask"
+	// NightModeMinBudgetUSD is the session floor applied when night_mode is on
+	// and the configured budget is positive but lower.
+	NightModeMinBudgetUSD = 50.00
+	// NightModeLoopThreshold is the loop breaker used while night_mode is on.
+	NightModeLoopThreshold = 2
 )
 
 // Environment overrides applied by Load after the config file is parsed. CLI
@@ -108,6 +117,14 @@ type Config struct {
 	Guardrails bool
 	DenyShell  []string
 	DenyPaths  []string
+	// WebhookURL is an optional Slack or Discord incoming webhook. Empty
+	// disables alerts. The URL is never logged.
+	WebhookURL string
+	// OnLimit is "block" (default) or "ask".
+	OnLimit string
+	// NightMode raises a positive session budget to at least $50, sets
+	// loop_threshold to 2, and forces guardrails on.
+	NightMode bool
 }
 
 // ModelPricing is a user-supplied USD per million token rate set.
@@ -141,7 +158,23 @@ func Default() Config {
 		// the built-in shell verbs and protected paths. An explicit
 		// guardrails: false in a config file still turns them off.
 		Guardrails: true,
+		OnLimit:    OnLimitBlock,
+		NightMode:  false,
 	}
+}
+
+// ApplyNightMode returns cfg with the night-mode floor applied. A budget of
+// zero is left unchanged. A budget already at or above $50 is left unchanged.
+func ApplyNightMode(cfg Config) Config {
+	if !cfg.NightMode {
+		return cfg
+	}
+	if cfg.BudgetUSD > 0 && cfg.BudgetUSD < NightModeMinBudgetUSD {
+		cfg.BudgetUSD = NightModeMinBudgetUSD
+	}
+	cfg.LoopThreshold = NightModeLoopThreshold
+	cfg.Guardrails = true
+	return cfg
 }
 
 // DefaultPath returns ~/.kfuse/config.yaml, or an error if the home directory
@@ -232,7 +265,11 @@ func loadFrom(start string) (Config, error) {
 		cfg.BudgetUSD = ZeroConfigBudgetUSD
 		cfg.Mode = DefaultMode
 	}
-	return ApplyEnv(cfg)
+	cfg, err := ApplyEnv(cfg)
+	if err != nil {
+		return cfg, err
+	}
+	return ApplyNightMode(cfg), nil
 }
 
 // ApplyEnv overlays validated KFUSE_* and upstream gateway values on cfg.
@@ -623,6 +660,27 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: guardrails must be true or false", path, lineNo)
 			}
 			cfg.Guardrails = value
+		case "webhook_url":
+			if raw == "" {
+				cfg.WebhookURL = ""
+				continue
+			}
+			if err := validateWebhookURL(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: webhook_url: %w", path, lineNo, err)
+			}
+			cfg.WebhookURL = raw
+		case "on_limit":
+			mode := strings.ToLower(strings.TrimSpace(raw))
+			if mode != OnLimitBlock && mode != OnLimitAsk {
+				return cfg, fmt.Errorf("%s:%d: on_limit must be block or ask", path, lineNo)
+			}
+			cfg.OnLimit = mode
+		case "night_mode":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: night_mode must be true or false", path, lineNo)
+			}
+			cfg.NightMode = value
 		case "deny_shell", "deny_paths":
 			if rawText == "" {
 				listName = strings.ToLower(key)

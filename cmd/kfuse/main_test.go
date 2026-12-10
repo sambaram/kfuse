@@ -241,3 +241,41 @@ func TestLeadingFlagRoutesToRun(t *testing.T) {
 		t.Fatalf("run(--nope) = %d, want 2", code)
 	}
 }
+
+func TestDoctorReportsSetup(t *testing.T) {
+	setTempHome(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".kfuse.yaml"), []byte("budget: 3.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chdirForTest(t, dir)
+	var out bytes.Buffer
+	code := diagnose(&out, func(key string) string {
+		if key == "ANTHROPIC_BASE_URL" {
+			return "http://127.0.0.1:8787/anthropic"
+		}
+		return ""
+	}, func(int) error { return nil })
+	if code != 0 {
+		t.Fatalf("doctor = %d\n%s", code, out.String())
+	}
+	text := out.String()
+	for _, want := range []string{
+		"config: ok",
+		"port 8787: available",
+		"ANTHROPIC_BASE_URL: http://127.0.0.1:8787/anthropic",
+		"OPENAI_BASE_URL: (unset)",
+		"Claude Code",
+		"Cursor",
+		"Cline",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("doctor missing %q:\n%s", want, text)
+		}
+	}
+
+	out.Reset()
+	if code := diagnose(&out, func(string) string { return "" }, func(int) error { return os.ErrExist }); code == 0 || !strings.Contains(out.String(), "port 8787: busy") {
+		t.Fatalf("busy port doctor = %d\n%s", code, out.String())
+	}
+}

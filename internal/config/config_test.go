@@ -979,3 +979,58 @@ func TestLoadRejectsInvalidProjectConfig(t *testing.T) {
 		t.Fatalf("error %q does not name %s", err, path)
 	}
 }
+
+func TestNightModeOverrides(t *testing.T) {
+	tests := []struct {
+		name   string
+		in     Config
+		budget float64
+		loop   int
+		guard  bool
+	}{
+		{name: "off", in: Config{BudgetUSD: 2, LoopThreshold: 5, Guardrails: false}, budget: 2, loop: 5, guard: false},
+		{name: "raises low budget", in: Config{NightMode: true, BudgetUSD: 2, LoopThreshold: 5, Guardrails: false}, budget: 50, loop: 2, guard: true},
+		{name: "keeps higher budget", in: Config{NightMode: true, BudgetUSD: 80, LoopThreshold: 4}, budget: 80, loop: 2, guard: true},
+		{name: "zero budget stays", in: Config{NightMode: true, BudgetUSD: 0, LoopThreshold: 1}, budget: 0, loop: 2, guard: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := ApplyNightMode(test.in)
+			if got.BudgetUSD != test.budget || got.LoopThreshold != test.loop || got.Guardrails != test.guard {
+				t.Fatalf("night mode = budget %v loop %d guardrails %v", got.BudgetUSD, got.LoopThreshold, got.Guardrails)
+			}
+		})
+	}
+}
+
+func TestWebhookOnLimitAndNightModeParse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := "night_mode: true\nbudget: 4\nloop_threshold: 9\nguardrails: false\non_limit: ask\nwebhook_url: https://hooks.slack.com/services/T/B/X\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.NightMode || cfg.BudgetUSD != 4 || cfg.LoopThreshold != 9 || cfg.Guardrails || cfg.OnLimit != OnLimitAsk {
+		t.Fatalf("parsed = %+v", cfg)
+	}
+	if cfg.WebhookURL != "https://hooks.slack.com/services/T/B/X" {
+		t.Fatalf("webhook = %q", cfg.WebhookURL)
+	}
+	got := ApplyNightMode(cfg)
+	if got.BudgetUSD != NightModeMinBudgetUSD || got.LoopThreshold != NightModeLoopThreshold || !got.Guardrails {
+		t.Fatalf("applied = %+v", got)
+	}
+
+	for _, bad := range []string{"on_limit: pause\n", "webhook_url: not-a-url\n", "night_mode: maybe\n"} {
+		badPath := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(badPath, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFile(badPath); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}

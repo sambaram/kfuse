@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/sambaram/kfuse/internal/stats"
 )
 
 const innerWidth = 52
@@ -14,12 +16,12 @@ const innerWidth = 52
 // project names, prompts, model names, hostnames, or secret values.
 type Data struct {
 	EstimatedSavedUSD float64
-	LoopsBroken       int
-	SecretsPrevented  int
-	ToolsBlocked      int
+	LoopsCut          int
+	SecretsRedacted   int
+	ThreatsBlocked    int
 	SessionSpendUSD   float64
 	SessionLimitUSD   float64
-	Mode              string
+	TotalSpendUSD     float64
 	// Color is set by `kfuse receipt --share` for terminal screenshots.
 	// The default stays plain text so copy-paste tests contain no ANSI.
 	Color bool
@@ -35,19 +37,16 @@ func Render(w io.Writer, data Data) {
 	bottom := "╰" + strings.Repeat("─", innerWidth+2) + "╯"
 
 	fmt.Fprintln(w, paint(data.Color, "1;36", top))
-	fmt.Fprintln(w, paint(data.Color, "1;97", row("KFUSE STOPPED THE BLEED")))
-	fmt.Fprintln(w, paint(data.Color, "1;97", row("LOCAL-FIRST AGENT GUARD")))
+	fmt.Fprintln(w, paint(data.Color, "1;97", row("KFUSE")))
 	fmt.Fprintln(w, paint(data.Color, "1;36", divider))
-	fmt.Fprintln(w, paint(data.Color, "1;92", row(pair("$ SAVED", fmt.Sprintf("+$%.2f", maxFloat(data.EstimatedSavedUSD, 0))))))
-	fmt.Fprintln(w, row(pair("LOOPS BROKEN", fmt.Sprintf("%d", maxInt(data.LoopsBroken, 0)))))
-	fmt.Fprintln(w, paint(data.Color, "1;91", row(pair("DESTRUCTIVE TOOLS BLOCKED", fmt.Sprintf("%d", maxInt(data.ToolsBlocked, 0))))))
-	fmt.Fprintln(w, row(pair("SECRET LEAKS STOPPED", fmt.Sprintf("%d", maxInt(data.SecretsPrevented, 0)))))
+	fmt.Fprintln(w, row(pair("SESSION", moneyPair(data.SessionSpendUSD, data.SessionLimitUSD))))
+	fmt.Fprintln(w, row(pair("TOTAL SPEND", fmt.Sprintf("$%.2f", maxFloat(data.TotalSpendUSD, 0)))))
+	fmt.Fprintln(w, paint(data.Color, "1;92", row(stats.FormatSaved(data.EstimatedSavedUSD, data.LoopsCut))))
+	fmt.Fprintln(w, paint(data.Color, "1;91", row(pair("THREATS BLOCKED", fmt.Sprintf("%d", maxInt(data.ThreatsBlocked, 0))))))
+	fmt.Fprintln(w, row(pair("SECRETS REDACTED", fmt.Sprintf("%d", maxInt(data.SecretsRedacted, 0)))))
 	fmt.Fprintln(w, paint(data.Color, "1;36", divider))
-	fmt.Fprintln(w, row(pair("SESSION BUDGET", moneyPair(data.SessionSpendUSD, data.SessionLimitUSD))))
-	fmt.Fprintln(w, row(pair("MODE", strings.ToUpper(strings.TrimSpace(data.Mode)))))
-	fmt.Fprintln(w, paint(data.Color, "1;36", divider))
-	fmt.Fprintln(w, paint(data.Color, "1;97", row("kfuse.dev")))
-	fmt.Fprintln(w, paint(data.Color, "2;37", row("local-first · stdlib Go · MIT")))
+	fmt.Fprintln(w, paint(data.Color, "2;37", row("brew install sambaram/tap/kfuse")))
+	fmt.Fprintln(w, paint(data.Color, "2;37", row("https://github.com/sambaram/kfuse")))
 	fmt.Fprintln(w, paint(data.Color, "1;36", bottom))
 }
 

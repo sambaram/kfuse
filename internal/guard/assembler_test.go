@@ -434,3 +434,31 @@ func TestPowerShellRecursiveDeleteIsDenied(t *testing.T) {
 		}
 	}
 }
+
+func TestGlobDenyPaths(t *testing.T) {
+	policy := Policy{Enabled: true, DenyPaths: []string{".env*", "next.config.*", "*.pt", "*.safetensors", "data/"}}
+	tests := []struct {
+		path    string
+		allowed bool
+	}{
+		{path: ".env.local", allowed: false},
+		{path: "next.config.ts", allowed: false},
+		{path: "checkpoints/model.pt", allowed: false},
+		{path: "weights.safetensors", allowed: false},
+		{path: "data/train.json", allowed: false},
+		{path: "src/app.ts", allowed: true},
+	}
+	for _, test := range tests {
+		payload, err := json.Marshal(map[string]string{"file_path": test.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, rule := policy.Evaluate("write", string(payload))
+		if allowed != test.allowed {
+			t.Fatalf("%s allowed=%v rule=%s", test.path, allowed, rule)
+		}
+		if !allowed && rule != RuleProtectedPath {
+			t.Fatalf("%s rule=%s", test.path, rule)
+		}
+	}
+}

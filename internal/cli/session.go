@@ -10,9 +10,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sambaram/kfuse/internal/alert"
 	"github.com/sambaram/kfuse/internal/audit"
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cloud"
+	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/guard"
 	"github.com/sambaram/kfuse/internal/pricing"
@@ -20,6 +22,7 @@ import (
 	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
+	"github.com/sambaram/kfuse/internal/stats"
 )
 
 // sessionConfig is the shared configuration for a proxied kfuse session.
@@ -71,6 +74,12 @@ type sessionConfig struct {
 	Guardrails           bool
 	DenyShell            []string
 	DenyPaths            []string
+	// WebhookURL receives sanitized rule alerts. Empty disables them.
+	WebhookURL string
+	// OnLimit is "block" or "ask". Ask is honored only for an interactive stdin.
+	OnLimit string
+	// Stdin is the operator terminal used by on_limit: ask.
+	Stdin io.Reader
 }
 
 // session wires the tracker, scanner, proxy, live-alert log, persistent state,
@@ -105,6 +114,11 @@ type session struct {
 	auditPath string
 	auditErr  string
 
+	webhookURL string
+	project    string
+	hostname   string
+	statsPath  string
+
 	closeOnce     sync.Once
 	warnStateOnce sync.Once
 	warnAuditOnce sync.Once
@@ -122,6 +136,7 @@ func newSession(cfg sessionConfig) (*session, error) {
 		logErrText = logErr.Error()
 	}
 
+	project, hostname := alert.LocalContext()
 	sess := &session{
 		ui:                  ui,
 		alerts:              alerts,
@@ -131,6 +146,9 @@ func newSession(cfg sessionConfig) (*session, error) {
 		extension:           cfg.Extension,
 		localMode:           cfg.Mode,
 		localDailyBudgetUSD: cfg.DailyBudgetUSD,
+		webhookURL:          cfg.WebhookURL,
+		project:             project,
+		hostname:            hostname,
 	}
 
 	auditLog, err := audit.Open(cfg.AuditPath)
@@ -160,6 +178,9 @@ func newSession(cfg sessionConfig) (*session, error) {
 	} else {
 		sess.state = stateStore
 		sess.statePath = stateStore.Path()
+		if statsPath, statsErr := stats.PathNear(stateStore.Path()); statsErr == nil {
+			sess.statsPath = statsPath
+		}
 	}
 
 	var meter budget.DailyMeter
@@ -196,6 +217,12 @@ func newSession(cfg sessionConfig) (*session, error) {
 		tracker.SetTopUpMeter(sess.state)
 	}
 	tracker.SetShadow(cfg.Mode == scanner.ModeShadow)
+	if cfg.OnLimit == config.OnLimitAsk && IsInteractive(cfg.Stdin) {
+		promptIn := cfg.Stdin
+		tracker.SetSessionExtension(func(spentUSD, limitUSD float64) float64 {
+			return PromptSessionTopUp(promptIn, ui, spentUSD, limitUSD)
+		})
+	}
 	if err := tracker.SetPricingOverrides(cfg.ModelPricing); err != nil {
 		sess.closeLocalLogs()
 		return nil, err
@@ -547,6 +574,13 @@ func (s *session) RecordSecrets(provider string, findings []scanner.Finding, blo
 		eventType = audit.EventSecretBlocked
 		action = "blocked"
 	}
+	if !blocked {
+		redacted := 0
+		for _, finding := range findings {
+			redacted += finding.Count
+		}
+		s.addStats(stats.Delta{SecretsRedacted: redacted})
+	}
 	for _, finding := range findings {
 		// One event per occurrence so audit summaries count secrets, not
 		// requests.
@@ -643,6 +677,9 @@ func (s *session) RecordGuardrail(provider, model, ruleID string, shadow bool) {
 			s.warnState(err)
 		}
 	}
+	spent, cap := s.sessionMoney()
+	s.notify(ruleID, spent, cap)
+	s.addStats(stats.Delta{BlockedThreats: 1})
 	s.logAudit(audit.Event{
 		EventType:   audit.EventGuardrailBlocked,
 		Provider:    provider,
@@ -662,6 +699,14 @@ func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
 		if err := s.state.RecordBudgetTrip(); err != nil {
 			s.warnState(err)
 		}
+	}
+	switch snapshot.TripReason {
+	case "daily_budget":
+		s.notify("daily_budget", snapshot.DailySpentUSD, snapshot.DailyLimitUSD)
+		s.addStats(stats.Delta{BlockedRuns: 1})
+	case "", "session_budget":
+		s.notify("budget", snapshot.SpentUSD, snapshot.LimitUSD)
+		s.addStats(stats.Delta{BlockedRuns: 1})
 	}
 	s.logAudit(audit.Event{
 		EventType:        audit.EventBudgetTrip,
@@ -694,6 +739,9 @@ func (s *session) RecordLoopTrip(provider, model, tool string, count int, estima
 			s.warnState(err)
 		}
 	}
+	spent, cap := s.sessionMoney()
+	s.notify("retry_loop", spent, cap)
+	s.addStats(stats.Delta{SavedUSD: saved, LoopsCut: 1})
 	s.logAudit(audit.Event{
 		EventType:        audit.EventLoopTrip,
 		Provider:         provider,
@@ -761,6 +809,36 @@ func (s *session) receiptData() receipt.Data {
 		}
 	}
 	return data
+}
+
+func (s *session) sessionMoney() (spent, cap float64) {
+	if s == nil || s.tracker == nil {
+		return 0, 0
+	}
+	snap := s.tracker.Snapshot()
+	return snap.SpentUSD, snap.LimitUSD
+}
+
+func (s *session) notify(rule string, spent, cap float64) {
+	if s == nil || s.webhookURL == "" || rule == "" {
+		return
+	}
+	alert.SendAsync(s.webhookURL, alert.Event{
+		Project:  s.project,
+		Hostname: s.hostname,
+		RuleID:   rule,
+		SpentUSD: spent,
+		CapUSD:   cap,
+	})
+}
+
+func (s *session) addStats(delta stats.Delta) {
+	if s == nil || s.statsPath == "" {
+		return
+	}
+	if _, err := stats.Apply(s.statsPath, delta); err != nil {
+		s.warnState(err)
+	}
 }
 
 func sumIntCounts(counts map[string]int) int {
@@ -858,6 +936,9 @@ func (s *session) shutdown(endLine string) {
 		snapshot := budget.Snapshot{}
 		if s.tracker != nil {
 			snapshot = s.tracker.Snapshot()
+		}
+		if snapshot.SpentUSD > 0 {
+			s.addStats(stats.Delta{SpentUSD: snapshot.SpentUSD})
 		}
 		if snapshot.ShadowSavedUSD > 0 {
 			if s.ledger != nil {

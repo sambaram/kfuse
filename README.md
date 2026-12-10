@@ -98,6 +98,9 @@ budget: 10.00                  # hard session cap
 daily_budget: 25.00            # hard local-day cap; 0 disables
 loop_threshold: 5              # repeated failing calls before a hard stop
 guardrails: true               # no policy rewriting when false
+webhook_url: ""                # Slack or Discord webhook; empty disables
+on_limit: block                # block, or ask for a $5 interactive top-up
+night_mode: false              # floor budget at $50, loop_threshold 2, guardrails on
 deny_shell:
   - docker rm
 deny_paths:
@@ -107,11 +110,37 @@ deny_paths:
 An empty `deny_shell` uses the built-in destructive shell verbs. An empty
 `deny_paths` protects `.github/workflows/`, `.git/`, and `.kfuse.yaml`.
 
-Generate a template with:
+`webhook_url` posts a background alert (5s timeout) for `destructive_shell`,
+`protected_path`, `retry_loop`, `budget`, and `daily_budget`. The body works
+for Slack (`text`) and Discord (`content`) and includes only the project name,
+hostname, rule ID, and USD spent/cap.
+
+`on_limit: ask` applies to an interactive `kfuse -- <command>` session. At the
+session cap, kfuse pauses and prompts on stderr:
+`Hit session cap ($X/$Y). Press [Enter] to add $5.00 and continue, or 'q' to stop:`
+
+`night_mode: true` raises a positive session budget to at least $50.00, sets
+`loop_threshold` to 2, and forces `guardrails: true`. An explicit `--budget`
+flag still wins.
+
+`kfuse doctor` checks that config files parse, whether port 8787 is free, and
+prints `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` with copy-paste setup for
+Claude Code, Cursor, and Cline.
 
 ```bash
+kfuse doctor
+kfuse init --list-presets
+kfuse init --preset nextjs
+kfuse init --preset python-ml
+kfuse init --preset strict-prod
 kfuse init --local
 ```
+
+Presets are compiled into the binary from `presets/`. `kfuse receipt --share`
+prints session and total spend, estimated savings, threats blocked, secrets
+redacted, and an install footer. Cumulative counters live in `~/.kfuse/stats.json`.
+
+`kfuse init --local` writes a commented `.kfuse.yaml` without replacing an existing file.
 
 ## Other Ways To Run
 

@@ -660,6 +660,12 @@ func pathDenied(raw string, rules []string) bool {
 		return false
 	}
 	for _, rule := range rules {
+		if strings.Contains(rule, "*") {
+			if globPathDenied(cleaned, rule) {
+				return true
+			}
+			continue
+		}
 		dir := strings.HasSuffix(strings.TrimSpace(rule), "/") || strings.HasSuffix(strings.TrimSpace(rule), `\`)
 		rulePath := normalizePath(rule)
 		if rulePath == "" || rulePath == "." {
@@ -676,6 +682,26 @@ func pathDenied(raw string, rules []string) bool {
 		}
 	}
 	return false
+}
+
+// globPathDenied matches a single-star pattern against the file name.
+// "*.pt", ".env*", and "next.config.*" are the supported shapes.
+func globPathDenied(cleaned, rule string) bool {
+	pattern := strings.ToLower(strings.TrimSpace(rule))
+	pattern = strings.ReplaceAll(pattern, `\`, "/")
+	pattern = strings.Trim(pattern, "/")
+	if strings.Count(pattern, "*") != 1 {
+		return false
+	}
+	prefix, suffix, _ := strings.Cut(pattern, "*")
+	if prefix == "" && suffix == "" {
+		return false
+	}
+	if strings.Contains(prefix, "/") || strings.Contains(suffix, "/") {
+		return false
+	}
+	base := path.Base(cleaned)
+	return strings.HasPrefix(base, prefix) && strings.HasSuffix(base, suffix)
 }
 
 func normalizePath(raw string) string {

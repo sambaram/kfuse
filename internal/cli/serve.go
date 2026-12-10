@@ -38,6 +38,7 @@ type ServeOptions struct {
 	Guardrails         bool
 	DenyShell          []string
 	DenyPaths          []string
+	WebhookURL         string
 	DowngradeAt        float64
 	FallbackModel      string
 	RulesDir           string
@@ -152,6 +153,7 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		Guardrails:           opts.Guardrails,
 		DenyShell:            opts.DenyShell,
 		DenyPaths:            opts.DenyPaths,
+		WebhookURL:           opts.WebhookURL,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
 		RulesDir:             opts.RulesDir,

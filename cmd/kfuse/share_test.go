@@ -44,17 +44,15 @@ func TestPrintShareCard(t *testing.T) {
 	}
 	text := out.String()
 	for _, want := range []string{
-		"KFUSE STOPPED THE BLEED",
-		"$ SAVED",
-		"+$12.34",
-		"LOOPS BROKEN",
-		"DESTRUCTIVE TOOLS BLOCKED",
-		"SECRET LEAKS STOPPED",
-		"SESSION BUDGET",
+		"KFUSE",
+		"~$12.34 saved from 1 retry loop cut",
+		"THREATS BLOCKED",
+		"SECRETS REDACTED",
+		"SESSION",
 		"$0.00 / $5.00",
-		"MODE",
-		"REDACT",
-		"kfuse.dev",
+		"TOTAL SPEND",
+		"brew install sambaram/tap/kfuse",
+		"https://github.com/sambaram/kfuse",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("share output missing %q:\n%s", want, text)
@@ -88,7 +86,7 @@ func TestShareCommandUsesHomeState(t *testing.T) {
 	if code := run([]string{"share"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("share = %d, stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "+$0.75") {
+	if !strings.Contains(stdout.String(), "~$0.75 saved from") {
 		t.Fatalf("share output = %s", stdout.String())
 	}
 }
@@ -110,12 +108,12 @@ func TestReceiptShareFlag(t *testing.T) {
 	}
 	text := stdout.String()
 	for _, want := range []string{
-		"KFUSE STOPPED THE BLEED",
-		"SESSION BUDGET",
+		"KFUSE",
+		"SESSION",
 		"$0.00 / $2.00",
-		"MODE",
-		"REDACT",
-		"kfuse.dev",
+		"TOTAL SPEND",
+		"brew install sambaram/tap/kfuse",
+		"https://github.com/sambaram/kfuse",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("receipt --share missing %q:\n%s", want, text)

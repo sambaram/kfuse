@@ -1427,3 +1427,62 @@ func TestShadowStartSavingsCountsFollowingCharge(t *testing.T) {
 		t.Fatalf("shadow saved = %v, want 0.25", got)
 	}
 }
+
+func TestSessionExtensionRaisesCeiling(t *testing.T) {
+	tracker, err := NewTracker(0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	tracker.SetSessionExtension(func(spent, limit float64) float64 {
+		calls++
+		if spent+1e-9 < 0.02 || limit+1e-9 < 0.01 {
+			t.Fatalf("prompt figures spent=%v limit=%v", spent, limit)
+		}
+		return 5
+	})
+	if tracker.ChargeUSD(ProviderOpenAI, "gpt-4o", 0.02) {
+		t.Fatal("extension should keep the breaker closed")
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d", calls)
+	}
+	if got := tracker.Snapshot().LimitUSD; got < 5 {
+		t.Fatalf("limit = %v", got)
+	}
+}
+
+func TestSessionExtensionDeclineTrips(t *testing.T) {
+	tracker, err := NewTracker(0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker.SetSessionExtension(func(float64, float64) float64 { return 0 })
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-4o", 0.02) {
+		t.Fatal("expected session trip")
+	}
+	if got := tracker.Snapshot().TripReason; got != "session_budget" {
+		t.Fatalf("reason = %q", got)
+	}
+}
+
+func TestDailyCapDoesNotAsk(t *testing.T) {
+	tracker, err := NewTrackerWithDaily(10, &fakeDailyMeter{}, 0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	tracker.SetSessionExtension(func(float64, float64) float64 {
+		called = true
+		return 5
+	})
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-4o", 0.02) {
+		t.Fatal("expected daily trip")
+	}
+	if called {
+		t.Fatal("daily cap prompted for a top-up")
+	}
+	if got := tracker.Snapshot().TripReason; got != "daily_budget" {
+		t.Fatalf("reason = %q", got)
+	}
+}

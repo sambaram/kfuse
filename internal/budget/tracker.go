@@ -151,6 +151,12 @@ type Tracker struct {
 	sessionWarned bool
 	dailyWarned   bool
 	softWarnings  []SoftWarning
+
+	// sessionExtension, when set, may raise the session ceiling instead of
+	// tripping on session_budget. It runs without t.mu held.
+	sessionExtension  func(spentUSD, limitUSD float64) float64
+	extensionDeclined bool
+	askMu             sync.Mutex
 }
 
 // NewTracker creates a tracker with a positive USD session limit.
@@ -501,6 +507,80 @@ func (t *Tracker) SetDailyLimit(limitUSD float64) error {
 	return nil
 }
 
+// SetSessionExtension installs an interactive top-up callback. A positive
+// return extends the session ceiling. Zero or a negative return keeps the
+// hard stop. Daily-cap trips never call it.
+func (t *Tracker) SetSessionExtension(fn func(spentUSD, limitUSD float64) float64) {
+	t.mu.Lock()
+	t.sessionExtension = fn
+	t.extensionDeclined = false
+	t.mu.Unlock()
+}
+
+// extendSessionFor prompts until the session ceiling covers neededUSD.
+// It returns false when no extension is configured or the operator declines.
+func (t *Tracker) extendSessionFor(neededUSD float64) bool {
+	t.mu.Lock()
+	fn := t.sessionExtension
+	t.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	t.askMu.Lock()
+	defer t.askMu.Unlock()
+	for i := 0; i < 64; i++ {
+		sessionLimit, _, _, _ := t.effectiveLimits()
+		if neededUSD <= sessionLimit+1e-12 {
+			t.clearSessionTripIfCovered()
+			return true
+		}
+		t.mu.Lock()
+		declined := t.extensionDeclined
+		fn = t.sessionExtension
+		spent := t.spentUSD
+		t.mu.Unlock()
+		if declined || fn == nil {
+			return false
+		}
+		extra := fn(spent, sessionLimit)
+		if extra <= 0 || math.IsNaN(extra) || math.IsInf(extra, 0) {
+			t.mu.Lock()
+			t.extensionDeclined = true
+			t.mu.Unlock()
+			return false
+		}
+		t.mu.Lock()
+		t.limitUSD += extra
+		t.mu.Unlock()
+	}
+	return false
+}
+
+func (t *Tracker) clearSessionTripIfCovered() {
+	sessionLimit, _, _, _ := t.effectiveLimits()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.spentUSD+1e-12 < sessionLimit && (t.tripReason == "" || t.tripReason == "session_budget") {
+		t.tripped = false
+		t.tripReason = ""
+		t.sessionWarned = false
+	}
+}
+
+// blockSession records a session-cap stop. Shadow mode records the trip and
+// does not reject. An extension that covers neededUSD also does not reject.
+func (t *Tracker) blockSession(neededUSD float64) bool {
+	if t.shadowMode() {
+		t.trip("session_budget")
+		return false
+	}
+	if t.extendSessionFor(neededUSD) {
+		return false
+	}
+	t.trip("session_budget")
+	return true
+}
+
 // SetTopUpMeter installs a persistent source of `kfuse topup` allowances.
 // Admission, pre-flight pricing, headers, and snapshots consult it so a
 // running proxy picks up a raised ceiling without a restart.
@@ -694,15 +774,14 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 	}
 	projected := t.spentUSD + t.reservedUSD + cost
 	if projected > sessionLimit+1e-12 {
-		t.tripped = true
-		if t.tripReason == "" {
-			t.tripReason = "session_budget"
-		}
 		t.mu.Unlock()
+		if t.blockSession(projected) {
+			return 0, false
+		}
 		if t.shadowMode() {
 			return 0, true
 		}
-		return 0, false
+		return t.PreflightPrice(provider, model, inputTokens)
 	}
 	meter := t.dailyMeter
 	t.mu.Unlock()
@@ -721,18 +800,24 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.tripped {
-		return 0, t.shadow
+		shadow := t.shadow
+		t.mu.Unlock()
+		return 0, shadow
 	}
 	if t.spentUSD+t.reservedUSD+cost > sessionLimit+1e-12 {
-		t.tripped = true
-		if t.tripReason == "" {
-			t.tripReason = "session_budget"
+		needed := t.spentUSD + t.reservedUSD + cost
+		t.mu.Unlock()
+		if t.blockSession(needed) {
+			return 0, false
 		}
-		return 0, t.shadow
+		if t.shadowMode() {
+			return 0, true
+		}
+		return t.PreflightPrice(provider, model, inputTokens)
 	}
 	t.reservedUSD += cost
+	t.mu.Unlock()
 	return cost, true
 }
 
@@ -937,11 +1022,11 @@ func (t *Tracker) ChargeUSD(provider Provider, model string, costUSD float64) bo
 func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool {
 	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.tripped && !t.shadow {
 		// A concurrent stream may already have observed usage and reached this
 		// point before another charge tripped the breaker. Never move the local
 		// accounting past the hard limit after the stop decision is made.
+		t.mu.Unlock()
 		return true
 	}
 	countAsSaved := t.shadow && (t.tripped || t.shadowSavings)
@@ -991,23 +1076,34 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	}
 
 	reason := ""
-	if t.spentUSD+1e-12 >= sessionLimit {
-		reason = "session_budget"
-	}
+	sessionOver := t.spentUSD+1e-12 >= sessionLimit
 	if dailyTrip {
 		if stateError {
 			reason = "state_error"
 		} else {
 			reason = "daily_budget"
 		}
+	} else if sessionOver {
+		reason = "session_budget"
 	}
-	if reason != "" {
+	ask := reason == "session_budget" && !t.shadow && t.sessionExtension != nil
+	spentNow := t.spentUSD
+	if reason != "" && !ask {
 		t.tripped = true
 		if t.tripReason == "" {
 			t.tripReason = reason
 		}
 	}
-	return t.tripped && !t.shadow
+	tripped := t.tripped && !t.shadow
+	t.mu.Unlock()
+	if !ask {
+		return tripped
+	}
+	if t.extendSessionFor(spentNow) {
+		return t.Tripped()
+	}
+	t.trip("session_budget")
+	return true
 }
 
 // ChargeJSONResponse prices usage reported in a complete, non-streaming

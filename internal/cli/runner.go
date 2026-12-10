@@ -93,6 +93,10 @@ type Options struct {
 	ClaudeSettingsPath string
 	// Receipt prints the compact end-of-session ASCII receipt.
 	Receipt bool
+	// WebhookURL receives sanitized rule alerts. Empty disables them.
+	WebhookURL string
+	// OnLimit is "block" or "ask".
+	OnLimit string
 }
 
 // Summary is the concise post-session report printed to stderr.
@@ -201,6 +205,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		Guardrails:           opts.Guardrails,
 		DenyShell:            opts.DenyShell,
 		DenyPaths:            opts.DenyPaths,
+		WebhookURL:           opts.WebhookURL,
+		OnLimit:              opts.OnLimit,
+		Stdin:                opts.Stdin,
 		Extension:            opts.Extension,
 		AgentType:            opts.AgentType,
 		Cloud:                opts.Cloud,

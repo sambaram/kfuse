@@ -1,0 +1,10 @@
+# Strict production preset. Blocks secret egress and destructive operations.
+budget: 5.00
+mode: block
+loop_threshold: 2
+guardrails: true
+deny_shell:
+  - git push
+  - docker rm
+  - kubectl delete
+  - terraform destroy

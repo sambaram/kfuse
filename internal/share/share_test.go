@@ -16,27 +16,28 @@ func TestRenderShareCardIsSanitizedAndShareable(t *testing.T) {
 			name: "normal",
 			data: Data{
 				EstimatedSavedUSD: 12.34,
-				LoopsBroken:       7,
-				SecretsPrevented:  3,
-				ToolsBlocked:      2,
+				LoopsCut:          7,
+				SecretsRedacted:   3,
+				ThreatsBlocked:    2,
 				SessionSpendUSD:   0.40,
 				SessionLimitUSD:   2,
-				Mode:              "redact",
+				TotalSpendUSD:     20,
 			},
 			want: []string{
-				"+$12.34", "LOOPS BROKEN", "DESTRUCTIVE TOOLS BLOCKED",
-				"$0.40 / $2.00", "REDACT", "kfuse.dev", "MIT",
+				"~$12.34 saved from 7 retry loops cut", "THREATS BLOCKED",
+				"$0.40 / $2.00", "TOTAL SPEND", "$20.00",
+				"brew install sambaram/tap/kfuse", "https://github.com/sambaram/kfuse",
 			},
 		},
 		{
 			name: "empty",
 			data: Data{},
-			want: []string{"+$0.00", "LOOPS BROKEN", "DESTRUCTIVE TOOLS BLOCKED", "kfuse.dev"},
+			want: []string{"~$0.00 saved from 0 retry loops cut", "THREATS BLOCKED", "https://github.com"},
 		},
 		{
 			name: "negative values are clamped",
-			data: Data{EstimatedSavedUSD: -1, LoopsBroken: -2, SecretsPrevented: -3},
-			want: []string{"+$0.00", "LOOPS BROKEN", "SECRET LEAKS STOPPED"},
+			data: Data{EstimatedSavedUSD: -1, LoopsCut: -2, SecretsRedacted: -3},
+			want: []string{"~$0.00 saved from 0 retry loops cut", "SECRETS REDACTED"},
 		},
 	}
 	for _, test := range tests {
@@ -68,13 +69,13 @@ func TestColorAddsANSIToTheSameCard(t *testing.T) {
 	var out bytes.Buffer
 	Render(&out, Data{
 		EstimatedSavedUSD: 1,
+		LoopsCut:          1,
 		SessionSpendUSD:   0.1,
 		SessionLimitUSD:   1,
-		Mode:              "block",
 		Color:             true,
 	})
 	text := out.String()
-	for _, want := range []string{"\x1b[", "$ SAVED", "$0.10 / $1.00", "BLOCK", "kfuse.dev"} {
+	for _, want := range []string{"\x1b[", "~$1.00 saved from 1 retry loop cut", "$0.10 / $1.00", "https://github.com"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("colored card missing %q:\n%s", want, text)
 		}

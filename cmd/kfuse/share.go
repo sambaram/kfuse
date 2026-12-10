@@ -10,6 +10,7 @@ import (
 	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/share"
 	"github.com/sambaram/kfuse/internal/state"
+	"github.com/sambaram/kfuse/internal/stats"
 )
 
 const shareUsage = `Usage:
@@ -60,6 +61,11 @@ func printShare(w io.Writer, cfg config.Config, statePath string, now time.Time)
 		return 1
 	}
 	data := shareDataFromSnapshot(cfg, snapshot)
+	if path, err := stats.DefaultPath(); err == nil {
+		if cumulative, err := stats.Load(path); err == nil {
+			data = applyCumulativeStats(data, cumulative)
+		}
+	}
 	data.Color = true
 	share.Render(w, data)
 	return 0
@@ -69,11 +75,26 @@ func shareDataFromSnapshot(cfg config.Config, snapshot state.Snapshot) share.Dat
 	receiptData := receiptDataFromSnapshot(cfg, snapshot)
 	return share.Data{
 		EstimatedSavedUSD: receiptData.EstimatedSavedUSD,
-		LoopsBroken:       receiptData.LoopsBroken,
-		SecretsPrevented:  receiptData.SecretsRedacted,
-		ToolsBlocked:      receiptData.ToolsBlocked,
+		LoopsCut:          receiptData.LoopsBroken,
+		SecretsRedacted:   receiptData.SecretsRedacted,
+		ThreatsBlocked:    receiptData.ToolsBlocked,
 		SessionSpendUSD:   receiptData.SessionSpendUSD,
 		SessionLimitUSD:   receiptData.SessionLimitUSD,
-		Mode:              cfg.Mode,
+		TotalSpendUSD:     receiptData.DailySpendUSD,
 	}
+}
+
+// applyCumulativeStats prefers all-time counters when they have been recorded.
+// A missing or empty stats file leaves the session snapshot in place.
+func applyCumulativeStats(data share.Data, cumulative stats.Stats) share.Data {
+	if cumulative.TotalSpentUSD > 0 {
+		data.TotalSpendUSD = cumulative.TotalSpentUSD
+	}
+	if cumulative.EstimatedSavedUSD > 0 || cumulative.LoopsCut > 0 || cumulative.BlockedThreats > 0 || cumulative.SecretsRedacted > 0 {
+		data.EstimatedSavedUSD = cumulative.EstimatedSavedUSD
+		data.LoopsCut = cumulative.LoopsCut
+		data.ThreatsBlocked = cumulative.BlockedThreats
+		data.SecretsRedacted = cumulative.SecretsRedacted
+	}
+	return data
 }

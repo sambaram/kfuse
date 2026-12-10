@@ -10,11 +10,13 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/sambaram/kfuse"
 	"github.com/sambaram/kfuse/internal/config"
 )
 
 const initUsage = `Usage:
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
+             [--preset NAME] [--list-presets]
 
 Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
 port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
@@ -44,7 +46,11 @@ Flags:
   --guard-files     configure workspace guard files (default true)
   --no-guard-files  skip workspace guard files
   --local           create a project .kfuse.yaml here (skips global init)
+  --preset NAME     write that embedded preset to .kfuse.yaml (skips global init)
+  --list-presets    print embedded preset names and exit
   -h, --help        show this help
+
+Presets: nextjs, python-ml, strict-prod.
 `
 
 const initDefaultBudget = "5.00"
@@ -70,6 +76,9 @@ const localConfigTemplate = `# kfuse project overrides
 #   - .kfuse.yaml
 # downgrade_at: 0
 # fallback_model: ""
+# webhook_url: ""
+# on_limit: block
+# night_mode: false
 `
 
 func initCommand(args []string, stdout, stderr io.Writer) int {
@@ -110,6 +119,8 @@ func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writ
 	guardFiles := fs.Bool("guard-files", true, "configure agent deny/ignore rules in the current workspace")
 	noGuardFiles := fs.Bool("no-guard-files", false, "skip agent deny/ignore rule setup")
 	local := fs.Bool("local", false, "create a project .kfuse.yaml instead of the global config")
+	presetName := fs.String("preset", "", "embedded preset written to .kfuse.yaml")
+	listPresets := fs.Bool("list-presets", false, "print embedded preset names")
 	if err := fs.Parse(normalizedArgs); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -119,6 +130,32 @@ func initCommandAt(path, workspace string, args []string, stdout, stderr io.Writ
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "kfuse: init takes no positional arguments")
 		return 2
+	}
+	if *listPresets {
+		for _, name := range preset.List() {
+			fmt.Fprintln(stdout, name)
+		}
+		return 0
+	}
+	if *presetName != "" {
+		if *shell != "" {
+			fmt.Fprintln(stderr, "kfuse: --preset cannot be combined with --shell")
+			return 2
+		}
+		localPath := filepath.Join(workspace, config.ProjectFileName)
+		created, err := writePresetConfig(localPath, *presetName)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: %v\n", err)
+			return 1
+		}
+		if created {
+			fmt.Fprintf(stdout, "Created %s from preset %s\n", localPath, *presetName)
+		} else {
+			fmt.Fprintf(stdout, "Project config already exists at %s (left unchanged)\n", localPath)
+		}
+		fmt.Fprintln(stdout, "Values there override ~/.kfuse/config.yaml for commands run in this repo;")
+		fmt.Fprintln(stdout, "unset keys keep the global value and explicit CLI flags still win.")
+		return 0
 	}
 	if *local {
 		if *shell != "" {
@@ -398,6 +435,19 @@ guardrails: true
 downgrade_at: 0
 fallback_model: ""
 
+# Slack or Discord incoming webhook. Empty disables alerts. The URL is never
+# logged. Alert bodies contain only a project label, hostname, rule ID, and
+# USD spent/cap.
+webhook_url: ""
+
+# block hard-stops at the session cap. ask pauses an interactive
+# "kfuse -- <command>" session and offers a $5.00 extension.
+on_limit: block
+
+# night_mode raises a positive session budget to at least $50, sets
+# loop_threshold to 2, and forces guardrails on.
+night_mode: false
+
 # Upstream origins (defaults shown). Override for a proxy, a regional
 # endpoint, or a local gateway. They must be http(s) origins without a path.
 # anthropic_upstream: https://api.anthropic.com
@@ -433,6 +483,39 @@ fallback_model: ""
 	}
 	if err := f.Close(); err != nil {
 		return false, fmt.Errorf("close config %s: %w", path, err)
+	}
+	return true, nil
+}
+
+// writePresetConfig creates a project .kfuse.yaml from an embedded preset.
+// An existing file is left unchanged. Unknown presets return an error.
+func writePresetConfig(path, name string) (bool, error) {
+	body, err := preset.Read(name)
+	if err != nil {
+		return false, err
+	}
+	if info, err := os.Stat(path); err == nil {
+		if info.IsDir() {
+			return false, fmt.Errorf("local config path %s is a directory", path)
+		}
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("check local config %s: %w", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("create local config %s: %w", path, err)
+	}
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return false, fmt.Errorf("write local config %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return false, fmt.Errorf("close local config %s: %w", path, err)
 	}
 	return true, nil
 }

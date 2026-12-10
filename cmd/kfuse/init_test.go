@@ -290,3 +290,51 @@ func TestInitLocalCreatesProjectTemplateOnly(t *testing.T) {
 		t.Fatalf("--local --shell = %d, want 2", code)
 	}
 }
+
+func TestInitPresetWritesProjectFile(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	workspace := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := initCommandAt(configPath, workspace, []string{"--preset", "nextjs"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --preset = %d, stderr=%s", code, stderr.String())
+	}
+	body, err := os.ReadFile(filepath.Join(workspace, config.ProjectFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	for _, want := range []string{"budget: 5.00", ".env*", "rm -rf", "git push --force"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("preset file missing %q:\n%s", want, text)
+		}
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatal("preset init created a global config")
+	}
+	cfg, err := config.LoadFile(filepath.Join(workspace, config.ProjectFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BudgetUSD != 5 || !cfg.Guardrails {
+		t.Fatalf("parsed preset = %+v", cfg)
+	}
+}
+
+func TestInitListPresets(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := initCommandAt(filepath.Join(t.TempDir(), "config.yaml"), t.TempDir(), []string{"--list-presets"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("list = %d, stderr=%s", code, stderr.String())
+	}
+	for _, want := range []string{"nextjs", "python-ml", "strict-prod"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("missing %q:\n%s", want, stdout.String())
+		}
+	}
+}
+
+func TestInitRejectsUnknownPreset(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := initCommandAt(filepath.Join(t.TempDir(), "config.yaml"), t.TempDir(), []string{"--preset", "nope"}, &stdout, &stderr); code == 0 {
+		t.Fatal("unknown preset was accepted")
+	}
+}

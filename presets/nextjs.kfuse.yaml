@@ -1,0 +1,12 @@
+# Next.js project preset. Protects env files, Next config, and workflows.
+budget: 5.00
+mode: redact
+guardrails: true
+loop_threshold: 3
+deny_shell:
+  - rm -rf
+  - git push --force
+deny_paths:
+  - .env*
+  - next.config.*
+  - .github/workflows/

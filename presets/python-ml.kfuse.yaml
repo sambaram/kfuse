@@ -1,0 +1,10 @@
+# Python ML preset. Keeps datasets and weight files off the agent's write path.
+budget: 15.00
+mode: redact
+guardrails: true
+loop_threshold: 3
+deny_paths:
+  - data/
+  - checkpoints/
+  - "*.pt"
+  - "*.safetensors"

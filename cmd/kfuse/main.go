@@ -27,9 +27,10 @@ Usage:
   kfuse -- <command> [args...]        zero-config run; no init step needed
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
-  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
+  kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local] [--preset NAME] [--list-presets]
   kfuse topup <usd_amount>
   kfuse receipt [--share]
+  kfuse doctor
   kfuse status
   kfuse share
   kfuse watch
@@ -75,6 +76,9 @@ Optional config (~/.kfuse/config.yaml):
   auto_update_pricing: true        # background refresh after "kfuse login"; false=offline
   loop_threshold: 3                # identical payloads before a loop hard stop
   loop_window_sec: 60              # sliding window; 0 disables loop detection
+  webhook_url: ""                 # Slack or Discord incoming webhook; empty disables
+  on_limit: block                  # block, or ask for a $5 interactive top-up
+  night_mode: false                # floor budget at $50, loop_threshold 2, guardrails on
   guardrails: true                 # false lets completed tool calls through unchanged
   deny_shell:                      # empty uses built-in destructive verbs
     - rm -r
@@ -210,6 +214,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return topupCommand(args[1:], stdout, stderr)
 	case "receipt":
 		return receiptCommand(args[1:], stdout, stderr)
+	case "doctor":
+		return doctorCommand(args[1:], stdout, stderr)
 	case "status":
 		return statusCommand(args[1:], stdout, stderr)
 	case "share":
@@ -342,6 +348,8 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		Guardrails:         cfg.Guardrails,
 		DenyShell:          cfg.DenyShell,
 		DenyPaths:          cfg.DenyPaths,
+		WebhookURL:         cfg.WebhookURL,
+		OnLimit:            cfg.OnLimit,
 		Cloud:              loadCloudClient(stderr),
 	})
 
@@ -477,6 +485,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		Guardrails:         cfg.Guardrails,
 		DenyShell:          cfg.DenyShell,
 		DenyPaths:          cfg.DenyPaths,
+		WebhookURL:         cfg.WebhookURL,
 		Cloud:              loadCloudClient(stderr),
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
