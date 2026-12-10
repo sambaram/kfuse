@@ -14,6 +14,10 @@ func TestWatchEndpointsIncludeAllProvidersAndCustomRoutes(t *testing.T) {
 		"litellm": "http://127.0.0.1:4000",
 		"zeta":    "http://127.0.0.1:5000",
 	}
+	cfg.Upstreams = map[string]string{
+		"my-vllm": "http://127.0.0.1:8000",
+		"groq":    "https://api.groq.com",
+	}
 	endpoints := watchEndpoints(cfg)
 	want := []struct {
 		name string
@@ -23,8 +27,13 @@ func TestWatchEndpointsIncludeAllProvidersAndCustomRoutes(t *testing.T) {
 		{"openai", "http://127.0.0.1:9999/openai"},
 		{"gemini", "http://127.0.0.1:9999/gemini"},
 		{"openrouter", "http://127.0.0.1:9999/openrouter"},
+		{"grok", "http://127.0.0.1:9999/grok"},
+		{"deepseek", "http://127.0.0.1:9999/deepseek"},
+		{"upstream", "http://127.0.0.1:9999/upstream/<host>"},
 		{"custom/litellm", "http://127.0.0.1:9999/custom/litellm"},
 		{"custom/zeta", "http://127.0.0.1:9999/custom/zeta"},
+		{"groq", "http://127.0.0.1:9999/groq"},
+		{"my-vllm", "http://127.0.0.1:9999/my-vllm"},
 	}
 	if len(endpoints) != len(want) {
 		t.Fatalf("endpoints = %+v", endpoints)

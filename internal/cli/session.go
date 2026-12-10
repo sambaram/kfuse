@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -36,11 +37,18 @@ type sessionConfig struct {
 	GeminiUpstream     string
 	OpenRouterUpstream string
 	GrokUpstream       string
+	DeepSeekUpstream   string
 	CustomUpstreams    map[string]string
-	Allowlist          []string
-	DowngradeAt        float64
-	FallbackModel      string
-	RulesDir           string
+	// Upstreams maps OpenAI-compatible aliases to origins served at /<alias>.
+	Upstreams     map[string]string
+	Allowlist     []string
+	DowngradeAt   float64
+	FallbackModel string
+	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
+	// USD/MTok rate used for models missing from every pricing source.
+	FallbackInputPer1M  float64
+	FallbackOutputPer1M float64
+	RulesDir            string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// PricingCachePath defaults to ~/.kfuse/pricing.json. PricingURL and
@@ -227,6 +235,16 @@ func newSession(cfg sessionConfig) (*session, error) {
 		sess.closeLocalLogs()
 		return nil, err
 	}
+	// An explicit fallback rate replaces the built-in conservative floor for
+	// models that no pricing source knows, which is what self-hosted
+	// OpenAI-compatible models usually need.
+	if err := tracker.SetFallbackPricing(budget.ModelPrice{
+		Input:  cfg.FallbackInputPer1M,
+		Output: cfg.FallbackOutputPer1M,
+	}); err != nil {
+		sess.closeLocalLogs()
+		return nil, err
+	}
 	sess.configurePricing(cfg)
 	sess.loop = guard.New(guard.Config{
 		Threshold: cfg.LoopThreshold,
@@ -293,7 +311,9 @@ func newSession(cfg sessionConfig) (*session, error) {
 		GeminiTarget:     cfg.GeminiUpstream,
 		OpenRouterTarget: cfg.OpenRouterUpstream,
 		GrokTarget:       cfg.GrokUpstream,
+		DeepSeekTarget:   cfg.DeepSeekUpstream,
 		CustomUpstreams:  cfg.CustomUpstreams,
+		Upstreams:        cfg.Upstreams,
 		Tracker:          tracker,
 		Scanner:          secretScanner,
 		Loop:             sess.loop,
@@ -423,17 +443,31 @@ func (s *session) configurePricing(cfg sessionConfig) {
 }
 
 // applyPricingCatalog converts the serialized provider names into the budget
-// package's types. Config model_pricing remains a separate, higher-precedence
-// override map in the tracker.
+// package's types. Catalog blocks that map onto the same budget provider (for
+// example "deepseek" onto the OpenAI-compatible family) merge instead of
+// overwriting each other, and the first entry for a model ID wins so a rebuild
+// never flips a rate based on map order. Config model_pricing remains a
+// separate, higher-precedence override map in the tracker.
 func (s *session) applyPricingCatalog(catalog pricing.Catalog) error {
 	prices := make(map[budget.Provider]map[string]budget.ModelPrice, len(catalog.Providers))
-	for rawProvider, models := range catalog.Providers {
+	names := make([]string, 0, len(catalog.Providers))
+	for rawProvider := range catalog.Providers {
+		names = append(names, rawProvider)
+	}
+	sort.Strings(names)
+	for _, rawProvider := range names {
 		provider, ok := budgetProvider(rawProvider)
 		if !ok {
 			continue
 		}
-		converted := make(map[string]budget.ModelPrice, len(models))
-		for model, rate := range models {
+		converted := prices[provider]
+		if converted == nil {
+			converted = make(map[string]budget.ModelPrice, len(catalog.Providers[rawProvider]))
+		}
+		for model, rate := range catalog.Providers[rawProvider] {
+			if _, exists := converted[model]; exists {
+				continue
+			}
 			converted[model] = budget.ModelPrice{
 				Input:      rate.Input,
 				Output:     rate.Output,
@@ -464,6 +498,10 @@ func budgetProvider(raw string) (budget.Provider, bool) {
 	case "anthropic":
 		return budget.ProviderAnthropic, true
 	case "openai":
+		return budget.ProviderOpenAI, true
+	case "deepseek":
+		// DeepSeek's published card is billed through the OpenAI-compatible
+		// route family, so its catalog entries join that price table.
 		return budget.ProviderOpenAI, true
 	case "gemini":
 		return budget.ProviderGemini, true

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -16,17 +17,30 @@ const (
 	GeminiPrefix     = "/gemini"
 	OpenRouterPrefix = "/openrouter"
 	GrokPrefix       = "/grok"
+	DeepSeekPrefix   = "/deepseek"
 	CustomPrefix     = "/custom"
+	// UpstreamPrefix matches a dynamic OpenAI-compatible target encoded in the
+	// path: /upstream/{host}/{path...}. The host is validated before any
+	// connection is attempted.
+	UpstreamPrefix = "/upstream"
 )
+
+// ErrRouteNotFound reports that no local route matches the request path.
+var ErrRouteNotFound = errors.New("unknown kfuse route")
 
 // Route maps a local prefix to one upstream API family.
 type Route struct {
 	Provider budget.Provider
 	Prefix   string
 	// Name is a stable, human-readable identifier used in banners and audit
-	// events. Custom routes are named "custom/<name>".
+	// events. Custom routes are named "custom/<name>", configured aliases use
+	// their own name, and dynamic targets are named "upstream/<host>".
 	Name   string
 	Target *url.URL
+	// Dynamic marks a /upstream/{host} route whose origin comes from the
+	// request path. Dynamic routes are never registered up front, so their
+	// ReverseProxy is built on first use.
+	Dynamic bool
 }
 
 // RouterConfig describes every local route and its upstream origin. Empty
@@ -37,8 +51,13 @@ type RouterConfig struct {
 	GeminiTarget     string
 	OpenRouterTarget string
 	GrokTarget       string
-	// CustomUpstreams maps a route name to an http(s) origin.
+	DeepSeekTarget   string
+	// CustomUpstreams maps a route name to an http(s) origin under
+	// /custom/<name>.
 	CustomUpstreams map[string]string
+	// Upstreams maps a route alias to an http(s) origin served at /<alias>.
+	// Every alias is treated as an OpenAI-compatible upstream.
+	Upstreams map[string]string
 }
 
 // Router resolves local request paths to provider routes.
@@ -73,6 +92,9 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 	if cfg.GrokTarget == "" {
 		cfg.GrokTarget = config.DefaultGrok
 	}
+	if cfg.DeepSeekTarget == "" {
+		cfg.DeepSeekTarget = config.DefaultDeepSeek
+	}
 
 	anthropicURL, err := parseTarget("anthropic", cfg.AnthropicTarget)
 	if err != nil {
@@ -94,6 +116,10 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 	if err != nil {
 		return nil, err
 	}
+	deepSeekURL, err := parseTarget("deepseek", cfg.DeepSeekTarget)
+	if err != nil {
+		return nil, err
+	}
 
 	routes := []Route{
 		{Provider: budget.ProviderAnthropic, Prefix: AnthropicPrefix, Name: "anthropic", Target: anthropicURL},
@@ -101,6 +127,10 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 		{Provider: budget.ProviderGemini, Prefix: GeminiPrefix, Name: "gemini", Target: geminiURL},
 		{Provider: budget.ProviderOpenRouter, Prefix: OpenRouterPrefix, Name: "openrouter", Target: openRouterURL},
 		{Provider: budget.ProviderGrok, Prefix: GrokPrefix, Name: "grok", Target: grokURL},
+		// DeepSeek speaks the OpenAI Chat Completions dialect, so it reuses
+		// the OpenAI route semantics (usage parsing, stream_options, tool
+		// firewall) while keeping its own local prefix and price table.
+		{Provider: budget.ProviderOpenAI, Prefix: DeepSeekPrefix, Name: "deepseek", Target: deepSeekURL},
 	}
 
 	names := make([]string, 0, len(cfg.CustomUpstreams))
@@ -121,6 +151,27 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 		})
 	}
 
+	aliases := make([]string, 0, len(cfg.Upstreams))
+	for name := range cfg.Upstreams {
+		aliases = append(aliases, name)
+	}
+	sort.Strings(aliases)
+	for _, name := range aliases {
+		if config.IsReservedRouteName(name) {
+			return nil, fmt.Errorf("upstream alias %q is reserved for a built-in route", name)
+		}
+		target, err := parseTarget("upstream "+name, cfg.Upstreams[name])
+		if err != nil {
+			return nil, err
+		}
+		routes = append(routes, Route{
+			Provider: budget.ProviderOpenAI,
+			Prefix:   "/" + name,
+			Name:     name,
+			Target:   target,
+		})
+	}
+
 	return &Router{routes: routes}, nil
 }
 
@@ -134,8 +185,13 @@ func (r *Router) Routes() []Route {
 // Match strips a local route prefix and returns the remaining upstream path.
 // OpenAI and OpenRouter clients disagree about whether the base URL includes
 // /v1, so both versioned and unversioned forms are accepted. OpenRouter paths
-// are rooted at its /api prefix.
-func (r *Router) Match(path string) (Route, string, bool) {
+// are rooted at its /api prefix. A /upstream/{host}/... path resolves to a
+// dynamic OpenAI-compatible route after its host is validated.
+//
+// It returns ErrRouteNotFound when no route matches and ErrUpstreamInvalid or
+// ErrUpstreamBlocked when a dynamic target is malformed or points at a
+// private, link-local, or otherwise non-public address.
+func (r *Router) Match(path string) (Route, string, error) {
 	for _, route := range r.routes {
 		suffix, ok := stripPrefix(path, route.Prefix)
 		if !ok {
@@ -145,9 +201,12 @@ func (r *Router) Match(path string) (Route, string, bool) {
 		if suffix == "" {
 			suffix = "/"
 		}
-		return route, suffix, true
+		return route, suffix, nil
 	}
-	return Route{}, "", false
+	if _, ok := stripPrefix(path, UpstreamPrefix); ok {
+		return matchDynamicUpstream(path)
+	}
+	return Route{}, "", ErrRouteNotFound
 }
 
 // UpstreamPath maps a local suffix to the target path for this route.

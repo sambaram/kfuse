@@ -142,6 +142,11 @@ type Tracker struct {
 	cachedProviderMax  map[Provider]ModelPrice
 	cachedGlobalMax    ModelPrice
 	hasCachedGlobalMax bool
+	// fallbackOverride replaces every built-in and catalog fallback rate for
+	// unknown models. It is set from fallback_input_per_1m /
+	// fallback_output_per_1m so a self-hosted OpenAI-compatible model can be
+	// priced without editing model_pricing for every ID.
+	fallbackOverride *ModelPrice
 
 	// warn receives a one-time notice when an unknown model is priced with a
 	// conservative fallback. nil disables the notice.
@@ -250,6 +255,32 @@ func (t *Tracker) SetPricingOverrides(overrides map[string]ModelPrice) error {
 	return nil
 }
 
+// SetFallbackPricing installs the USD/MTok rate used when a model is absent
+// from every pricing source. A zero price clears the override and restores the
+// built-in per-provider conservative fallback. An override replaces catalog
+// fallbacks for unknown models only; exact matches always win.
+func (t *Tracker) SetFallbackPricing(price ModelPrice) error {
+	if err := validateModelPrice(price); err != nil {
+		return fmt.Errorf("fallback pricing: %w", err)
+	}
+	if price.Input == 0 && price.Output == 0 && price.CacheRead == 0 && price.CacheWrite == 0 {
+		t.mu.Lock()
+		t.fallbackOverride = nil
+		t.mu.Unlock()
+		return nil
+	}
+	if price.Input <= 0 || price.Output <= 0 {
+		// Understating either side would let an unknown model slip under the
+		// session cap, which is the one thing the fallback must prevent.
+		return fmt.Errorf("fallback pricing: input and output rates must both be positive")
+	}
+	override := price
+	t.mu.Lock()
+	t.fallbackOverride = &override
+	t.mu.Unlock()
+	return nil
+}
+
 func validateModelPrice(price ModelPrice) error {
 	for _, value := range []float64{price.Input, price.Output, price.CacheRead, price.CacheWrite} {
 		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
@@ -336,6 +367,7 @@ func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
 	providerMax := t.cachedProviderMax
 	globalMax := t.cachedGlobalMax
 	haveGlobal := t.hasCachedGlobalMax
+	override := t.fallbackOverride
 	t.mu.Unlock()
 
 	if price, ok := lookupPricing(custom, normalized, raw); ok {
@@ -351,31 +383,39 @@ func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
 	if exact {
 		return builtin, true
 	}
+	// A locally configured fallback is an explicit operator decision, so it
+	// wins over catalog fallbacks while exact matches above still win over it.
+	if override != nil {
+		t.warnUnknownModel(model, *override)
+		return *override, false
+	}
 	// Unknown model: use a conservative fallback so a newly released model can
 	// never be priced at $0 and silently bypass the budget. An explicit catalog
 	// fallback wins; otherwise use the highest rate the catalog offers for the
 	// provider (or, for an unknown provider, across the whole catalog), never
 	// lower than the embedded conservative floor.
 	if price, ok := cachedFallback[provider]; ok {
-		t.warnUnknownModel(model)
+		t.warnUnknownModel(model, price)
 		return price, false
 	}
 	if price, ok := providerMax[provider]; ok {
-		t.warnUnknownModel(model)
-		return componentWiseMax(price, builtin), false
+		fallback := componentWiseMax(price, builtin)
+		t.warnUnknownModel(model, fallback)
+		return fallback, false
 	}
 	if _, standard := fallbackPrices[provider]; !standard && haveGlobal {
-		t.warnUnknownModel(model)
-		return componentWiseMax(globalMax, builtin), false
+		fallback := componentWiseMax(globalMax, builtin)
+		t.warnUnknownModel(model, fallback)
+		return fallback, false
 	}
-	t.warnUnknownModel(model)
+	t.warnUnknownModel(model, builtin)
 	return builtin, false
 }
 
 // warnUnknownModel emits one sanitized notice per model per process when an
 // unknown model is priced with a conservative fallback. It never contains a
 // secret and never blocks the caller.
-func (t *Tracker) warnUnknownModel(model string) {
+func (t *Tracker) warnUnknownModel(model string, price ModelPrice) {
 	name := strings.TrimSpace(model)
 	if name == "" {
 		return
@@ -395,7 +435,8 @@ func (t *Tracker) warnUnknownModel(model string) {
 	}
 	t.warnedModels[name] = struct{}{}
 	t.mu.Unlock()
-	fmt.Fprintf(w, "[KFUSE] Unknown model '%s', using conservative fallback pricing.\n", name)
+	fmt.Fprintf(w, "[KFUSE] Unknown model '%s', using conservative fallback pricing (input $%g, output $%g per 1M tokens).\n",
+		name, price.Input, price.Output)
 }
 
 // componentWiseMax returns the higher of each rate field. It never understates a
@@ -1469,6 +1510,12 @@ type usageFields struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
 
+	// DeepSeek reports prompt cache hits and misses directly instead of the
+	// OpenAI prompt_tokens_details object. prompt_cache_hit_tokens is a subset
+	// of prompt_tokens, exactly like cached_tokens.
+	PromptCacheHitTokens  int64 `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens int64 `json:"prompt_cache_miss_tokens"`
+
 	// Google Gemini usageMetadata.
 	PromptTokenCount        int64 `json:"promptTokenCount"`
 	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
@@ -1556,10 +1603,16 @@ func normalizeOpenAIUsage(u *usageFields) (Usage, bool) {
 	if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens > cached {
 		cached = u.InputTokensDetails.CachedTokens
 	}
+	if cached == 0 && u.PromptCacheHitTokens > 0 {
+		cached = u.PromptCacheHitTokens
+	}
 
 	prompt := u.PromptTokens
 	if prompt == 0 && u.InputTokens != 0 {
 		prompt = u.InputTokens
+	}
+	if prompt == 0 && (u.PromptCacheHitTokens > 0 || u.PromptCacheMissTokens > 0) {
+		prompt = u.PromptCacheHitTokens + u.PromptCacheMissTokens
 	}
 	output := u.CompletionTokens
 	if output == 0 && u.OutputTokens != 0 {

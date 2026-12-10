@@ -17,6 +17,26 @@ Authentication headers are deliberately not scanned: the upstream needs
 route, the `?key=` query value is treated as authentication and excluded;
 every other query value and JSON string remains in scope.
 
+## Upstream targeting
+
+The built-in, alias, and custom routes use origins from configuration. The one
+route that derives its origin from the request is `/upstream/{host}`:
+
+- the host segment must be a DNS name, an IPv4 literal, or `localhost`, with an
+  optional numeric port;
+- `localhost` and `127.0.0.1` use plain HTTP; every other host uses HTTPS;
+- loopback addresses other than `127.0.0.1`, private, link-local, multicast,
+  carrier-grade NAT, documentation, and reserved ranges are refused with HTTP
+  403 before any connection is attempted;
+- internal-only DNS suffixes (`.localhost`, `.local`, `.internal`,
+  `.home.arpa`) are refused; use an `upstreams` alias for those;
+- every resolved dial target is re-validated, so a public DNS name cannot reach
+  a private address, and proxy environment variables are ignored for dynamic
+  targets.
+
+Configured `upstreams` aliases are operator-controlled and may point at a
+private address on purpose.
+
 ## Fail-closed behavior
 
 - Malformed or uninspectable compressed request bodies receive HTTP 415.

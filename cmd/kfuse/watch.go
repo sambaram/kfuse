@@ -86,8 +86,11 @@ func watchEndpoints(cfg config.Config) []cli.WatchEndpoint {
 		{Name: "openai", URL: base + proxy.OpenAIPrefix},
 		{Name: "gemini", URL: base + proxy.GeminiPrefix},
 		{Name: "openrouter", URL: base + proxy.OpenRouterPrefix},
+		{Name: "grok", URL: base + proxy.GrokPrefix},
+		{Name: "deepseek", URL: base + proxy.DeepSeekPrefix},
+		{Name: "upstream", URL: base + proxy.UpstreamPrefix + "/<host>"},
 	}
-	names := make([]string, 0, len(cfg.CustomUpstreams))
+	names := make([]string, 0, len(cfg.CustomUpstreams)+len(cfg.Upstreams))
 	for name := range cfg.CustomUpstreams {
 		names = append(names, name)
 	}
@@ -96,6 +99,17 @@ func watchEndpoints(cfg config.Config) []cli.WatchEndpoint {
 		endpoints = append(endpoints, cli.WatchEndpoint{
 			Name: "custom/" + name,
 			URL:  base + proxy.CustomPrefix + "/" + name,
+		})
+	}
+	aliases := make([]string, 0, len(cfg.Upstreams))
+	for name := range cfg.Upstreams {
+		aliases = append(aliases, name)
+	}
+	sort.Strings(aliases)
+	for _, name := range aliases {
+		endpoints = append(endpoints, cli.WatchEndpoint{
+			Name: name,
+			URL:  base + "/" + name,
 		})
 	}
 	return endpoints

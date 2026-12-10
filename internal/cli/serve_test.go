@@ -67,6 +67,8 @@ func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
 		Stderr:            &stderr,
 		AnthropicUpstream: upstream.URL,
 		OpenAIUpstream:    upstream.URL,
+		DeepSeekUpstream:  upstream.URL,
+		Upstreams:         map[string]string{"my-vllm": upstream.URL},
 		LogPath:           logPath,
 		StatePath:         statePath,
 		AuditPath:         auditPath,
@@ -127,6 +129,15 @@ func TestServeProxiesOnLoopbackAndStops(t *testing.T) {
 	}
 	if !strings.Contains(out, "http://"+addr.String()+"/openrouter") {
 		t.Fatalf("banner missing OpenRouter endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr.String()+"/deepseek") {
+		t.Fatalf("banner missing DeepSeek endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "http://"+addr.String()+"/upstream/") {
+		t.Fatalf("banner missing dynamic upstream endpoint:\n%s", out)
+	}
+	if !strings.Contains(out, "Alias       : http://"+addr.String()+"/my-vllm") {
+		t.Fatalf("banner missing configured alias:\n%s", out)
 	}
 	if !strings.Contains(out, "budget      : $10.00") {
 		t.Fatalf("banner missing budget:\n%s", out)

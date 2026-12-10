@@ -101,6 +101,10 @@ guardrails: true               # no policy rewriting when false
 webhook_url: ""                # Slack or Discord webhook; empty disables
 on_limit: block                # block, or ask for a $5 interactive top-up
 night_mode: false              # floor budget at $50, loop_threshold 2, guardrails on
+upstreams:                     # /<alias>/... OpenAI-compatible routes
+  my-vllm: http://127.0.0.1:8000
+fallback_input_per_1m: 1.00    # unknown-model rate; set with output
+fallback_output_per_1m: 3.00
 deny_shell:
   - docker rm
 deny_paths:
@@ -125,7 +129,8 @@ flag still wins.
 
 `kfuse doctor` checks that config files parse, whether port 8787 is free, and
 prints `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` with copy-paste setup for
-Claude Code, Cursor, and Cline.
+Claude Code, Cursor, and Cline. It also lists every local route, including
+`/deepseek`, `/upstream/{host}`, and configured aliases.
 
 ```bash
 kfuse doctor
@@ -158,7 +163,54 @@ kfuse serve --port 8787
 
 Point an Anthropic-compatible client at `http://127.0.0.1:8787/anthropic` or an
 OpenAI-compatible client at `http://127.0.0.1:8787/openai/v1`. Cline, Cursor,
-Gemini, OpenRouter, Grok, and custom upstream routes are also supported.
+Gemini, DeepSeek, OpenRouter, Grok, and custom upstream routes are also
+supported.
+
+## Any OpenAI-Compatible Provider
+
+`kfuse serve` runs any OpenAI-compatible API through the same budget, retry-loop,
+secret-scanning, and tool-call pipeline. No plugin or extra binary is required.
+
+```bash
+# DeepSeek has a built-in route
+export OPENAI_BASE_URL=http://127.0.0.1:8787/deepseek/v1
+
+# Any other host: /upstream/{host}/{path...}
+# localhost and 127.0.0.1 use http://, every other host uses https://
+export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/api.groq.com/v1
+export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/api.together.xyz/v1
+export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/localhost:11434/v1   # Ollama
+export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/127.0.0.1:8000/v1    # vLLM
+```
+
+`Authorization` headers, query strings, and the response stream are forwarded
+unchanged, and every request is still scanned, loop-checked, and priced.
+
+Dynamic targets are limited to public hosts plus `localhost` and `127.0.0.1`.
+Private, link-local, multicast, reserved, and cloud-metadata addresses are
+rejected with HTTP 403 before any connection is attempted, and resolved IPs are
+re-checked at dial time.
+
+Prefer a stable alias? Register it once in `.kfuse.yaml` or
+`~/.kfuse/config.yaml`:
+
+```yaml
+upstreams:
+  my-vllm: http://127.0.0.1:8000
+  groq: https://api.groq.com
+```
+
+Then use `http://127.0.0.1:8787/my-vllm/v1` and
+`http://127.0.0.1:8787/groq/v1`. An alias may not shadow a built-in route.
+
+Unknown model IDs are never billed at `$0.00`: kfuse applies a conservative
+fallback rate and logs one warning per model. Self-hosted models can declare
+their own rate:
+
+```yaml
+fallback_input_per_1m: 1.00
+fallback_output_per_1m: 3.00
+```
 
 ## Teams & Enterprise
 

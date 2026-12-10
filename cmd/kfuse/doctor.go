@@ -8,9 +8,11 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/sambaram/kfuse/internal/config"
+	"github.com/sambaram/kfuse/internal/proxy"
 )
 
 const doctorUsage = `Usage:
@@ -18,7 +20,8 @@ const doctorUsage = `Usage:
 
 Checks that the global and project configs parse, whether port 8787 can be
 bound, and prints the current ANTHROPIC_BASE_URL and OPENAI_BASE_URL values
-with copy-paste setup for Claude Code, Cursor, and Cline.
+with copy-paste setup for Claude Code, Cursor, and Cline. It also lists every
+local route, including /deepseek, /upstream/{host}, and configured upstreams.
 `
 
 func doctorCommand(args []string, stdout, stderr io.Writer) int {
@@ -87,9 +90,12 @@ func diagnose(stdout io.Writer, getenv func(string) string, listen func(int) err
 			fmt.Fprintln(stdout, "config: ok project")
 		}
 	}
-	if _, loadErr := config.Load(); loadErr != nil {
+	merged, loadErr := config.Load()
+	if loadErr != nil {
 		fmt.Fprintf(stdout, "config: FAIL merged config: %v\n", loadErr)
 		ok = false
+		// Fall back to defaults so the route summary is still printable.
+		merged = config.Default()
 	}
 
 	port := config.DefaultPort
@@ -105,6 +111,8 @@ func diagnose(stdout io.Writer, getenv func(string) string, listen func(int) err
 	fmt.Fprintf(stdout, "ANTHROPIC_BASE_URL: %s\n", displayEnv(getenv("ANTHROPIC_BASE_URL")))
 	fmt.Fprintf(stdout, "OPENAI_BASE_URL: %s\n", displayEnv(getenv("OPENAI_BASE_URL")))
 	fmt.Fprintln(stdout)
+	printRouteSummary(stdout, port, merged)
+	fmt.Fprintln(stdout)
 	printSetupSnippets(stdout, port, runtime.GOOS)
 	if ok {
 		return 0
@@ -118,4 +126,37 @@ func displayEnv(value string) string {
 		return "(unset)"
 	}
 	return value
+}
+
+// printRouteSummary lists the local endpoints `kfuse serve` exposes, including
+// the /deepseek and /upstream/{host} routes and every configured alias. It
+// prints only origins, never credentials.
+func printRouteSummary(w io.Writer, port int, cfg config.Config) {
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	fmt.Fprintln(w, "Routes (kfuse serve):")
+	fmt.Fprintf(w, "  anthropic   %s%s\n", base, proxy.AnthropicPrefix)
+	fmt.Fprintf(w, "  openai      %s%s/v1\n", base, proxy.OpenAIPrefix)
+	fmt.Fprintf(w, "  gemini      %s%s\n", base, proxy.GeminiPrefix)
+	fmt.Fprintf(w, "  openrouter  %s%s\n", base, proxy.OpenRouterPrefix)
+	fmt.Fprintf(w, "  grok        %s%s/v1\n", base, proxy.GrokPrefix)
+	fmt.Fprintf(w, "  deepseek    %s%s/v1  (OpenAI-compatible)\n", base, proxy.DeepSeekPrefix)
+	fmt.Fprintf(w, "  upstream    %s%s/<host>/v1  (e.g. %s%s/api.groq.com/v1)\n",
+		base, proxy.UpstreamPrefix, base, proxy.UpstreamPrefix)
+
+	names := make([]string, 0, len(cfg.CustomUpstreams))
+	for name := range cfg.CustomUpstreams {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fmt.Fprintf(w, "  %-11s %s%s/%s\n", "custom/"+name, base, proxy.CustomPrefix, name)
+	}
+	aliases := make([]string, 0, len(cfg.Upstreams))
+	for name := range cfg.Upstreams {
+		aliases = append(aliases, name)
+	}
+	sort.Strings(aliases)
+	for _, name := range aliases {
+		fmt.Fprintf(w, "  %-11s %s/%s\n", name, base, name)
+	}
 }

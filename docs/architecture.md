@@ -91,7 +91,8 @@ link into the client.
 
 ## Request pipeline
 
-1. Match one of the fixed provider routes.
+1. Match one of the fixed provider routes, a configured `upstreams` alias, or a
+   validated dynamic `/upstream/{host}` target.
 2. Check local session/daily admission.
 3. Inspect JSON and gzip request bodies with bounded memory.
 4. Run loop detection before egress.

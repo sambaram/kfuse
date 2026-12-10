@@ -45,12 +45,19 @@ type Options struct {
 	GeminiUpstream     string
 	OpenRouterUpstream string
 	GrokUpstream       string
+	DeepSeekUpstream   string
 	CustomUpstreams    map[string]string
+	// Upstreams maps OpenAI-compatible aliases to origins served at /<alias>.
+	Upstreams map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
 	// DowngradeAt and FallbackModel enable automatic model downgrading.
 	DowngradeAt   float64
 	FallbackModel string
+	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
+	// USD/MTok rate used for models missing from every pricing source.
+	FallbackInputPer1M  float64
+	FallbackOutputPer1M float64
 	// RulesDir overrides ~/.kfuse/rules for tests or embedders.
 	RulesDir string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
@@ -189,10 +196,14 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		GeminiUpstream:       opts.GeminiUpstream,
 		OpenRouterUpstream:   opts.OpenRouterUpstream,
 		GrokUpstream:         opts.GrokUpstream,
+		DeepSeekUpstream:     opts.DeepSeekUpstream,
 		CustomUpstreams:      opts.CustomUpstreams,
+		Upstreams:            opts.Upstreams,
 		Allowlist:            opts.Allowlist,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
+		FallbackInputPer1M:   opts.FallbackInputPer1M,
+		FallbackOutputPer1M:  opts.FallbackOutputPer1M,
 		RulesDir:             opts.RulesDir,
 		ModelPricing:         opts.ModelPricing,
 		PricingCachePath:     opts.PricingCachePath,

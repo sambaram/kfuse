@@ -35,6 +35,7 @@ const (
 	DefaultGemini         = "https://generativelanguage.googleapis.com"
 	DefaultOpenRouter     = "https://openrouter.ai"
 	DefaultGrok           = "https://api.x.ai"
+	DefaultDeepSeek       = "https://api.deepseek.com"
 	// DefaultLoopThreshold is the number of identical outbound request
 	// fingerprints that trips the semantic loop breaker. Zero disables it.
 	DefaultLoopThreshold = 3
@@ -79,6 +80,7 @@ type Config struct {
 	GeminiUpstream     string
 	OpenRouterUpstream string
 	GrokUpstream       string
+	DeepSeekUpstream   string
 	// LoopThreshold is the number of identical request fingerprints inside
 	// LoopWindowSec that trips the loop breaker. Zero disables detection.
 	LoopThreshold int
@@ -92,6 +94,17 @@ type Config struct {
 	// CustomUpstreams maps a route name to an http(s) origin. The local route
 	// is /custom/<name>/....
 	CustomUpstreams map[string]string
+	// Upstreams maps a route alias to an http(s) origin for an
+	// OpenAI-compatible gateway (vLLM, Ollama, LM Studio, LiteLLM, Groq,
+	// Together, Mistral, or any other compatible host). The local route is
+	// /<alias>/..., so a client base URL stays stable. An alias may not
+	// shadow a built-in route prefix; use custom_upstreams for those.
+	Upstreams map[string]string
+	// FallbackInputPer1M and FallbackOutputPer1M replace the conservative
+	// USD/MTok rate used when a model is absent from every pricing source.
+	// Zero keeps the built-in per-provider fallback.
+	FallbackInputPer1M  float64
+	FallbackOutputPer1M float64
 	// Allowlist holds user-supplied substrings or "re:" regular expressions
 	// that suppress false-positive credential matches. The scanner always
 	// applies its built-in documentation-example allowlist in addition.
@@ -147,6 +160,7 @@ func Default() Config {
 		GeminiUpstream:     DefaultGemini,
 		OpenRouterUpstream: DefaultOpenRouter,
 		GrokUpstream:       DefaultGrok,
+		DeepSeekUpstream:   DefaultDeepSeek,
 		LoopThreshold:      DefaultLoopThreshold,
 		LoopWindowSec:      DefaultLoopWindowSec,
 		LoopMode:           "smart",
@@ -348,6 +362,7 @@ func LoadFile(path string) (Config, error) {
 func LoadFileOnto(path string, base Config) (Config, error) {
 	cfg := base
 	cfg.CustomUpstreams = maps.Clone(base.CustomUpstreams)
+	cfg.Upstreams = maps.Clone(base.Upstreams)
 	cfg.ModelPricing = maps.Clone(base.ModelPricing)
 	cfg.Allowlist = slices.Clone(base.Allowlist)
 	cfg.DenyShell = slices.Clone(base.DenyShell)
@@ -365,7 +380,7 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 	sc := bufio.NewScanner(f)
 	lineNo := 0
 	listName := ""
-	inCustomUpstreams := false
+	mapBlock := ""
 	inModelPricing := false
 	pricingModel := ""
 	pricingModelIndent := 0
@@ -373,7 +388,8 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 	pricingRatesSeen := 0
 	pricingSeenRates := make(map[string]bool)
 	pricingModels := make(map[string]struct{})
-	seenCustomRoutes := make(map[string]struct{})
+	seenRoutes := make(map[string]struct{})
+	seenFallbackRates := make(map[string]struct{})
 
 	// finishPricingModel stores the model currently being parsed. The block
 	// itself stays open so another model can follow at the same indentation.
@@ -484,8 +500,9 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 		}
 
 		// Nested "name: origin" entries belong to the preceding
-		// custom_upstreams: block. A non-indented line ends the block.
-		if inCustomUpstreams && indent > 0 {
+		// custom_upstreams: or upstreams: block. A non-indented line ends the
+		// block.
+		if mapBlock != "" && indent > 0 {
 			name, target, ok := strings.Cut(line, ":")
 			if !ok {
 				return cfg, fmt.Errorf("%s:%d: expected <name>: <http-or-https-origin>", path, lineNo)
@@ -495,22 +512,35 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 			if err != nil {
 				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 			}
-			if err := validateCustomUpstream(name, target); err != nil {
+			targets := cfg.CustomUpstreams
+			validate := validateCustomUpstream
+			if mapBlock == "upstreams" {
+				targets = cfg.Upstreams
+				validate = validateUpstreamAlias
+			}
+			if err := validate(name, target); err != nil {
 				return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 			}
-			if cfg.CustomUpstreams == nil {
-				cfg.CustomUpstreams = make(map[string]string)
+			if targets == nil {
+				targets = make(map[string]string)
 			}
-			// Duplicates are rejected within one file only; a project file may
-			// intentionally override a route inherited from the global config.
-			if _, duplicate := seenCustomRoutes[name]; duplicate {
-				return cfg, fmt.Errorf("%s:%d: duplicate custom route %q", path, lineNo, name)
+			// Duplicates are rejected within one block of one file only; a
+			// project file may intentionally override a route inherited from
+			// the global config.
+			key := mapBlock + "/" + name
+			if _, duplicate := seenRoutes[key]; duplicate {
+				return cfg, fmt.Errorf("%s:%d: duplicate %s route %q", path, lineNo, strings.ReplaceAll(mapBlock, "_", " "), name)
 			}
-			seenCustomRoutes[name] = struct{}{}
-			cfg.CustomUpstreams[name] = target
+			seenRoutes[key] = struct{}{}
+			targets[name] = target
+			if mapBlock == "upstreams" {
+				cfg.Upstreams = targets
+			} else {
+				cfg.CustomUpstreams = targets
+			}
 			continue
 		}
-		inCustomUpstreams = false
+		mapBlock = ""
 
 		if strings.HasPrefix(line, "- ") || line == "-" {
 			item, err := unquote(stripComment(strings.TrimSpace(strings.TrimPrefix(line, "-"))))
@@ -603,6 +633,28 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: grok_upstream: %w", path, lineNo, err)
 			}
 			cfg.GrokUpstream = raw
+		case "deepseek_upstream", "deepseek_base_url":
+			if err := validateUpstream(raw); err != nil {
+				return cfg, fmt.Errorf("%s:%d: deepseek_upstream: %w", path, lineNo, err)
+			}
+			cfg.DeepSeekUpstream = raw
+		case "fallback_input_per_1m", "fallback_output_per_1m":
+			// The pair must move together: a single overridden rate would
+			// understate one side of an unknown model's cost.
+			rate := strings.TrimPrefix(strings.ToLower(key), "fallback_")
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				return cfg, fmt.Errorf("%s:%d: %s must be a positive USD per 1M token rate", path, lineNo, strings.ToLower(key))
+			}
+			if _, duplicate := seenFallbackRates[rate]; duplicate {
+				return cfg, fmt.Errorf("%s:%d: duplicate %s", path, lineNo, strings.ToLower(key))
+			}
+			seenFallbackRates[rate] = struct{}{}
+			if strings.HasPrefix(strings.ToLower(key), "fallback_input") {
+				cfg.FallbackInputPer1M = v
+			} else {
+				cfg.FallbackOutputPer1M = v
+			}
 		case "loop_threshold":
 			v, err := strconv.Atoi(raw)
 			if err != nil || v < 0 {
@@ -631,7 +683,12 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 			if raw != "" {
 				return cfg, fmt.Errorf("%s:%d: custom_upstreams must be an indented mapping block", path, lineNo)
 			}
-			inCustomUpstreams = true
+			mapBlock = "custom_upstreams"
+		case "upstreams":
+			if raw != "" {
+				return cfg, fmt.Errorf("%s:%d: upstreams must be an indented mapping block", path, lineNo)
+			}
+			mapBlock = "upstreams"
 		case "model_pricing":
 			if raw != "" {
 				return cfg, fmt.Errorf("%s:%d: model_pricing must be an indented mapping block", path, lineNo)
@@ -715,7 +772,34 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 	if err := closePricingBlock(); err != nil {
 		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
+	if _, in := seenFallbackRates["input_per_1m"]; in {
+		if _, out := seenFallbackRates["output_per_1m"]; !out {
+			return cfg, fmt.Errorf("%s: fallback_input_per_1m and fallback_output_per_1m must be set together", path)
+		}
+	}
+	if _, out := seenFallbackRates["output_per_1m"]; out {
+		if _, in := seenFallbackRates["input_per_1m"]; !in {
+			return cfg, fmt.Errorf("%s: fallback_input_per_1m and fallback_output_per_1m must be set together", path)
+		}
+	}
 	return cfg, nil
+}
+
+// ReservedRouteNames are the local prefixes owned by built-in routes. A custom
+// upstream alias may not shadow one of them.
+var ReservedRouteNames = []string{
+	"anthropic", "openai", "gemini", "openrouter", "grok", "deepseek", "custom", "upstream",
+}
+
+// IsReservedRouteName reports whether name belongs to a built-in route prefix.
+func IsReservedRouteName(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, reserved := range ReservedRouteNames {
+		if name == reserved {
+			return true
+		}
+	}
+	return false
 }
 
 func isPricingRate(key string) bool {
@@ -735,6 +819,21 @@ func validateCustomUpstream(name, target string) error {
 	}
 	if err := validateUpstream(target); err != nil {
 		return fmt.Errorf("custom route %q: %w", name, err)
+	}
+	return nil
+}
+
+// validateUpstreamAlias validates a top-level upstreams: entry. The alias
+// becomes a local route prefix, so it may not shadow a built-in route.
+func validateUpstreamAlias(name, target string) error {
+	if !customRouteNamePattern.MatchString(name) {
+		return fmt.Errorf("upstream alias must be 1-64 letters, digits, '-' or '_'")
+	}
+	if IsReservedRouteName(name) {
+		return fmt.Errorf("upstream alias %q is reserved for a built-in route", name)
+	}
+	if err := validateUpstream(target); err != nil {
+		return fmt.Errorf("upstream alias %q: %w", name, err)
 	}
 	return nil
 }

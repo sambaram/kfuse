@@ -43,6 +43,7 @@ func (b *lockedBuffer) String() string {
 
 type fixture struct {
 	front    *httptest.Server
+	upstream *httptest.Server
 	proxy    *Server
 	tracker  *budget.Tracker
 	warnings *lockedBuffer
@@ -86,7 +87,9 @@ func newTrackerFixtureWithConfig(t *testing.T, mode scanner.Mode, tracker *budge
 		GeminiTarget:     upstreamServer.URL,
 		OpenRouterTarget: upstreamServer.URL,
 		GrokTarget:       upstreamServer.URL,
+		DeepSeekTarget:   upstreamServer.URL,
 		CustomUpstreams:  map[string]string{"litellm": upstreamServer.URL},
+		Upstreams:        map[string]string{"my-vllm": upstreamServer.URL},
 		Tracker:          tracker,
 		Scanner:          scannerInstance,
 		Loop:             loop,
@@ -105,7 +108,7 @@ func newTrackerFixtureWithConfig(t *testing.T, mode scanner.Mode, tracker *budge
 		front.Close()
 		upstreamServer.Close()
 	})
-	return &fixture{front: front, proxy: server, tracker: tracker, warnings: warnings}
+	return &fixture{front: front, upstream: upstreamServer, proxy: server, tracker: tracker, warnings: warnings}
 }
 
 func newScannerFixture(t *testing.T, scannerInstance *scanner.Scanner, limit float64, upstream http.Handler, warning io.Writer) *fixture {
@@ -121,6 +124,7 @@ func newScannerFixture(t *testing.T, scannerInstance *scanner.Scanner, limit flo
 		GeminiTarget:     upstreamServer.URL,
 		OpenRouterTarget: upstreamServer.URL,
 		GrokTarget:       upstreamServer.URL,
+		DeepSeekTarget:   upstreamServer.URL,
 		Tracker:          tracker,
 		Scanner:          scannerInstance,
 		Stderr:           warning,
@@ -138,7 +142,7 @@ func newScannerFixture(t *testing.T, scannerInstance *scanner.Scanner, limit flo
 	if !ok {
 		warnings = &lockedBuffer{}
 	}
-	return &fixture{front: front, proxy: server, tracker: tracker, warnings: warnings}
+	return &fixture{front: front, upstream: upstreamServer, proxy: server, tracker: tracker, warnings: warnings}
 }
 
 func gzipPayload(t *testing.T, body []byte) []byte {

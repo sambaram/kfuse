@@ -32,7 +32,9 @@ type ServeOptions struct {
 	GeminiUpstream     string
 	OpenRouterUpstream string
 	GrokUpstream       string
+	DeepSeekUpstream   string
 	CustomUpstreams    map[string]string
+	Upstreams          map[string]string
 	Allowlist          []string
 	ExplicitUpstream   bool
 	Guardrails         bool
@@ -41,7 +43,11 @@ type ServeOptions struct {
 	WebhookURL         string
 	DowngradeAt        float64
 	FallbackModel      string
-	RulesDir           string
+	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
+	// USD/MTok rate used for models missing from every pricing source.
+	FallbackInputPer1M  float64
+	FallbackOutputPer1M float64
+	RulesDir            string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]budget.ModelPrice
 	// Pricing cache controls. Empty path/URL/client use production defaults.
@@ -148,7 +154,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		GeminiUpstream:       opts.GeminiUpstream,
 		OpenRouterUpstream:   opts.OpenRouterUpstream,
 		GrokUpstream:         opts.GrokUpstream,
+		DeepSeekUpstream:     opts.DeepSeekUpstream,
 		CustomUpstreams:      opts.CustomUpstreams,
+		Upstreams:            opts.Upstreams,
 		Allowlist:            opts.Allowlist,
 		Guardrails:           opts.Guardrails,
 		DenyShell:            opts.DenyShell,
@@ -156,6 +164,8 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		WebhookURL:           opts.WebhookURL,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
+		FallbackInputPer1M:   opts.FallbackInputPer1M,
+		FallbackOutputPer1M:  opts.FallbackOutputPer1M,
 		RulesDir:             opts.RulesDir,
 		ModelPricing:         opts.ModelPricing,
 		PricingCachePath:     opts.PricingCachePath,
@@ -243,6 +253,22 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	return summary, serveFailure
 }
 
+// builtinRouteNames lists the routes every session registers. Any other route
+// name (outside the custom/ namespace) is a configured upstreams: alias.
+var builtinRouteNames = map[string]struct{}{
+	"anthropic":  {},
+	"openai":     {},
+	"gemini":     {},
+	"openrouter": {},
+	"grok":       {},
+	"deepseek":   {},
+}
+
+func isBuiltinRouteName(name string) bool {
+	_, ok := builtinRouteNames[name]
+	return ok
+}
+
 func printServeBanner(sess *session, addr string, opts ServeOptions) {
 	base := "http://" + addr
 	fmt.Fprintln(sess.ui, "\n[KFUSE] ================= KFUSE SERVE ===================")
@@ -253,9 +279,16 @@ func printServeBanner(sess *session, addr string, opts ServeOptions) {
 	fmt.Fprintf(sess.ui, "[KFUSE] Gemini      : %s%s\n", base, proxy.GeminiPrefix)
 	fmt.Fprintf(sess.ui, "[KFUSE] OpenRouter  : %s%s\n", base, proxy.OpenRouterPrefix)
 	fmt.Fprintf(sess.ui, "[KFUSE] Grok        : %s%s\n", base, proxy.GrokPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] DeepSeek    : %s%s  (with /v1: %s%s/v1)\n",
+		base, proxy.DeepSeekPrefix, base, proxy.DeepSeekPrefix)
+	fmt.Fprintf(sess.ui, "[KFUSE] Upstream    : %s%s/<host>/<path>  (e.g. %s%s/api.groq.com/v1)\n",
+		base, proxy.UpstreamPrefix, base, proxy.UpstreamPrefix)
 	for _, route := range sess.handler.Routes() {
-		if strings.HasPrefix(route.Name, "custom/") {
+		switch {
+		case strings.HasPrefix(route.Name, "custom/"):
 			fmt.Fprintf(sess.ui, "[KFUSE] Custom      : %s%s -> %s\n", base, route.Prefix, route.Target)
+		case !isBuiltinRouteName(route.Name):
+			fmt.Fprintf(sess.ui, "[KFUSE] Alias       : %s%s -> %s\n", base, route.Prefix, route.Target)
 		}
 	}
 	if opts.DailyBudgetUSD > 0 {

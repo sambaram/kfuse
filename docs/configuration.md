@@ -36,6 +36,15 @@ loop_mode: smart         # smart (default), content-free, or exact
 # Optional automatic model downgrade; disabled by default
 downgrade_at: 0
 fallback_model: ""
+
+# OpenAI-compatible aliases: /<alias>/... -> origin
+# upstreams:
+#   my-vllm: http://127.0.0.1:8000
+#   groq: https://api.groq.com
+
+# Unknown-model fallback rates (USD per 1M tokens). Set both together.
+# fallback_input_per_1m: 1.00
+# fallback_output_per_1m: 3.00
 ```
 
 ## Project overrides
@@ -54,10 +63,10 @@ loop_mode: smart
 ```
 
 Only keys present in the file change; everything else keeps the global or
-built-in value. `custom_upstreams` and `model_pricing` merge per key (a local
-entry replaces the same-named global entry), and `allowlist` entries append to
-the global list. Invalid YAML or values fail startup with the file and line
-number.
+built-in value. `custom_upstreams`, `upstreams`, and `model_pricing` merge per
+key (a local entry replaces the same-named global entry), and `allowlist` entries
+append to the global list. Invalid YAML or values fail startup with the file and
+line number.
 
 `kfuse init --local` writes a commented template with mode `0600`. It skips the
 global config and workspace guard files, and never overwrites an existing
@@ -77,6 +86,12 @@ global config and workspace guard files, and never overwrites an existing
 The two upstream variables must be http(s) origins without a path, query,
 fragment, or user info. They take precedence over the config file and are
 overridden by an explicit `--budget`-style flag only where a flag exists.
+
+The proxy never replaces an authentication header the client sent. When none is
+present, `/anthropic` falls back to `ANTHROPIC_AUTH_TOKEN` or
+`ANTHROPIC_API_KEY`, the built-in `/deepseek` route falls back to
+`DEEPSEEK_API_KEY`, and every other OpenAI-compatible route falls back to
+`OPENAI_API_KEY`.
 
 ## Commands and flags
 
@@ -110,6 +125,9 @@ Use this for Cline, Cursor, Roo Code, or another local client:
 | Gemini | `http://127.0.0.1:8787/gemini` |
 | OpenRouter | `http://127.0.0.1:8787/openrouter` |
 | Grok | `http://127.0.0.1:8787/grok/v1` |
+| DeepSeek | `http://127.0.0.1:8787/deepseek/v1` |
+| Any OpenAI-compatible host | `http://127.0.0.1:8787/upstream/{host}/v1` |
+| Configured alias | `http://127.0.0.1:8787/{alias}/v1` |
 | Custom | `http://127.0.0.1:8787/custom/<name>/...` |
 
 ### Inspection commands
@@ -295,7 +313,66 @@ custom_upstreams:
 ```
 
 The route `http://127.0.0.1:8787/custom/litellm/...` forwards to the configured
-origin. kfuse never derives an upstream from arbitrary request paths.
+origin. Custom routes auto-detect Anthropic, OpenAI, Gemini, and OpenRouter
+usage shapes.
+
+## OpenAI-compatible upstreams
+
+Two mechanisms cover every OpenAI-compatible provider (DeepSeek, Groq, Together,
+Mistral, Ollama, vLLM, LM Studio, LiteLLM, and anything else that speaks the
+OpenAI Chat Completions dialect). Both use the OpenAI route semantics: the
+`stream_options.include_usage` injection, `text_delta` forwarding, the
+`tool_calls` firewall, secret scanning, loop detection, and USD accounting.
+
+### Dynamic `/upstream/{host}`
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/api.groq.com/v1
+export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/localhost:11434/v1
+```
+
+The first path segment after `/upstream/` is the target host, optionally with a
+port. `localhost` and `127.0.0.1` are reached over `http://`; every other host
+uses `https://`. The remaining path, the query string, and the original headers
+(including `Authorization`) are forwarded unchanged, and a known but unversioned
+endpoint such as `/chat/completions` is rewritten to `/v1/chat/completions`.
+
+Only public hosts plus the explicit loopback address are reachable. Private,
+link-local, multicast, carrier-grade NAT, documentation, and reserved ranges are
+refused with HTTP 403 before any connection is made, internal-only names
+(`.internal`, `.local`, `.home.arpa`, `.localhost`) are refused, and every
+resolved dial target is validated again so a DNS name cannot reach a private
+address. Proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`) do not apply
+to dynamic targets.
+
+### Configured aliases
+
+```yaml
+upstreams:
+  my-vllm: http://127.0.0.1:8000
+  groq: https://api.groq.com
+```
+
+Each alias becomes `http://127.0.0.1:8787/{alias}/...`, so a client base URL
+stays stable. Aliases must be http(s) origins without a path, and may not shadow
+a built-in route prefix (`anthropic`, `openai`, `gemini`, `openrouter`, `grok`,
+`deepseek`, `custom`, `upstream`). Unlike dynamic targets, aliases are explicit
+operator configuration and may point at a private address.
+
+### Unknown-model fallback pricing
+
+A model that appears in no pricing source is charged a conservative fallback
+rate, never `$0.00`, and kfuse logs one warning per model:
+
+```yaml
+fallback_input_per_1m: 1.00
+fallback_output_per_1m: 3.00
+```
+
+Both keys must be set together and must be positive. They replace the built-in
+and catalog fallback rates for unknown models only; exact matches and
+`model_pricing` entries still win. `deepseek-chat` and `deepseek-reasoner` are
+priced from DeepSeek's published card, including the prompt cache hit rate.
 
 ## Control plane (`kfuse login`)
 

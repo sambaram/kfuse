@@ -34,12 +34,16 @@ type ModelPrice struct {
 }
 
 // pricing is intentionally kept in one place. Rates are standard first-party
-// Anthropic, OpenAI, and Google Gemini API prices verified on 2026-12-04:
-// https://www.anthropic.com/pricing, https://openai.com/api/pricing, and
-// https://ai.google.dev/gemini-api/docs/pricing. OpenRouter is billed from the
-// provider-reported usage.cost field when present; this table is only its
-// fallback. Batch, fast-mode, data-residency, long-context premiums, and
-// provider-specific cloud pricing are not modeled.
+// Anthropic, OpenAI, Google Gemini, xAI Grok, and DeepSeek API prices verified
+// on 2026-12-04:
+// https://www.anthropic.com/pricing, https://openai.com/api/pricing,
+// https://ai.google.dev/gemini-api/docs/pricing, https://docs.x.ai/docs/models,
+// and https://api-docs.deepseek.com/quick_start/pricing. OpenRouter is billed
+// from the provider-reported usage.cost field when present; this table is only
+// its fallback. DeepSeek is OpenAI-compatible, so /deepseek, configured
+// upstreams aliases, and /upstream/{host} share the OpenAI usage parser. Batch,
+// fast-mode, data-residency, long-context premiums, and provider-specific cloud
+// pricing are not modeled.
 var pricing = map[string]ModelPrice{
 	// Anthropic (USD / MTok): input, output, 5m cache write, cache read.
 	"claude-fable-5-2":  {8, 40, 10, 0.20},

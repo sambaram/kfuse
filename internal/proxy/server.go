@@ -84,10 +84,14 @@ type Config struct {
 	GeminiTarget     string
 	OpenRouterTarget string
 	GrokTarget       string
-	// CustomUpstreams maps route names to http(s) origins.
+	DeepSeekTarget   string
+	// CustomUpstreams maps route names to http(s) origins under /custom/<name>.
 	CustomUpstreams map[string]string
-	Tracker         *budget.Tracker
-	Scanner         *scanner.Scanner
+	// Upstreams maps route aliases to http(s) origins served at /<alias>.
+	// Each alias is an OpenAI-compatible upstream.
+	Upstreams map[string]string
+	Tracker   *budget.Tracker
+	Scanner   *scanner.Scanner
 	// Loop detects repeated identical outbound payloads. nil or disabled is
 	// allowed and leaves the proxy in budget-only mode.
 	Loop *guard.Detector
@@ -122,19 +126,24 @@ type Stats struct {
 // Server is a loopback HTTP reverse proxy with secret scanning and a live
 // budget circuit breaker.
 type Server struct {
-	tracker       *budget.Tracker
-	scanner       *scanner.Scanner
-	router        *Router
-	proxies       map[string]*httputil.ReverseProxy
-	transport     http.RoundTripper
-	stderr        io.Writer
-	recorder      Recorder
-	loop          *guard.Detector
-	downgradeAt   float64
-	fallbackModel string
-	shadow        bool
-	sleep         func(time.Duration)
-	policy        guard.Policy
+	tracker *budget.Tracker
+	scanner *scanner.Scanner
+	router  *Router
+	proxies map[string]*httputil.ReverseProxy
+	// dynamicProxies caches ReverseProxy instances for /upstream/{host}
+	// targets. It is bounded so a scan of many hosts cannot grow it forever.
+	dynamicMu        sync.Mutex
+	dynamicProxies   map[string]*httputil.ReverseProxy
+	transport        http.RoundTripper
+	dynamicTransport http.RoundTripper
+	stderr           io.Writer
+	recorder         Recorder
+	loop             *guard.Detector
+	downgradeAt      float64
+	fallbackModel    string
+	shadow           bool
+	sleep            func(time.Duration)
+	policy           guard.Policy
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -175,7 +184,9 @@ func New(cfg Config) (*Server, error) {
 		GeminiTarget:     cfg.GeminiTarget,
 		OpenRouterTarget: cfg.OpenRouterTarget,
 		GrokTarget:       cfg.GrokTarget,
+		DeepSeekTarget:   cfg.DeepSeekTarget,
 		CustomUpstreams:  cfg.CustomUpstreams,
+		Upstreams:        cfg.Upstreams,
 	})
 	if err != nil {
 		return nil, err
@@ -187,19 +198,21 @@ func New(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		tracker:       cfg.Tracker,
-		scanner:       cfg.Scanner,
-		router:        router,
-		proxies:       make(map[string]*httputil.ReverseProxy),
-		transport:     transport,
-		stderr:        cfg.Stderr,
-		recorder:      cfg.Recorder,
-		loop:          cfg.Loop,
-		downgradeAt:   cfg.DowngradeAt,
-		fallbackModel: cfg.FallbackModel,
-		shadow:        cfg.Scanner.Mode() == scanner.ModeShadow,
-		sleep:         cfg.Sleep,
-		policy:        cfg.Policy.Resolved(),
+		tracker:          cfg.Tracker,
+		scanner:          cfg.Scanner,
+		router:           router,
+		proxies:          make(map[string]*httputil.ReverseProxy),
+		dynamicProxies:   make(map[string]*httputil.ReverseProxy),
+		transport:        transport,
+		dynamicTransport: newUpstreamTransport(transport),
+		stderr:           cfg.Stderr,
+		recorder:         cfg.Recorder,
+		loop:             cfg.Loop,
+		downgradeAt:      cfg.DowngradeAt,
+		fallbackModel:    cfg.FallbackModel,
+		shadow:           cfg.Scanner.Mode() == scanner.ModeShadow,
+		sleep:            cfg.Sleep,
+		policy:           cfg.Policy.Resolved(),
 	}
 	for _, route := range router.Routes() {
 		route := route
@@ -241,11 +254,14 @@ func forwardAuthHeaders(dst, src http.Header) {
 	}
 }
 
-func ensureAuthFromEnv(header http.Header, provider budget.Provider) {
+// ensureAuthFromEnv fills a missing authentication header from the process
+// environment. A client-supplied header is never replaced, and a key is never
+// logged.
+func ensureAuthFromEnv(header http.Header, route Route) {
 	if header.Get("Authorization") != "" || header.Get("X-Api-Key") != "" {
 		return
 	}
-	switch provider {
+	switch route.Provider {
 	case budget.ProviderAnthropic:
 		if token := bearerToken(os.Getenv("ANTHROPIC_AUTH_TOKEN")); token != "" {
 			header.Set("Authorization", token)
@@ -255,6 +271,14 @@ func ensureAuthFromEnv(header http.Header, provider budget.Provider) {
 			header.Set("X-Api-Key", key)
 		}
 	case budget.ProviderOpenAI, budget.ProviderOpenRouter, budget.ProviderGrok, budget.ProviderCustom:
+		// The built-in DeepSeek route prefers its own key so an OPENAI_API_KEY
+		// configured for a different account is never sent to DeepSeek.
+		if route.Name == "deepseek" {
+			if key := strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY")); key != "" {
+				header.Set("Authorization", bearerToken(key))
+				return
+			}
+		}
 		if token := bearerToken(os.Getenv("OPENAI_API_KEY")); token != "" {
 			header.Set("Authorization", token)
 		}
@@ -274,6 +298,12 @@ func bearerToken(raw string) string {
 
 func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 	target := route.Target
+	transport := s.transport
+	if route.Dynamic {
+		// Dynamic targets get the guarded transport; configured routes keep
+		// the inherited, proxy-aware transport.
+		transport = s.dynamicTransport
+	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = target.Scheme
@@ -285,12 +315,12 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 			// later rewrite cannot drop x-api-key or Authorization, then fill
 			// from the process environment only when the client sent neither.
 			forwardAuthHeaders(pr.Out.Header, pr.In.Header)
-			ensureAuthFromEnv(pr.Out.Header, route.Provider)
+			ensureAuthFromEnv(pr.Out.Header, route)
 			// Force an inspectable, uncompressed SSE byte stream.
 			pr.Out.Header.Set("Accept-Encoding", "identity")
 		},
 		FlushInterval: -1,
-		Transport:     s.transport,
+		Transport:     transport,
 		ErrorLog:      log.New(s.stderr, "[kfuse proxy] ", 0),
 		ModifyResponse: func(resp *http.Response) error {
 			if s.loop != nil {
@@ -361,12 +391,52 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 	}
 }
 
+// maxCachedDynamicProxies bounds the per-host ReverseProxy cache. Targets
+// beyond the bound still work; they are simply rebuilt per request.
+const maxCachedDynamicProxies = 256
+
+// proxyFor returns the ReverseProxy for a route. Static routes are built once
+// when the server starts; dynamic /upstream targets are built on first use and
+// cached by origin.
+func (s *Server) proxyFor(route Route) *httputil.ReverseProxy {
+	if !route.Dynamic {
+		return s.proxies[route.Name]
+	}
+	key := route.Target.String()
+	s.dynamicMu.Lock()
+	cached, ok := s.dynamicProxies[key]
+	s.dynamicMu.Unlock()
+	if ok {
+		return cached
+	}
+	proxy := s.newReverseProxy(route)
+	s.dynamicMu.Lock()
+	defer s.dynamicMu.Unlock()
+	if cached, ok := s.dynamicProxies[key]; ok {
+		return cached
+	}
+	if len(s.dynamicProxies) >= maxCachedDynamicProxies {
+		return proxy
+	}
+	s.dynamicProxies[key] = proxy
+	return proxy
+}
+
 // ServeHTTP routes, scans, and forwards one local API request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	route, suffix, ok := s.router.Match(r.URL.Path)
-	if !ok {
-		writeError(w, http.StatusNotFound, "kfuse_route_not_found",
-			"unknown kfuse route; expected /anthropic, /openai, /gemini, /openrouter, /grok, or /custom/<name>", nil)
+	route, suffix, err := s.router.Match(r.URL.Path)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrUpstreamInvalid):
+			writeError(w, http.StatusBadRequest, "kfuse_upstream_invalid", err.Error(), nil)
+		case errors.Is(err, ErrUpstreamBlocked):
+			// The reason is fixed boilerplate and never echoes the host, so a
+			// rejected target cannot become an injection surface.
+			writeError(w, http.StatusForbidden, "kfuse_upstream_blocked", err.Error(), nil)
+		default:
+			writeError(w, http.StatusNotFound, "kfuse_route_not_found",
+				"unknown kfuse route; expected /anthropic, /openai, /gemini, /openrouter, /grok, /deepseek, /custom/<name>, /upstream/<host>, or a configured upstream alias", nil)
+		}
 		return
 	}
 
@@ -400,7 +470,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.URL.RawPath = ""
 	r.Header.Set("Accept-Encoding", "identity")
 
-	proxy := s.proxies[route.Name]
+	proxy := s.proxyFor(route)
 	if proxy == nil {
 		writeError(w, http.StatusBadGateway, "kfuse_upstream_error", "no upstream configured", nil)
 		return

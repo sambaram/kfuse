@@ -455,10 +455,24 @@ night_mode: false
 # gemini_upstream: https://generativelanguage.googleapis.com
 # openrouter_upstream: https://openrouter.ai
 # grok_upstream: https://api.x.ai
+# deepseek_upstream: https://api.deepseek.com
 
 # Additional routes: /custom/<name>/... -> origin.
 # custom_upstreams:
 #   litellm: http://127.0.0.1:4000
+
+# OpenAI-compatible aliases: /<alias>/... -> origin. Any alias may not shadow a
+# built-in route (anthropic, openai, gemini, openrouter, grok, deepseek, custom,
+# upstream). Works for vLLM, Ollama, LM Studio, LiteLLM, Groq, Together, and
+# Mistral. A request to /upstream/<host>/... needs no configuration at all.
+# upstreams:
+#   my-vllm: http://127.0.0.1:8000
+#   groq: https://api.groq.com
+
+# Conservative USD per 1M token rate used when a model is missing from every
+# pricing source. Set both keys together. Unknown models never bill $0.00.
+# fallback_input_per_1m: 1.00
+# fallback_output_per_1m: 3.00
 
 # Credential-shaped values that are safe to send upstream. Each entry is a
 # substring, or a regular expression when prefixed with "re:". Repeat the key
@@ -579,9 +593,13 @@ func printSetupSnippets(w io.Writer, port int, goos string) {
 	fmt.Fprintln(w, "  Enter your normal provider API key; kfuse forwards auth headers unchanged.")
 	fmt.Fprintln(w, "  Cursor does not expose an Anthropic base URL override.")
 
-	fmt.Fprintln(w, "\nGemini / OpenRouter / custom upstreams")
+	fmt.Fprintln(w, "\nGemini / OpenRouter / DeepSeek / any OpenAI-compatible host")
 	fmt.Fprintf(w, "  Gemini     : %s/gemini\n", base)
 	fmt.Fprintf(w, "  OpenRouter : %s/openrouter\n", base)
 	fmt.Fprintf(w, "  Grok       : %s/grok\n", base)
+	fmt.Fprintf(w, "  DeepSeek   : %s/deepseek/v1\n", base)
+	fmt.Fprintf(w, "  Upstream   : %s/upstream/<host>/v1  (e.g. %s/upstream/api.groq.com/v1)\n", base, base)
+	fmt.Fprintf(w, "               %s/upstream/localhost:11434/v1  (Ollama, plain http)\n", base)
 	fmt.Fprintf(w, "  Custom     : %s/custom/<name>  (configure custom_upstreams)\n", base)
+	fmt.Fprintf(w, "  Alias      : %s/<alias>  (configure upstreams)\n", base)
 }

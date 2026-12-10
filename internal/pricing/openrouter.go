@@ -120,6 +120,28 @@ func BuildOpenRouterCatalog(data []byte, existing Catalog, now time.Time) (Catal
 		return Catalog{}, fmt.Errorf("OpenRouter response contained no supported provider pricing")
 	}
 
+	// Curated provider blocks are carried over unchanged when the generator
+	// does not produce them. DeepSeek is the motivating case: it is priced
+	// from its own published card and never appears under the four vendors
+	// this generator accepts, so a scheduled refresh must not delete it.
+	for rawProvider, models := range existing.Providers {
+		provider := NormalizeProvider(rawProvider)
+		if _, generated := providers[provider]; generated {
+			continue
+		}
+		clean := make(map[string]Rate, len(models))
+		for rawModel, rate := range models {
+			model := strings.ToLower(strings.TrimSpace(rawModel))
+			if model == "" || validateRate(rate) != nil {
+				continue
+			}
+			clean[model] = rate
+		}
+		if len(clean) > 0 {
+			providers[provider] = clean
+		}
+	}
+
 	catalog := Catalog{
 		Version:   Version,
 		Source:    OpenRouterSource,

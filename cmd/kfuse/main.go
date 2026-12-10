@@ -64,7 +64,10 @@ Endpoints for serve (default port 8787):
   http://127.0.0.1:8787/gemini
   http://127.0.0.1:8787/openrouter
   http://127.0.0.1:8787/grok
+  http://127.0.0.1:8787/deepseek          (DeepSeek, OpenAI-compatible)
+  http://127.0.0.1:8787/upstream/<host>/  (any OpenAI-compatible host)
   http://127.0.0.1:8787/custom/<name>
+  http://127.0.0.1:8787/<alias>           (configured under upstreams)
 
 Optional config (~/.kfuse/config.yaml):
   budget: 2.00
@@ -90,8 +93,13 @@ Optional config (~/.kfuse/config.yaml):
   gemini_upstream: https://generativelanguage.googleapis.com
   openrouter_upstream: https://openrouter.ai
   grok_upstream: https://api.x.ai
+  deepseek_upstream: https://api.deepseek.com
   custom_upstreams:                # /custom/<name>/... routes
     litellm: http://127.0.0.1:4000
+  upstreams:                       # /<alias>/... OpenAI-compatible routes
+    my-vllm: http://127.0.0.1:8000
+  fallback_input_per_1m: 1.00      # unknown-model rate; set with output
+  fallback_output_per_1m: 3.00
   allowlist: AKIAIOSFODNN7EXAMPLE   # substring, or "re:<pattern>"; repeatable
 
 Project overrides (kfuse finds the nearest .kfuse.yaml in the current
@@ -161,7 +169,10 @@ Cursor. Point their custom base URL at:
   http://127.0.0.1:<port>/gemini
   http://127.0.0.1:<port>/openrouter
   http://127.0.0.1:<port>/grok
+  http://127.0.0.1:<port>/deepseek
+  http://127.0.0.1:<port>/upstream/<host>/...
   http://127.0.0.1:<port>/custom/<name>
+  http://127.0.0.1:<port>/<alias>
 
 Flags:
   --port PORT         loopback port (config default: 8787)
@@ -321,36 +332,40 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	runner := cli.NewRunner(cli.Options{
-		BudgetUSD:          *budget,
-		DailyBudgetUSD:     *dailyBudget,
-		Mode:               mode,
-		Command:            command,
-		Receipt:            (cfg.Receipt || *forceReceipt) && !*noReceipt,
-		Stdin:              os.Stdin,
-		Stdout:             stdout,
-		Stderr:             stderr,
-		Env:                os.Environ(),
-		AnthropicUpstream:  anthropicUpstream,
-		OpenAIUpstream:     openAIUpstream,
-		ExplicitUpstream:   explicitUpstream,
-		GeminiUpstream:     cfg.GeminiUpstream,
-		OpenRouterUpstream: cfg.OpenRouterUpstream,
-		GrokUpstream:       cfg.GrokUpstream,
-		CustomUpstreams:    cfg.CustomUpstreams,
-		Allowlist:          cfg.Allowlist,
-		DowngradeAt:        *downgradeAt,
-		FallbackModel:      *fallbackModel,
-		ModelPricing:       budgetPricingOverrides(cfg.ModelPricing),
-		AutoUpdatePricing:  cfg.AutoUpdatePricing,
-		LoopThreshold:      cfg.LoopThreshold,
-		LoopWindowSec:      cfg.LoopWindowSec,
-		LoopMode:           cfg.LoopMode,
-		Guardrails:         cfg.Guardrails,
-		DenyShell:          cfg.DenyShell,
-		DenyPaths:          cfg.DenyPaths,
-		WebhookURL:         cfg.WebhookURL,
-		OnLimit:            cfg.OnLimit,
-		Cloud:              loadCloudClient(stderr),
+		BudgetUSD:           *budget,
+		DailyBudgetUSD:      *dailyBudget,
+		Mode:                mode,
+		Command:             command,
+		Receipt:             (cfg.Receipt || *forceReceipt) && !*noReceipt,
+		Stdin:               os.Stdin,
+		Stdout:              stdout,
+		Stderr:              stderr,
+		Env:                 os.Environ(),
+		AnthropicUpstream:   anthropicUpstream,
+		OpenAIUpstream:      openAIUpstream,
+		ExplicitUpstream:    explicitUpstream,
+		GeminiUpstream:      cfg.GeminiUpstream,
+		OpenRouterUpstream:  cfg.OpenRouterUpstream,
+		GrokUpstream:        cfg.GrokUpstream,
+		DeepSeekUpstream:    cfg.DeepSeekUpstream,
+		CustomUpstreams:     cfg.CustomUpstreams,
+		Upstreams:           cfg.Upstreams,
+		Allowlist:           cfg.Allowlist,
+		DowngradeAt:         *downgradeAt,
+		FallbackModel:       *fallbackModel,
+		FallbackInputPer1M:  cfg.FallbackInputPer1M,
+		FallbackOutputPer1M: cfg.FallbackOutputPer1M,
+		ModelPricing:        budgetPricingOverrides(cfg.ModelPricing),
+		AutoUpdatePricing:   cfg.AutoUpdatePricing,
+		LoopThreshold:       cfg.LoopThreshold,
+		LoopWindowSec:       cfg.LoopWindowSec,
+		LoopMode:            cfg.LoopMode,
+		Guardrails:          cfg.Guardrails,
+		DenyShell:           cfg.DenyShell,
+		DenyPaths:           cfg.DenyPaths,
+		WebhookURL:          cfg.WebhookURL,
+		OnLimit:             cfg.OnLimit,
+		Cloud:               loadCloudClient(stderr),
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -462,31 +477,35 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	if _, err := cli.Serve(ctx, cli.ServeOptions{
-		BudgetUSD:          *budget,
-		DailyBudgetUSD:     *dailyBudget,
-		Mode:               mode,
-		Port:               *port,
-		Stderr:             stderr,
-		AnthropicUpstream:  anthropicUpstream,
-		OpenAIUpstream:     openAIUpstream,
-		ExplicitUpstream:   explicitUpstream,
-		GeminiUpstream:     cfg.GeminiUpstream,
-		OpenRouterUpstream: cfg.OpenRouterUpstream,
-		GrokUpstream:       cfg.GrokUpstream,
-		CustomUpstreams:    cfg.CustomUpstreams,
-		Allowlist:          cfg.Allowlist,
-		DowngradeAt:        *downgradeAt,
-		FallbackModel:      *fallbackModel,
-		ModelPricing:       budgetPricingOverrides(cfg.ModelPricing),
-		AutoUpdatePricing:  cfg.AutoUpdatePricing,
-		LoopThreshold:      cfg.LoopThreshold,
-		LoopWindowSec:      cfg.LoopWindowSec,
-		LoopMode:           cfg.LoopMode,
-		Guardrails:         cfg.Guardrails,
-		DenyShell:          cfg.DenyShell,
-		DenyPaths:          cfg.DenyPaths,
-		WebhookURL:         cfg.WebhookURL,
-		Cloud:              loadCloudClient(stderr),
+		BudgetUSD:           *budget,
+		DailyBudgetUSD:      *dailyBudget,
+		Mode:                mode,
+		Port:                *port,
+		Stderr:              stderr,
+		AnthropicUpstream:   anthropicUpstream,
+		OpenAIUpstream:      openAIUpstream,
+		ExplicitUpstream:    explicitUpstream,
+		GeminiUpstream:      cfg.GeminiUpstream,
+		OpenRouterUpstream:  cfg.OpenRouterUpstream,
+		GrokUpstream:        cfg.GrokUpstream,
+		DeepSeekUpstream:    cfg.DeepSeekUpstream,
+		CustomUpstreams:     cfg.CustomUpstreams,
+		Upstreams:           cfg.Upstreams,
+		Allowlist:           cfg.Allowlist,
+		DowngradeAt:         *downgradeAt,
+		FallbackModel:       *fallbackModel,
+		FallbackInputPer1M:  cfg.FallbackInputPer1M,
+		FallbackOutputPer1M: cfg.FallbackOutputPer1M,
+		ModelPricing:        budgetPricingOverrides(cfg.ModelPricing),
+		AutoUpdatePricing:   cfg.AutoUpdatePricing,
+		LoopThreshold:       cfg.LoopThreshold,
+		LoopWindowSec:       cfg.LoopWindowSec,
+		LoopMode:            cfg.LoopMode,
+		Guardrails:          cfg.Guardrails,
+		DenyShell:           cfg.DenyShell,
+		DenyPaths:           cfg.DenyPaths,
+		WebhookURL:          cfg.WebhookURL,
+		Cloud:               loadCloudClient(stderr),
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1
