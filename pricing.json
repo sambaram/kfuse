@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-10T14:33:42Z",
+  "generated_at": "2026-12-11T04:58:11Z",
   "source": "https://openrouter.ai/api/v1/models",
   "currency": "USD",
   "unit": "USD per 1M tokens",
@@ -317,9 +317,9 @@
         "cache_write": 0
       },
       "gemma-4-26b-a4b-it": {
-        "input": 0.09,
-        "output": 0.27,
-        "cache_read": 0.045,
+        "input": 0.032878,
+        "output": 0.120553,
+        "cache_read": 0.009225,
         "cache_write": 0
       },
       "gemma-4-31b-it": {
