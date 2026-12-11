@@ -445,7 +445,8 @@ webhook_url: ""
 on_limit: block
 
 # night_mode raises a positive session budget to at least $50, sets
-# loop_threshold to 2, and forces guardrails on.
+# loop_threshold to 2, forces guardrails on, and forces on_limit to block,
+# so an unattended session stops at the cap instead of waiting on a prompt.
 night_mode: false
 
 # Upstream origins (defaults shown). Override for a proxy, a regional

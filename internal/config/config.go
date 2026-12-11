@@ -136,7 +136,8 @@ type Config struct {
 	// OnLimit is "block" (default) or "ask".
 	OnLimit string
 	// NightMode raises a positive session budget to at least $50, sets
-	// loop_threshold to 2, and forces guardrails on.
+	// loop_threshold to 2, forces guardrails on, and forces on_limit to
+	// "block" so an unattended session never waits on a prompt.
 	NightMode bool
 }
 
@@ -179,6 +180,10 @@ func Default() Config {
 
 // ApplyNightMode returns cfg with the night-mode floor applied. A budget of
 // zero is left unchanged. A budget already at or above $50 is left unchanged.
+// Night mode also clears the interactive top-up prompt: on_limit is forced to
+// "block" even when a config file asked for "ask", because an unattended run
+// (night shift, CI, tmux/scripted session) must stop at the cap instead of
+// waiting on a TTY prompt that nobody will answer.
 func ApplyNightMode(cfg Config) Config {
 	if !cfg.NightMode {
 		return cfg
@@ -188,6 +193,7 @@ func ApplyNightMode(cfg Config) Config {
 	}
 	cfg.LoopThreshold = NightModeLoopThreshold
 	cfg.Guardrails = true
+	cfg.OnLimit = OnLimitBlock
 	return cfg
 }
 

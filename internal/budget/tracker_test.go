@@ -1486,3 +1486,58 @@ func TestDailyCapDoesNotAsk(t *testing.T) {
 		t.Fatalf("reason = %q", got)
 	}
 }
+
+// TestHardBlockTripsWithoutSessionExtension covers the enforcement path that
+// night_mode selects by forcing on_limit: block. No interactive extension is
+// installed, so crossing the cap trips immediately and rejects every later
+// request instead of waiting on a prompt nobody will answer.
+func TestHardBlockTripsWithoutSessionExtension(t *testing.T) {
+	tracker, err := NewTracker(0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-4o", 0.02) {
+		t.Fatal("expected session trip without an extension")
+	}
+	if got := tracker.Snapshot().TripReason; got != "session_budget" {
+		t.Fatalf("reason = %q", got)
+	}
+	if tracker.AllowRequest() {
+		t.Fatal("hard-blocked tracker admitted a new request")
+	}
+	// A block-mode trip is terminal until an out-of-band `kfuse topup`; the
+	// spend stays recorded so the receipt still reports the overrun.
+	if got := tracker.SpentUSD(); got+epsilon < 0.02 {
+		t.Fatalf("spent = %v, want at least 0.02", got)
+	}
+}
+
+// TestClearedSessionExtensionHardStops verifies that removing the top-up
+// callback restores the hard stop. night_mode relies on this: it forces
+// on_limit: block, so `kfuse run` never registers an interactive prompt even
+// when stdin is a TTY or tmux pane.
+func TestClearedSessionExtensionHardStops(t *testing.T) {
+	tracker, err := NewTracker(0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	tracker.SetSessionExtension(func(float64, float64) float64 {
+		called = true
+		return 5
+	})
+	// Block mode installs no callback at all.
+	tracker.SetSessionExtension(nil)
+	if !tracker.ChargeUSD(ProviderOpenAI, "gpt-4o", 0.02) {
+		t.Fatal("expected session trip after the extension was cleared")
+	}
+	if called {
+		t.Fatal("cleared extension was still consulted")
+	}
+	if got := tracker.Snapshot().TripReason; got != "session_budget" {
+		t.Fatalf("reason = %q", got)
+	}
+	if tracker.AllowRequest() {
+		t.Fatal("hard-blocked tracker admitted a new request")
+	}
+}

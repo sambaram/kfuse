@@ -100,7 +100,8 @@ loop_threshold: 5              # repeated failing calls before a hard stop
 guardrails: true               # no policy rewriting when false
 webhook_url: ""                # Slack or Discord webhook; empty disables
 on_limit: block                # block, or ask for a $5 interactive top-up
-night_mode: false              # floor budget at $50, loop_threshold 2, guardrails on
+night_mode: false              # floor budget at $50, loop_threshold 2, guardrails
+                               # on, and force on_limit: block
 upstreams:                     # /<alias>/... OpenAI-compatible routes
   my-vllm: http://127.0.0.1:8000
 fallback_input_per_1m: 1.00    # unknown-model rate; set with output
@@ -124,7 +125,10 @@ session cap, kfuse pauses and prompts on stderr:
 `Hit session cap ($X/$Y). Press [Enter] to add $5.00 and continue, or 'q' to stop:`
 
 `night_mode: true` raises a positive session budget to at least $50.00, sets
-`loop_threshold` to 2, and forces `guardrails: true`. An explicit `--budget`
+`loop_threshold` to 2, forces `guardrails: true`, and forces `on_limit: block`.
+Night mode therefore overrides an `on_limit: ask` from any config file, so an
+unattended run (night shift, CI, tmux, or scripted session) hard stops at the
+cap instead of waiting on a prompt nobody will answer. An explicit `--budget`
 flag still wins.
 
 `kfuse doctor` checks that config files parse, whether port 8787 is free, and

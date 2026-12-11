@@ -81,7 +81,7 @@ Optional config (~/.kfuse/config.yaml):
   loop_window_sec: 60              # sliding window; 0 disables loop detection
   webhook_url: ""                 # Slack or Discord incoming webhook; empty disables
   on_limit: block                  # block, or ask for a $5 interactive top-up
-  night_mode: false                # floor budget at $50, loop_threshold 2, guardrails on
+  night_mode: false                # floor at $50, loop 2, guardrails, on_limit block
   guardrails: true                 # false lets completed tool calls through unchanged
   deny_shell:                      # empty uses built-in destructive verbs
     - rm -r

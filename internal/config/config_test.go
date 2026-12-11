@@ -982,16 +982,19 @@ func TestLoadRejectsInvalidProjectConfig(t *testing.T) {
 
 func TestNightModeOverrides(t *testing.T) {
 	tests := []struct {
-		name   string
-		in     Config
-		budget float64
-		loop   int
-		guard  bool
+		name    string
+		in      Config
+		budget  float64
+		loop    int
+		guard   bool
+		onLimit string
 	}{
-		{name: "off", in: Config{BudgetUSD: 2, LoopThreshold: 5, Guardrails: false}, budget: 2, loop: 5, guard: false},
-		{name: "raises low budget", in: Config{NightMode: true, BudgetUSD: 2, LoopThreshold: 5, Guardrails: false}, budget: 50, loop: 2, guard: true},
-		{name: "keeps higher budget", in: Config{NightMode: true, BudgetUSD: 80, LoopThreshold: 4}, budget: 80, loop: 2, guard: true},
-		{name: "zero budget stays", in: Config{NightMode: true, BudgetUSD: 0, LoopThreshold: 1}, budget: 0, loop: 2, guard: true},
+		{name: "off", in: Config{BudgetUSD: 2, LoopThreshold: 5, Guardrails: false, OnLimit: OnLimitAsk}, budget: 2, loop: 5, guard: false, onLimit: OnLimitAsk},
+		{name: "raises low budget", in: Config{NightMode: true, BudgetUSD: 2, LoopThreshold: 5, Guardrails: false, OnLimit: OnLimitAsk}, budget: 50, loop: 2, guard: true, onLimit: OnLimitBlock},
+		{name: "keeps higher budget", in: Config{NightMode: true, BudgetUSD: 80, LoopThreshold: 4, OnLimit: OnLimitAsk}, budget: 80, loop: 2, guard: true, onLimit: OnLimitBlock},
+		{name: "zero budget stays", in: Config{NightMode: true, BudgetUSD: 0, LoopThreshold: 1}, budget: 0, loop: 2, guard: true, onLimit: OnLimitBlock},
+		{name: "empty on_limit becomes block", in: Config{NightMode: true, BudgetUSD: 5, LoopThreshold: 5, OnLimit: ""}, budget: 50, loop: 2, guard: true, onLimit: OnLimitBlock},
+		{name: "block stays block", in: Config{NightMode: true, BudgetUSD: 5, LoopThreshold: 5, OnLimit: OnLimitBlock}, budget: 50, loop: 2, guard: true, onLimit: OnLimitBlock},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -999,7 +1002,40 @@ func TestNightModeOverrides(t *testing.T) {
 			if got.BudgetUSD != test.budget || got.LoopThreshold != test.loop || got.Guardrails != test.guard {
 				t.Fatalf("night mode = budget %v loop %d guardrails %v", got.BudgetUSD, got.LoopThreshold, got.Guardrails)
 			}
+			if got.OnLimit != test.onLimit {
+				t.Fatalf("night mode on_limit = %q, want %q", got.OnLimit, test.onLimit)
+			}
 		})
+	}
+}
+
+// TestNightModeForcesBlockOverAsk pins the rule that night_mode wins over an
+// explicit on_limit: ask, so an interactive TTY or tmux session still hard
+// stops at the cap instead of waiting on a prompt.
+func TestNightModeForcesBlockOverAsk(t *testing.T) {
+	interactive := Config{
+		NightMode:     true,
+		BudgetUSD:     4,
+		LoopThreshold: 9,
+		OnLimit:       OnLimitAsk,
+	}
+	got := ApplyNightMode(interactive)
+	if got.OnLimit != OnLimitBlock {
+		t.Fatalf("on_limit = %q, want %q", got.OnLimit, OnLimitBlock)
+	}
+	if got.BudgetUSD != NightModeMinBudgetUSD || got.LoopThreshold != NightModeLoopThreshold || !got.Guardrails {
+		t.Fatalf("night mode floors = %+v", got)
+	}
+	// The input value must not be mutated by the caller's copy.
+	if interactive.OnLimit != OnLimitAsk {
+		t.Fatalf("input mutated: on_limit = %q", interactive.OnLimit)
+	}
+
+	// Reapplying is idempotent, which matters for layered config and
+	// environment overrides.
+	again := ApplyNightMode(got)
+	if again.OnLimit != OnLimitBlock || again.BudgetUSD != got.BudgetUSD || again.LoopThreshold != got.LoopThreshold {
+		t.Fatalf("reapplied = %+v", again)
 	}
 }
 
@@ -1022,6 +1058,9 @@ func TestWebhookOnLimitAndNightModeParse(t *testing.T) {
 	got := ApplyNightMode(cfg)
 	if got.BudgetUSD != NightModeMinBudgetUSD || got.LoopThreshold != NightModeLoopThreshold || !got.Guardrails {
 		t.Fatalf("applied = %+v", got)
+	}
+	if got.OnLimit != OnLimitBlock {
+		t.Fatalf("applied on_limit = %q, want %q", got.OnLimit, OnLimitBlock)
 	}
 
 	for _, bad := range []string{"on_limit: pause\n", "webhook_url: not-a-url\n", "night_mode: maybe\n"} {
