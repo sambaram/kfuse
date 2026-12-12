@@ -57,6 +57,9 @@ type sessionConfig struct {
 	PricingURL        string
 	PricingClient     *http.Client
 	AutoUpdatePricing bool
+	// Offline disables the background catalog refresh. The embedded and local
+	// catalog are still loaded, so pricing remains fully functional.
+	Offline bool
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
@@ -395,10 +398,21 @@ func (m combinedTopUpMeter) RefreshTopUps() error {
 	return nil
 }
 
-// configurePricing applies the validated local catalog and, when enabled,
-// starts a detached refresh for a missing, stale, or corrupt cache. The
-// network call never runs on the proxy request path.
+// configurePricing loads the embedded catalog and then the validated local
+// catalog synchronously at startup. When enabled, a missing, stale, or corrupt
+// cache starts a detached daily refresh. The network call never runs on the
+// proxy request path and carries no user data.
 func (s *session) configurePricing(cfg sessionConfig) {
+	// The embedded pricing.json guarantees full model coverage on a fresh
+	// install with no disk or network wait.
+	if catalog, err := pricing.Embedded(); err == nil {
+		if err := s.applyPricingCatalog(catalog); err != nil {
+			fmt.Fprintf(s.live, "[KFUSE] warning: embedded pricing ignored: %v\n", err)
+		}
+	} else {
+		fmt.Fprintf(s.live, "[KFUSE] warning: embedded pricing unavailable: %v\n", err)
+	}
+
 	cachePath := cfg.PricingCachePath
 	if cachePath == "" {
 		path, err := pricing.DefaultCachePath()
@@ -415,11 +429,10 @@ func (s *session) configurePricing(cfg sessionConfig) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(s.live, "[KFUSE] warning: pricing cache ignored: %v\n", err)
 	}
-	// Background pricing refresh runs only for authenticated control-plane
-	// users. An unauthenticated local user makes no background network calls;
-	// `kfuse update-pricing` refreshes on demand and a local pricing.json is
-	// still loaded above.
-	if !cfg.AutoUpdatePricing || cfg.Cloud == nil {
+	// A daily background refresh is a read-only GET to the public repository
+	// catalog. It sends no prompts, paths, identity, or telemetry. Offline mode
+	// and auto_update_pricing=false both disable it entirely.
+	if cfg.Offline || !cfg.AutoUpdatePricing {
 		return
 	}
 	pricing.RefreshIfStaleAsync(pricing.Options{
@@ -494,7 +507,11 @@ func (s *session) applyPricingCatalog(catalog pricing.Catalog) error {
 }
 
 func budgetProvider(raw string) (budget.Provider, bool) {
-	switch pricing.NormalizeProvider(raw) {
+	provider := pricing.NormalizeProvider(raw)
+	if provider == "" {
+		return "", false
+	}
+	switch provider {
 	case "anthropic":
 		return budget.ProviderAnthropic, true
 	case "openai":
@@ -507,8 +524,15 @@ func budgetProvider(raw string) (budget.Provider, bool) {
 		return budget.ProviderGemini, true
 	case "grok":
 		return budget.ProviderGrok, true
+	case "qwen":
+		return budget.ProviderQwen, true
+	case "minimax":
+		return budget.ProviderMiniMax, true
 	default:
-		return "", false
+		// Every remaining OpenRouter vendor is kept under its own key. The
+		// tracker searches all provider blocks for multi-vendor routes, so a
+		// local vLLM, Ollama, or provider alias still finds the rate.
+		return budget.Provider(provider), true
 	}
 }
 

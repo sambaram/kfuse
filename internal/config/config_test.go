@@ -90,6 +90,7 @@ func TestGuardrailConfigRejectsInvalidValues(t *testing.T) {
 	for _, content := range []string{
 		"guardrails: sometimes\n",
 		"guardrails: true\ndeny_paths:\n  - \" \"\n",
+		"offline: maybe\n",
 	} {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -98,6 +99,22 @@ func TestGuardrailConfigRejectsInvalidValues(t *testing.T) {
 		if _, err := LoadFile(path); err == nil {
 			t.Fatalf("invalid guardrail config accepted: %q", content)
 		}
+	}
+}
+
+func TestOfflineConfigDisablesPricingRefresh(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(
+		"offline: true\nauto_update_pricing: true\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Offline || !cfg.AutoUpdatePricing {
+		t.Fatalf("offline config = %+v", cfg)
 	}
 }
 

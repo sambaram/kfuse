@@ -204,7 +204,7 @@ func TestDashDashRunsWithZeroConfigDefaults(t *testing.T) {
 	t.Setenv("GO_WANT_KFUSE_ZEROCONF_HELPER", "1")
 
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"--", os.Args[0], "-test.run=TestDashDashRunsWithZeroConfigDefaults"}, &stdout, &stderr)
+	code := run([]string{"--offline", "--", os.Args[0], "-test.run=TestDashDashRunsWithZeroConfigDefaults"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("run(-- cmd) = %d, stderr: %s", code, stderr.String())
 	}

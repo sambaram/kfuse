@@ -76,7 +76,8 @@ Optional config (~/.kfuse/config.yaml):
   downgrade_at: 0.00               # 0-1 ratio; 0 disables auto-downgrade
   fallback_model: ""               # cheaper model used after the threshold
   port: 8787
-  auto_update_pricing: true        # background refresh after "kfuse login"; false=offline
+  auto_update_pricing: true        # daily full-catalog refresh; false disables network
+  offline: false                   # true skips the daily refresh, keeps local/embedded
   loop_threshold: 3                # identical payloads before a loop hard stop
   loop_window_sec: 60              # sliding window; 0 disables loop detection
   webhook_url: ""                 # Slack or Discord incoming webhook; empty disables
@@ -132,7 +133,7 @@ Local state and audit:
   ~/.kfuse/latest.log   sanitized live alerts
   ~/.kfuse/state.json   daily/session spend and finding counts
   ~/.kfuse/audit.jsonl  sanitized JSONL audit trail
-  ~/.kfuse/pricing.json provider pricing cache (auto-updated every 12h)
+  ~/.kfuse/pricing.json provider pricing cache (full catalog, refreshed daily)
   ~/.kfuse/cloud.json   optional kfuse-cloud credentials from "kfuse login"
 `
 
@@ -155,6 +156,8 @@ Flags:
   --upstream URL      send /anthropic and /openai to this base URL
                       (otherwise kfuse inherits ANTHROPIC_BASE_URL,
                       OPENAI_BASE_URL, or ~/.claude/settings.json)
+  --offline           skip the daily background pricing refresh; the embedded
+                      and ~/.kfuse/pricing.json catalogs are still used
 
 Everything after -- is executed as the child agent command.
 `
@@ -189,6 +192,8 @@ Flags:
   --upstream URL      send /anthropic and /openai to this base URL
                       (otherwise kfuse inherits ANTHROPIC_BASE_URL,
                       OPENAI_BASE_URL, or ~/.claude/settings.json)
+  --offline           skip the daily background pricing refresh; the embedded
+                      and ~/.kfuse/pricing.json catalogs are still used
 
 Press Ctrl+C to stop and print the session summary.
 `
@@ -284,6 +289,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	forceReceipt := fs.Bool("receipt", false, "force the end-of-session receipt")
 	noReceipt := fs.Bool("no-receipt", false, "suppress the end-of-session receipt")
 	upstream := fs.String("upstream", "", "explicit base URL for the anthropic and openai routes")
+	offline := fs.Bool("offline", cfg.Offline, "skip the daily background pricing refresh")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -357,6 +363,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		FallbackOutputPer1M: cfg.FallbackOutputPer1M,
 		ModelPricing:        budgetPricingOverrides(cfg.ModelPricing),
 		AutoUpdatePricing:   cfg.AutoUpdatePricing,
+		Offline:             cfg.Offline || *offline,
 		LoopThreshold:       cfg.LoopThreshold,
 		LoopWindowSec:       cfg.LoopWindowSec,
 		LoopMode:            cfg.LoopMode,
@@ -424,6 +431,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	downgradeAt := fs.Float64("downgrade-at", cfg.DowngradeAt, "budget ratio for automatic model downgrade; 0 disables")
 	fallbackModel := fs.String("fallback-model", cfg.FallbackModel, "fallback model after the downgrade threshold")
 	upstream := fs.String("upstream", "", "explicit base URL for the anthropic and openai routes")
+	offline := fs.Bool("offline", cfg.Offline, "skip the daily background pricing refresh")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -498,6 +506,7 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		FallbackOutputPer1M: cfg.FallbackOutputPer1M,
 		ModelPricing:        budgetPricingOverrides(cfg.ModelPricing),
 		AutoUpdatePricing:   cfg.AutoUpdatePricing,
+		Offline:             cfg.Offline || *offline,
 		LoopThreshold:       cfg.LoopThreshold,
 		LoopWindowSec:       cfg.LoopWindowSec,
 		LoopMode:            cfg.LoopMode,

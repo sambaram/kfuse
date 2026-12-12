@@ -55,11 +55,14 @@ type ServeOptions struct {
 	PricingURL        string
 	PricingClient     *http.Client
 	AutoUpdatePricing bool
-	LoopThreshold     int
-	LoopWindowSec     int
-	LoopMode          string
-	Extension         extensions.Hook
-	AgentType         string
+	// Offline disables the background pricing refresh. The embedded and local
+	// catalogs are still loaded.
+	Offline       bool
+	LoopThreshold int
+	LoopWindowSec int
+	LoopMode      string
+	Extension     extensions.Hook
+	AgentType     string
 	// Cloud is an optional kfuse-cloud client created by `kfuse login`.
 	Cloud *cloud.Client
 	// CloudPolicyTimeout and CloudRefreshInterval override the production
@@ -172,6 +175,7 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		PricingURL:           opts.PricingURL,
 		PricingClient:        opts.PricingClient,
 		AutoUpdatePricing:    opts.AutoUpdatePricing,
+		Offline:              opts.Offline,
 		LoopThreshold:        opts.LoopThreshold,
 		LoopWindowSec:        opts.LoopWindowSec,
 		LoopMode:             opts.LoopMode,

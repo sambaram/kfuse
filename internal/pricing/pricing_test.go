@@ -44,7 +44,6 @@ func TestParseRejectsUnsafeCatalogs(t *testing.T) {
 		{"no rates", `{"version":1,"providers":{}}`},
 		{"empty model", `{"version":1,"providers":{"openai":{"":{"input":1}}}}`},
 		{"negative rate", `{"version":1,"providers":{"openai":{"m":{"input":-1}}}}`},
-		{"zero rate", `{"version":1,"providers":{"openai":{"m":{"input":0}}}}`},
 		{"invalid JSON", `{"version":1,`},
 		{"trailing JSON", `{"version":1,"providers":{"openai":{"m":{"input":1}}}} {}`},
 	}
@@ -104,12 +103,57 @@ func TestDefaultCachePathEndsWithPricingJSON(t *testing.T) {
 	}
 }
 
-func TestRepositoryCatalogLoads(t *testing.T) {
-	catalog, err := Load(filepath.Join("..", "..", "pricing.json"))
+func TestParseAcceptsZeroRatedFreeModels(t *testing.T) {
+	body := []byte(`{"version":1,"providers":{"meta":{"muse-ember":{"input":0,"output":0}}}}`)
+	catalog, err := Parse(body)
+	if err != nil {
+		t.Fatalf("zero-rated free model was rejected: %v", err)
+	}
+	if _, ok := catalog.Providers["meta"]["muse-ember"]; !ok {
+		t.Fatalf("free model was dropped: %+v", catalog.Providers)
+	}
+}
+
+func TestEmbeddedCatalogLoadsAndMatchesRepository(t *testing.T) {
+	embedded, err := Embedded()
+	if err != nil {
+		t.Fatalf("embedded pricing.json is invalid: %v", err)
+	}
+	if len(embedded.Providers) == 0 {
+		t.Fatal("embedded pricing.json has no providers")
+	}
+	repository, err := Load(filepath.Join("..", "..", "pricing.json"))
 	if err != nil {
 		t.Fatalf("repository pricing.json is invalid: %v", err)
 	}
-	if len(catalog.Providers) == 0 {
-		t.Fatal("repository pricing.json has no providers")
+	if modelCount(embedded) != modelCount(repository) {
+		t.Fatalf("embedded models = %d, repository models = %d; regenerate the embedded catalog",
+			modelCount(embedded), modelCount(repository))
+	}
+}
+
+func TestNormalizeModelIDStripsProviderAndSnapshotNoise(t *testing.T) {
+	tests := []struct {
+		provider string
+		raw      string
+		want     string
+	}{
+		{"openrouter", "anthropic/claude-sonnet-4.5:thinking", "claude-sonnet-4-5"},
+		{"openrouter", "openai/gpt-6.3-astra:free", "gpt-6.3-astra"},
+		{"openrouter", "deepseek/deepseek-chat", "deepseek-chat"},
+		{"openrouter", "qwen/qwen4-35b-a3b:tee", "qwen4-35b-a3b"},
+		{"openrouter", "minimax/minimax-m2.7", "minimax-m2.7"},
+		{"openrouter", "x-ai/grok-4.20", "grok-4.20"},
+		{"anthropic", "us.anthropic.claude-3-5-sonnet-20241022-v2:0", "claude-3-5-sonnet"},
+		{"anthropic", "global.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5"},
+		{"anthropic", "publishers/anthropic/models/claude-3-5-sonnet@20240620", "claude-3-5-sonnet"},
+		{"gemini", "publishers/google/models/gemini-2.5-pro", "gemini-2.5-pro"},
+		{"openai", "openai/gpt-4o-2024-08-06", "gpt-4o"},
+		{"openai", "gpt-5.4-2026-11-09", "gpt-5.4"},
+	}
+	for _, test := range tests {
+		if got := NormalizeModelID(test.provider, test.raw); got != test.want {
+			t.Fatalf("NormalizeModelID(%q, %q) = %q, want %q", test.provider, test.raw, got, test.want)
+		}
 	}
 }

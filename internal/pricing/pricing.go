@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,8 +30,9 @@ const (
 	OpenRouterSource = "https://openrouter.ai/api/v1/models"
 	// DefaultRemoteURL is the published cache downloaded by kfuse.
 	DefaultRemoteURL = "https://raw.githubusercontent.com/sambaram/kfuse/main/pricing.json"
-	// RefreshInterval is how long a local pricing cache stays fresh.
-	RefreshInterval = 12 * time.Hour
+	// RefreshInterval is how long a local pricing cache stays fresh. The
+	// catalog is regenerated daily by .github/workflows/update-pricing.yml.
+	RefreshInterval = 24 * time.Hour
 	// DefaultTimeout bounds a pricing refresh. Startup never waits for it.
 	DefaultTimeout = 2 * time.Second
 	// maxCatalogBytes bounds both downloaded and locally cached catalogs.
@@ -65,14 +67,99 @@ func NormalizeProvider(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "anthropic":
 		return "anthropic"
-	case "openai":
+	case "openai", "azure", "azure-openai", "azure_openai":
 		return "openai"
-	case "google", "gemini":
+	case "google", "gemini", "vertex", "google-vertex", "google_vertex", "googlevertex":
 		return "gemini"
-	case "x-ai", "xai", "grok":
+	case "x-ai", "xai", "x.ai", "grok":
 		return "grok"
+	case "alibaba", "dashscope", "qwen":
+		return "qwen"
+	case "minimax":
+		return "minimax"
 	default:
 		return strings.ToLower(strings.TrimSpace(provider))
+	}
+}
+
+// modelDateSuffix matches provider snapshot dates such as -20261109 and
+// -2026-11-09. Version suffixes such as -4.5 are intentionally preserved.
+var modelDateSuffix = regexp.MustCompile(`(?:-\d{4}-\d{2}-\d{2}|-\d{8})$`)
+
+// modelVersionSuffix matches Bedrock style revision suffixes such as -v1 and
+// -v1.2.
+var modelVersionSuffix = regexp.MustCompile(`-v\d+(?:\.\d+)?$`)
+
+// bedrockPrefixes are stripped from Bedrock and Vertex model identifiers so
+// us.anthropic.claude-3-5-sonnet-20241022-v2:0 and
+// publishers/anthropic/models/claude-3-5-sonnet both resolve to the same
+// canonical family name.
+var bedrockPrefixes = []string{
+	"us-gov.", "us.", "eu.", "apac.", "global.", "ca.", "sa.", "me.", "af.", "il.",
+	"anthropic.", "meta.", "mistral.", "cohere.", "amazon.", "ai21.",
+	"deepseek.", "qwen.", "minimax.", "stability.", "writer.", "twelvelabs.",
+}
+
+// NormalizeModelID canonicalizes a provider model identifier for both catalog
+// generation and runtime lookup. It removes provider namespaces (anthropic/,
+// openai/, ~vendor/), Bedrock/Vertex prefixes, variant tags (:free, :tee,
+// :thinking, :batch), revision suffixes (-v1:0), and snapshot dates while
+// preserving the model family and version (gpt-6.3, qwen2.5, claude-4.5).
+func NormalizeModelID(provider, raw string) string {
+	model := strings.ToLower(strings.TrimSpace(raw))
+	if model == "" {
+		return ""
+	}
+	model = strings.TrimPrefix(model, "models/")
+	if index := strings.Index(model, "/models/"); index >= 0 {
+		model = model[index+len("/models/"):]
+	}
+	if index := strings.IndexByte(model, '['); index > 0 {
+		model = model[:index]
+	}
+	if index := strings.IndexByte(model, '@'); index > 0 {
+		model = model[:index]
+	}
+	// Variant tags and Ollama-style size tags share the colon separator.
+	if index := strings.IndexByte(model, ':'); index > 0 {
+		model = model[:index]
+	}
+	if index := strings.LastIndexByte(model, '/'); index >= 0 {
+		model = model[index+1:]
+	}
+	model = stripBedrockPrefixes(model)
+	for {
+		trimmed := model
+		trimmed = modelVersionSuffix.ReplaceAllString(trimmed, "")
+		trimmed = strings.TrimSuffix(trimmed, "-latest")
+		trimmed = modelDateSuffix.ReplaceAllString(trimmed, "")
+		if trimmed == model {
+			break
+		}
+		model = trimmed
+	}
+	// Anthropic publishes dotted versions while the Messages API uses
+	// hyphens. Claude IDs are normalized on every route (including OpenRouter
+	// vendor-prefixed IDs) so catalog keys agree.
+	if NormalizeProvider(provider) == "anthropic" || strings.HasPrefix(model, "claude") {
+		model = strings.ReplaceAll(model, ".", "-")
+	}
+	return model
+}
+
+func stripBedrockPrefixes(model string) string {
+	for {
+		stripped := false
+		for _, prefix := range bedrockPrefixes {
+			if strings.HasPrefix(model, prefix) {
+				model = model[len(prefix):]
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			return model
+		}
 	}
 }
 
@@ -207,20 +294,15 @@ func validateFallbackMap(src map[string]Rate) (map[string]Rate, error) {
 }
 
 func validateRate(rate Rate) error {
-	positive := false
 	for _, value := range []float64{rate.Input, rate.Output, rate.CacheRead, rate.CacheWrite} {
 		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
 			return errors.New("rates must be non-negative finite numbers")
 		}
-		if value > 0 {
-			positive = true
-		}
 	}
-	if !positive {
-		// A silently zero-priced model would let it bypass the budget. The
-		// generator skips free models for the same reason.
-		return errors.New("at least one rate must be positive")
-	}
+	// Zero-priced entries are kept so the published catalog mirrors every
+	// provider model (free tiers, previews, and local gateways). The budget
+	// tracker refuses to charge an all-zero rate and falls through to a
+	// family or conservative fallback instead.
 	return nil
 }
 

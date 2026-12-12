@@ -325,6 +325,9 @@ func (t *Tracker) SetPricingCache(prices map[Provider]map[string]ModelPrice, fal
 		if err := validateModelPrice(price); err != nil {
 			return fmt.Errorf("pricing cache fallback %s: %w", provider, err)
 		}
+		if !usablePrice(price) {
+			return fmt.Errorf("pricing cache fallback %s: input and output rates must not both be zero", provider)
+		}
 		cachedFallback[provider] = price
 	}
 
@@ -373,10 +376,19 @@ func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
 	if price, ok := lookupPricing(custom, normalized, raw); ok {
 		return price, true
 	}
+	if price, ok := familyPriceFromTable(custom, normalized); ok {
+		return price, true
+	}
 	if price, ok := lookupCachedPricing(cloud, provider, normalized, raw); ok {
 		return price, true
 	}
+	if price, ok := lookupCachedFamily(cloud, provider, normalized); ok {
+		return price, true
+	}
 	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {
+		return price, true
+	}
+	if price, ok := lookupCachedFamily(cached, provider, normalized); ok {
 		return price, true
 	}
 	builtin, exact := PriceFor(provider, model)
@@ -475,19 +487,41 @@ func lookupCachedPricing(prices map[Provider]map[string]ModelPrice, provider Pro
 	if price, ok := lookupPricing(prices[provider], normalized, raw); ok {
 		return price, true
 	}
-	// OpenRouter and custom gateways may proxy any supported vendor. Their
-	// model IDs are vendor-stripped during normalization, so search the
-	// provider catalogs as a fallback.
-	if provider == ProviderOpenRouter || provider == ProviderCustom {
-		for _, candidate := range []Provider{
-			ProviderAnthropic, ProviderOpenAI, ProviderGemini, ProviderGrok,
-		} {
-			if candidate == provider {
-				continue
-			}
-			if price, ok := lookupPricing(prices[candidate], normalized, raw); ok {
-				return price, true
-			}
+	// OpenRouter, custom gateways, and OpenAI-compatible aliases (local
+	// vLLM/Ollama, DashScope, MiniMax, and similar) may proxy any vendor.
+	if !multiVendorProvider(provider) {
+		return ModelPrice{}, false
+	}
+	for _, candidate := range providerSearchOrder(prices, provider) {
+		if candidate == provider {
+			continue
+		}
+		if price, ok := lookupPricing(prices[candidate], normalized, raw); ok {
+			return price, true
+		}
+	}
+	return ModelPrice{}, false
+}
+
+// lookupCachedFamily applies the longest-prefix family rule across the loaded
+// catalog. It runs after exact matching so a published family rate covers a
+// brand-new model version without overriding any exact entry.
+func lookupCachedFamily(prices map[Provider]map[string]ModelPrice, provider Provider, normalized string) (ModelPrice, bool) {
+	if len(prices) == 0 {
+		return ModelPrice{}, false
+	}
+	if price, ok := familyPriceFromTable(prices[provider], normalized); ok {
+		return price, true
+	}
+	if !multiVendorProvider(provider) {
+		return ModelPrice{}, false
+	}
+	for _, candidate := range providerSearchOrder(prices, provider) {
+		if candidate == provider {
+			continue
+		}
+		if price, ok := familyPriceFromTable(prices[candidate], normalized); ok {
+			return price, true
 		}
 	}
 	return ModelPrice{}, false
@@ -507,7 +541,7 @@ func lookupPricing(prices map[string]ModelPrice, keys ...string) (ModelPrice, bo
 				continue
 			}
 			seen[candidate] = struct{}{}
-			if price, ok := prices[candidate]; ok {
+			if price, ok := prices[candidate]; ok && usablePrice(price) {
 				return price, true
 			}
 		}
@@ -921,10 +955,19 @@ func (t *Tracker) matchedPrice(provider Provider, model string) (ModelPrice, boo
 	if price, ok := lookupPricing(custom, normalized, raw); ok {
 		return price, true
 	}
+	if price, ok := familyPriceFromTable(custom, normalized); ok {
+		return price, true
+	}
 	if price, ok := lookupCachedPricing(cloud, provider, normalized, raw); ok {
 		return price, true
 	}
+	if price, ok := lookupCachedFamily(cloud, provider, normalized); ok {
+		return price, true
+	}
 	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {
+		return price, true
+	}
+	if price, ok := lookupCachedFamily(cached, provider, normalized); ok {
 		return price, true
 	}
 	builtin, exact := PriceFor(provider, model)

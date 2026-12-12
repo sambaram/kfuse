@@ -8,14 +8,11 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 )
 
 const maxOpenRouterBytes = 8 << 20
-
-var catalogDateSuffix = regexp.MustCompile(`(?:-\d{4}-\d{2}-\d{2}|-\d{8})$`)
 
 type openRouterResponse struct {
 	Data []openRouterModel `json:"data"`
@@ -35,11 +32,6 @@ type openRouterPricing struct {
 	InputCacheWrite flexibleFloat `json:"input_cache_write"`
 	CacheRead       flexibleFloat `json:"cache_read"`
 	CacheWrite      flexibleFloat `json:"cache_write"`
-}
-
-type generatedModel struct {
-	rate Rate
-	id   string
 }
 
 // FetchOpenRouter downloads the public OpenRouter catalog with a bounded body
@@ -77,15 +69,17 @@ func FetchOpenRouter(ctx context.Context, client *http.Client, source string) ([
 }
 
 // BuildOpenRouterCatalog converts an OpenRouter /models response into a kfuse
-// pricing catalog. Existing fallbacks are preserved, and generated_at is kept
-// when all provider rates are unchanged so the sync workflow only commits real
-// price changes.
+// pricing catalog. Every model is kept except :batch endpoints: all vendors,
+// free tiers, previews, aliases, and dated snapshots are represented by their
+// canonical family name. Existing fallbacks are preserved, and generated_at is
+// kept when all provider rates are unchanged so the daily sync only commits
+// real price changes.
 func BuildOpenRouterCatalog(data []byte, existing Catalog, now time.Time) (Catalog, error) {
 	payload, err := parseOpenRouter(data)
 	if err != nil {
 		return Catalog{}, err
 	}
-	candidates := make(map[string]map[string]generatedModel)
+	providers := make(map[string]map[string]Rate)
 	for _, model := range payload.Data {
 		provider, modelID, ok := splitOpenRouterModel(model.ID)
 		if !ok {
@@ -95,50 +89,47 @@ func BuildOpenRouterCatalog(data []byte, existing Catalog, now time.Time) (Catal
 		if !ok {
 			continue
 		}
-		models := candidates[provider]
+		models := providers[provider]
 		if models == nil {
-			models = make(map[string]generatedModel)
-			candidates[provider] = models
+			models = make(map[string]Rate)
+			providers[provider] = models
 		}
-		if previous, exists := models[modelID]; !exists || model.ID > previous.id {
-			models[modelID] = generatedModel{rate: rate, id: model.ID}
-		}
-	}
-
-	providers := make(map[string]map[string]Rate, len(candidates))
-	for provider, models := range candidates {
-		if len(models) == 0 {
+		// Dated snapshots, aliases, and variant endpoints can collapse onto
+		// the same family key. Keep the most conservative component rate so a
+		// merged entry never understates a member of that family.
+		if previous, exists := models[modelID]; exists {
+			models[modelID] = maxRate(previous, rate)
 			continue
 		}
-		out := make(map[string]Rate, len(models))
-		for modelID, generated := range models {
-			out[modelID] = generated.rate
-		}
-		providers[provider] = out
+		models[modelID] = rate
 	}
 	if len(providers) == 0 {
-		return Catalog{}, fmt.Errorf("OpenRouter response contained no supported provider pricing")
+		return Catalog{}, fmt.Errorf("OpenRouter response contained no model pricing")
 	}
 
-	// Curated provider blocks are carried over unchanged when the generator
-	// does not produce them. DeepSeek is the motivating case: it is priced
-	// from its own published card and never appears under the four vendors
-	// this generator accepts, so a scheduled refresh must not delete it.
+	// Curated provider blocks and hand-verified model cards are preserved. A
+	// generated entry always wins on a collision, but curated-only models
+	// (DeepSeek's published reasoner card, for example) survive a refresh even
+	// when OpenRouter now emits the same provider under different IDs.
 	for rawProvider, models := range existing.Providers {
 		provider := NormalizeProvider(rawProvider)
-		if _, generated := providers[provider]; generated {
-			continue
+		generated := providers[provider]
+		if generated == nil {
+			generated = make(map[string]Rate)
+			providers[provider] = generated
 		}
-		clean := make(map[string]Rate, len(models))
 		for rawModel, rate := range models {
-			model := strings.ToLower(strings.TrimSpace(rawModel))
+			model := NormalizeModelID(provider, rawModel)
 			if model == "" || validateRate(rate) != nil {
 				continue
 			}
-			clean[model] = rate
+			if _, exists := generated[model]; exists {
+				continue
+			}
+			generated[model] = rate
 		}
-		if len(clean) > 0 {
-			providers[provider] = clean
+		if len(generated) == 0 {
+			delete(providers, provider)
 		}
 	}
 
@@ -161,6 +152,17 @@ func BuildOpenRouterCatalog(data []byte, existing Catalog, now time.Time) (Catal
 	return catalog, nil
 }
 
+// maxRate returns the component-wise maximum of two rates. It is used when
+// multiple source IDs collapse onto one canonical family key.
+func maxRate(a, b Rate) Rate {
+	return Rate{
+		Input:      math.Max(a.Input, b.Input),
+		Output:     math.Max(a.Output, b.Output),
+		CacheRead:  math.Max(a.CacheRead, b.CacheRead),
+		CacheWrite: math.Max(a.CacheWrite, b.CacheWrite),
+	}
+}
+
 func parseOpenRouter(data []byte) (openRouterResponse, error) {
 	var payload openRouterResponse
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,58 +180,35 @@ func splitOpenRouterModel(id string) (provider, model string, ok bool) {
 	if !found || rawModel == "" {
 		return "", "", false
 	}
-	// Variant suffixes such as :free, :extended, and :thinking have different
-	// billing and must not overwrite the canonical model entry.
-	if strings.Contains(rawModel, ":") {
+	// Every endpoint is catalogued except batch billing routes. Free, tee,
+	// thinking, preview, and dated variants share their canonical model key.
+	if hasBatchVariant(rawModel) {
 		return "", "", false
 	}
+	// Hidden/stealth aliases use a leading ~vendor namespace. The tilde is a
+	// routing detail, not a different provider.
+	vendor = strings.TrimPrefix(vendor, "~")
 	provider = NormalizeProvider(vendor)
-	switch provider {
-	case "anthropic", "openai", "gemini", "grok":
-	default:
+	if provider == "" {
 		return "", "", false
 	}
-	model = normalizeCatalogModel(provider, rawModel)
+	model = NormalizeModelID(provider, rawModel)
 	if model == "" {
 		return "", "", false
 	}
 	return provider, model, true
 }
 
-func normalizeCatalogModel(provider, model string) string {
-	model = strings.ToLower(strings.TrimSpace(model))
-	if i := strings.IndexByte(model, '['); i > 0 {
-		model = model[:i]
-	}
-	if i := strings.IndexByte(model, '@'); i > 0 {
-		model = model[:i]
-	}
-	model = strings.TrimPrefix(model, "models/")
-	// Anthropic's public API reports hyphens while OpenRouter uses dots.
-	if provider == "anthropic" {
-		model = strings.ReplaceAll(model, ".", "-")
-	}
-	model = strings.TrimSuffix(model, ":0")
-	if i := strings.LastIndex(model, "-v"); i > 0 && digitsOnly(model[i+2:]) {
-		model = model[:i]
-	}
-	model = strings.TrimSuffix(model, "-latest")
-	for catalogDateSuffix.MatchString(model) {
-		model = catalogDateSuffix.ReplaceAllString(model, "")
-	}
-	return model
-}
-
-func digitsOnly(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, r := range value {
-		if r < '0' || r > '9' {
-			return false
+// hasBatchVariant reports whether the endpoint is a :batch billing route.
+// OpenRouter suffixes these IDs with :batch, possibly alongside other tags.
+func hasBatchVariant(rawModel string) bool {
+	parts := strings.Split(rawModel, ":")
+	for _, part := range parts[1:] {
+		if strings.EqualFold(part, "batch") {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func (p openRouterPricing) rate() (Rate, bool) {

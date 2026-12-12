@@ -67,8 +67,8 @@ func TestRunRegeneratesCatalogAndPreservesFallbacks(t *testing.T) {
 	if catalog.Fallbacks["anthropic"].CacheWrite != 18.75 {
 		t.Fatalf("fallbacks = %+v", catalog.Fallbacks)
 	}
-	if _, ok := catalog.Providers["meta"]; ok {
-		t.Fatal("unsupported provider was written")
+	if catalog.Providers["meta"]["llama"].Input != 1 {
+		t.Fatalf("meta rates = %+v", catalog.Providers["meta"])
 	}
 
 	first, err := os.ReadFile(output)

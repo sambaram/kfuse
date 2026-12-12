@@ -3,8 +3,10 @@
 package budget
 
 import (
-	"regexp"
+	"sort"
 	"strings"
+
+	pricingcatalog "github.com/sambaram/kfuse/internal/pricing"
 )
 
 // Provider identifies an upstream API family.
@@ -16,6 +18,8 @@ const (
 	ProviderGemini     Provider = "gemini"
 	ProviderOpenRouter Provider = "openrouter"
 	ProviderGrok       Provider = "grok"
+	ProviderQwen       Provider = "qwen"
+	ProviderMiniMax    Provider = "minimax"
 	// ProviderCustom covers user-defined /custom/<name> routes. Usage from a
 	// custom gateway is auto-detected as Anthropic, OpenAI, Gemini, or
 	// OpenRouter shaped.
@@ -152,6 +156,8 @@ var fallbackPrices = map[Provider]ModelPrice{
 	ProviderGemini:     {Input: 1.25, Output: 10, CacheWrite: 0, CacheRead: 0.125},
 	ProviderOpenRouter: {Input: 30, Output: 180, CacheWrite: 0, CacheRead: 7.50},
 	ProviderGrok:       {Input: 5, Output: 25, CacheWrite: 0, CacheRead: 1.25},
+	ProviderQwen:       {Input: 4, Output: 12, CacheWrite: 0, CacheRead: 0.40},
+	ProviderMiniMax:    {Input: 0.80, Output: 3.10, CacheWrite: 0, CacheRead: 0.08},
 	ProviderCustom:     {Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50},
 }
 
@@ -172,19 +178,36 @@ func SavingsFallback(provider Provider) ModelPrice {
 		return ModelPrice{Input: 0.30, Output: 2.50}
 	case ProviderGrok:
 		return ModelPrice{Input: 3, Output: 15}
+	case ProviderQwen:
+		return ModelPrice{Input: 2, Output: 6}
+	case ProviderMiniMax:
+		return ModelPrice{Input: 0.60, Output: 1.80}
 	default:
 		return ModelPrice{Input: 3, Output: 15}
 	}
 }
 
-var dateSuffixPattern = regexp.MustCompile(`(?:-\d{4}-\d{2}-\d{2}|-\d{8})$`)
+// usablePrice reports whether a rate can produce a non-zero charge. The
+// catalog keeps free tiers and unpriced previews for completeness, but the
+// budget must never bill an all-zero rate.
+func usablePrice(price ModelPrice) bool {
+	return price.Input > 0 || price.Output > 0
+}
 
-// PriceFor returns pricing for a model and whether the exact model was found.
-// Unknown models deliberately use a conservative fallback so a new model name
-// cannot silently bypass the budget.
+// PriceFor returns pricing for a model and whether a rate was found. Exact
+// built-in IDs win first. A brand-new version then inherits the longest known
+// family prefix (claude-fable-5.3 -> claude-fable-5, gpt-6.4 -> gpt-6) before
+// the conservative per-provider fallback is used, so an unknown model can
+// never silently bypass the budget.
 func PriceFor(provider Provider, model string) (ModelPrice, bool) {
 	key := normalizeModel(provider, model)
-	if p, ok := pricing[key]; ok {
+	if p, ok := pricing[key]; ok && usablePrice(p) {
+		return p, true
+	}
+	// The embedded table only matches multi-segment family prefixes. A bare
+	// brand stem is too generic for the static table; the full catalog uses it
+	// below once the embedded/local OpenRouter data is loaded.
+	if p, ok := familyPrice(pricing, key, false); ok {
 		return p, true
 	}
 	if p, ok := fallbackPrices[provider]; ok {
@@ -193,55 +216,182 @@ func PriceFor(provider Provider, model string) (ModelPrice, bool) {
 	return ModelPrice{Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50}, false
 }
 
+// normalizeModel canonicalizes a provider model ID for built-in and catalog
+// lookups. The catalog generator uses the same function, so dashed OpenRouter
+// IDs, Bedrock/Vertex prefixes, variant tags, and dated snapshots all resolve
+// to one key.
 func normalizeModel(provider Provider, model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if m == "" {
-		return ""
-	}
-	if i := strings.IndexByte(m, '['); i > 0 {
-		m = m[:i]
-	}
-	if i := strings.IndexByte(m, '@'); i > 0 {
-		m = m[:i]
-	}
-	m = strings.TrimPrefix(m, "models/")
-	// OpenRouter and OpenAI-compatible gateways prefix model IDs with a
-	// vendor namespace (for example "anthropic/claude-3.5-sonnet").
-	if provider == ProviderOpenRouter || provider == ProviderCustom {
-		if i := strings.IndexByte(m, ':'); i > 0 {
-			m = m[:i]
-		}
-		if i := strings.IndexByte(m, '/'); i > 0 {
-			m = m[i+1:]
-		}
-	}
-	for _, prefix := range []string{
-		"us.anthropic.", "eu.anthropic.", "apac.anthropic.", "global.anthropic.", "anthropic.",
-	} {
-		if strings.HasPrefix(m, prefix) {
-			m = strings.TrimPrefix(m, prefix)
-			break
-		}
-	}
-	m = strings.TrimSuffix(m, ":0")
-	if i := strings.LastIndex(m, "-v"); i > 0 && isDigits(m[i+2:]) {
-		m = m[:i]
-	}
-	m = strings.TrimSuffix(m, "-latest")
-	for dateSuffixPattern.MatchString(m) {
-		m = dateSuffixPattern.ReplaceAllString(m, "")
-	}
-	return m
+	return pricingcatalog.NormalizeModelID(string(provider), model)
 }
 
-func isDigits(s string) bool {
-	if s == "" {
-		return false
+// familyPrefixes returns multi-segment family stems, longest first. A family
+// stem must contain a separator so brand-only names (grok, gemini, claude) do
+// not blanket-match every model from that vendor: gpt-6.4 -> gpt-6,
+// claude-fable-5.3 -> claude-fable-5 -> claude-fable.
+func familyPrefixes(model string) []string {
+	if model == "" {
+		return nil
 	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
+	seen := make(map[string]struct{})
+	var stems []string
+	for i := len(model) - 1; i > 0; i-- {
+		switch model[i] {
+		case '-', '.', '_', '/':
+		default:
+			continue
+		}
+		stem := model[:i]
+		if len(stem) < 3 || !strings.ContainsAny(stem, "-._/") {
+			continue
+		}
+		if _, ok := seen[stem]; ok {
+			continue
+		}
+		seen[stem] = struct{}{}
+		stems = append(stems, stem)
+	}
+	return stems
+}
+
+// brandPrefixes returns the bare vendor family for a model: deepseek-v5 ->
+// deepseek, qwen5 -> qwen, minimax-m3 -> minimax. The full OpenRouter catalog
+// uses these only after every multi-segment stem has failed, so a brand-new
+// version from a known vendor still inherits a sensible rate.
+func brandPrefixes(model string) []string {
+	if model == "" {
+		return nil
+	}
+	var brands []string
+	brand := model
+	if index := strings.IndexAny(brand, "-._/"); index > 0 {
+		brand = brand[:index]
+	}
+	trimmed := strings.TrimRightFunc(brand, func(r rune) bool { return r >= '0' && r <= '9' })
+	if trimmed != "" {
+		brand = trimmed
+	}
+	if len(brand) >= 3 {
+		brands = append(brands, brand)
+	}
+	return brands
+}
+
+// familyPriceFromTable is the catalog variant: it tries multi-segment stems,
+// then the vendor brand.
+func familyPriceFromTable(table map[string]ModelPrice, model string) (ModelPrice, bool) {
+	return familyPrice(table, model, true)
+}
+
+// familyPrice selects the most conservative rate among keys that extend a
+// family prefix. Component-wise maximum keeps a merged or brand-new model from
+// being under-billed relative to any known member of its family.
+func familyPrice(table map[string]ModelPrice, model string, allowBrand bool) (ModelPrice, bool) {
+	if len(table) == 0 || model == "" {
+		return ModelPrice{}, false
+	}
+	stems := familyPrefixes(model)
+	if allowBrand {
+		stems = append(stems, brandPrefixes(model)...)
+	}
+	for _, stem := range stems {
+		var best ModelPrice
+		found := false
+		for key, price := range table {
+			if !usablePrice(price) || !isFamilyKey(key, stem) {
+				continue
+			}
+			if !found || moreConservativePrice(price, best) {
+				best = price
+				found = true
+			}
+		}
+		if found {
+			return best, true
 		}
 	}
-	return true
+	return ModelPrice{}, false
+}
+
+// isFamilyKey reports whether key is the family stem itself or a member whose
+// next character starts a version: a separator or a digit (qwen -> qwen4).
+func isFamilyKey(key, stem string) bool {
+	if key == stem {
+		return true
+	}
+	if len(key) <= len(stem) || !strings.HasPrefix(key, stem) {
+		return false
+	}
+	next := key[len(stem)]
+	if next >= '0' && next <= '9' {
+		return true
+	}
+	switch next {
+	case '-', '.', '_', '/':
+		return true
+	default:
+		return false
+	}
+}
+
+func moreConservativePrice(candidate, current ModelPrice) bool {
+	if candidate.Input != current.Input {
+		return candidate.Input > current.Input
+	}
+	if candidate.Output != current.Output {
+		return candidate.Output > current.Output
+	}
+	if candidate.CacheRead != current.CacheRead {
+		return candidate.CacheRead > current.CacheRead
+	}
+	return candidate.CacheWrite > current.CacheWrite
+}
+
+// providerSearchOrder returns the provider tables to consult for a model,
+// requested provider first. OpenRouter, custom gateways, and OpenAI-compatible
+// aliases (local vLLM/Ollama, DashScope, MiniMax) may proxy any vendor.
+func providerSearchOrder(prices map[Provider]map[string]ModelPrice, requested Provider) []Provider {
+	if len(prices) == 0 {
+		return nil
+	}
+	order := make([]Provider, 0, len(prices))
+	seen := make(map[Provider]struct{}, len(prices))
+	add := func(provider Provider) {
+		if _, ok := prices[provider]; !ok {
+			return
+		}
+		if _, ok := seen[provider]; ok {
+			return
+		}
+		seen[provider] = struct{}{}
+		order = append(order, provider)
+	}
+	add(requested)
+	for _, provider := range []Provider{
+		ProviderAnthropic, ProviderOpenAI, ProviderGemini, ProviderGrok,
+		ProviderQwen, ProviderMiniMax, ProviderOpenRouter,
+	} {
+		add(provider)
+	}
+	rest := make([]string, 0, len(prices))
+	for provider := range prices {
+		if _, ok := seen[provider]; !ok {
+			rest = append(rest, string(provider))
+		}
+	}
+	sort.Strings(rest)
+	for _, provider := range rest {
+		add(Provider(provider))
+	}
+	return order
+}
+
+// multiVendorProvider reports whether a route can proxy models from any vendor
+// and should therefore search every catalog provider block.
+func multiVendorProvider(provider Provider) bool {
+	switch provider {
+	case ProviderOpenRouter, ProviderCustom, ProviderOpenAI:
+		return true
+	default:
+		return false
+	}
 }

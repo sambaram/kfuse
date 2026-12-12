@@ -43,6 +43,95 @@ func TestConfigurePricingDisabledSkipsBackgroundFetch(t *testing.T) {
 	}
 }
 
+func TestConfigurePricingOfflineSkipsBackgroundFetch(t *testing.T) {
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{live: io.Discard, tracker: tracker}
+	sess.configurePricing(sessionConfig{
+		PricingCachePath:  filepath.Join(t.TempDir(), "pricing.json"),
+		PricingURL:        server.URL,
+		PricingClient:     server.Client(),
+		AutoUpdatePricing: true,
+		Offline:           true,
+	})
+	time.Sleep(100 * time.Millisecond)
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("offline mode still made %d request(s)", got)
+	}
+}
+
+// The daily catalog refresh is independent of a kfuse-cloud login.
+func TestConfigurePricingRefreshesWithoutCloudLogin(t *testing.T) {
+	var hits int32
+	catalog, err := pricing.Encode(pricing.Catalog{
+		Version: pricing.Version,
+		Providers: map[string]map[string]pricing.Rate{
+			"openai": {"gpt-catalog-test": {Input: 4, Output: 8}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write(catalog)
+	}))
+	defer server.Close()
+
+	tracker, err := budget.NewTracker(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{live: io.Discard, tracker: tracker}
+	sess.configurePricing(sessionConfig{
+		PricingCachePath:  filepath.Join(t.TempDir(), "pricing.json"),
+		PricingURL:        server.URL,
+		PricingClient:     server.Client(),
+		AutoUpdatePricing: true,
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&hits) == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := atomic.LoadInt32(&hits); got == 0 {
+		t.Fatal("auto_update_pricing did not refresh without a cloud login")
+	}
+}
+
+func TestConfigurePricingLoadsEmbeddedCatalogWhenCacheMissing(t *testing.T) {
+	embedded, err := pricing.Embedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rate, ok := embedded.Providers["openai"]["gpt-6.3-astra"]
+	if !ok {
+		t.Skip("embedded catalog has no gpt-6.3-astra fixture")
+	}
+	tracker, err := budget.NewTracker(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &session{live: io.Discard, tracker: tracker}
+	sess.configurePricing(sessionConfig{
+		PricingCachePath:  filepath.Join(t.TempDir(), "missing.json"),
+		AutoUpdatePricing: false,
+	})
+	tracker.Charge(budget.ProviderOpenAI, "gpt-6.3-astra", budget.Usage{Input: 1_000_000})
+	got := tracker.SpentUSD()
+	if got <= 0 || math.Abs(got-rate.Input) > 1e-9 {
+		t.Fatalf("embedded spend = %v, want %v", got, rate.Input)
+	}
+}
+
 func TestApplyPricingCatalogSetsTrackerRates(t *testing.T) {
 	tracker, err := budget.NewTracker(10)
 	if err != nil {

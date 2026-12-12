@@ -177,7 +177,7 @@ func TestRefreshIfStaleAsyncReturnsBeforeOfflineFetch(t *testing.T) {
 	}
 }
 
-func TestNeedsRefreshUsesTwelveHourWindow(t *testing.T) {
+func TestNeedsRefreshUsesDailyWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pricing.json")
 	if err := os.WriteFile(path, testCatalogJSON(t), 0o600); err != nil {
 		t.Fatal(err)
@@ -189,11 +189,11 @@ func TestNeedsRefreshUsesTwelveHourWindow(t *testing.T) {
 	if NeedsRefresh(path, now, RefreshInterval) {
 		t.Fatal("fresh cache was marked stale")
 	}
-	if err := os.Chtimes(path, now.Add(-13*time.Hour), now.Add(-13*time.Hour)); err != nil {
+	if err := os.Chtimes(path, now.Add(-25*time.Hour), now.Add(-25*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if !NeedsRefresh(path, now, RefreshInterval) {
-		t.Fatal("13-hour-old cache was treated as fresh")
+		t.Fatal("25-hour-old cache was treated as fresh")
 	}
 }
 

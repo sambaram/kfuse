@@ -403,10 +403,14 @@ mode: redact
 # mode: shadow runs every guard passively without blocking or rewriting.
 port: %d
 
-# Refresh the provider pricing catalog in the background only after "kfuse
-# login"; unauthenticated runs stay fully offline. Use "kfuse update-pricing" to
-# refresh on demand. Set false to disable background refresh entirely.
+# Refresh the complete provider pricing catalog in the background once a day.
+# The request is a read-only GET to the public kfuse catalog and carries no
+# user data. Use "kfuse update-pricing" to refresh on demand. Set false to
+# disable the background refresh entirely.
 auto_update_pricing: true
+# offline: true skips the daily background refresh while still using the
+# embedded catalog and ~/.kfuse/pricing.json.
+offline: false
 
 # Print a compact end-of-session receipt from "kfuse run". The standalone
 # "kfuse receipt" command works regardless of this setting.

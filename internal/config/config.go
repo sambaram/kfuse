@@ -117,12 +117,16 @@ type Config struct {
 	FallbackModel string
 	// ModelPricing overrides or adds per-1M-token USD rates by model ID.
 	ModelPricing map[string]ModelPricing
-	// AutoUpdatePricing enables a best-effort background refresh of the local
-	// pricing catalog when it is missing or older than 12 hours. Background
-	// refresh runs only after "kfuse login" so an unauthenticated run stays
-	// fully offline; use "kfuse update-pricing" to refresh on demand. The
-	// existing cache is always used.
+	// AutoUpdatePricing enables a best-effort daily background refresh of the
+	// local pricing catalog when it is missing or older than 24 hours. The
+	// refresh is a read-only GET to the public repository catalog with no user
+	// data; use "kfuse update-pricing" for an on-demand refresh. The embedded
+	// and existing cache catalogs are always used.
 	AutoUpdatePricing bool
+	// Offline disables the background pricing refresh while still loading the
+	// embedded and local catalogs. It also lets `--offline` override a config
+	// file that enables auto updates.
+	Offline bool
 	// Receipt prints the compact end-of-session receipt for `kfuse run`.
 	Receipt bool
 	// Guardrails turns on SSE tool-call denial. Empty deny lists use the
@@ -711,6 +715,12 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: auto_update_pricing must be true or false", path, lineNo)
 			}
 			cfg.AutoUpdatePricing = value
+		case "offline":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: offline must be true or false", path, lineNo)
+			}
+			cfg.Offline = value
 		case "receipt":
 			value, err := strconv.ParseBool(strings.ToLower(raw))
 			if err != nil {

@@ -1,21 +1,21 @@
-name: sync-pricing
+name: update-pricing
 
 on:
   schedule:
-    # Every 12 hours. Scheduled workflows run on the default branch.
-    - cron: "0 */12 * * *"
+    # Daily full-catalog refresh. Scheduled workflows run on the default branch.
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: sync-pricing
+  group: update-pricing
   cancel-in-progress: true
 
 jobs:
   sync:
-    name: Refresh pricing.json from OpenRouter
+    name: Refresh the complete pricing catalog from OpenRouter
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
@@ -33,7 +33,11 @@ jobs:
       - name: Test pricing sync
         run: go test ./internal/pricing ./cmd/sync-pricing
 
-      - name: Regenerate pricing catalog
+      # Every OpenRouter model is kept except :batch endpoints, across all
+      # vendors (Anthropic, OpenAI, Google, DeepSeek, xAI, Qwen, MiniMax,
+      # Meta, Mistral, and the rest). pricing.json is also embedded into the
+      # next kfuse binary, so a fresh install has full coverage immediately.
+      - name: Regenerate the full pricing catalog
         run: go run ./cmd/sync-pricing -output pricing.json
 
       - name: Commit changed prices
@@ -45,5 +49,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add pricing.json
-          git commit -m "chore(pricing): sync provider pricing"
+          git commit -m "chore(pricing): sync full provider catalog"
           git push origin HEAD:main

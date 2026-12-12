@@ -15,9 +15,10 @@ import (
 const updatePricingUsage = `Usage:
   kfuse update-pricing
 
-Downloads the latest provider pricing catalog from the kfuse repository and
-atomically replaces ~/.kfuse/pricing.json. Background refresh is controlled by
-auto_update_pricing in config.yaml; this command always performs a refresh.
+Downloads the complete provider pricing catalog from the kfuse repository and
+atomically replaces ~/.kfuse/pricing.json. The background daily refresh is
+controlled by auto_update_pricing and offline in config.yaml; this command
+always performs a refresh.
 
 Exit status is 0 when the cache is current or was updated, and 1 on failure.
 `

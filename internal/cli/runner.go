@@ -67,6 +67,9 @@ type Options struct {
 	PricingURL        string
 	PricingClient     *http.Client
 	AutoUpdatePricing bool
+	// Offline disables the background pricing refresh. The embedded and local
+	// catalogs are still loaded.
+	Offline bool
 	// Loop detection is disabled when LoopThreshold or LoopWindowSec is zero.
 	LoopThreshold int
 	LoopWindowSec int
@@ -210,6 +213,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		PricingURL:           opts.PricingURL,
 		PricingClient:        opts.PricingClient,
 		AutoUpdatePricing:    opts.AutoUpdatePricing,
+		Offline:              opts.Offline,
 		LoopThreshold:        opts.LoopThreshold,
 		LoopWindowSec:        opts.LoopWindowSec,
 		LoopMode:             opts.LoopMode,
