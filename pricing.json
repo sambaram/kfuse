@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-11T04:58:11Z",
+  "generated_at": "2026-12-12T04:44:17Z",
   "source": "https://openrouter.ai/api/v1/models",
   "currency": "USD",
   "unit": "USD per 1M tokens",
@@ -317,9 +317,9 @@
         "cache_write": 0
       },
       "gemma-4-26b-a4b-it": {
-        "input": 0.032878,
-        "output": 0.120553,
-        "cache_read": 0.009225,
+        "input": 0.0675,
+        "output": 0.2025,
+        "cache_read": 0.03375,
         "cache_write": 0
       },
       "gemma-4-31b-it": {
@@ -404,28 +404,16 @@
         "cache_read": 0.125,
         "cache_write": 0
       },
-      "gpt-5-image": {
-        "input": 10,
-        "output": 10,
-        "cache_read": 1.25,
-        "cache_write": 0
-      },
       "gpt-5-mini": {
         "input": 0.25,
         "output": 2,
-        "cache_read": 0.025,
+        "cache_read": 0.03,
         "cache_write": 0
       },
       "gpt-5-nano": {
         "input": 0.05,
         "output": 0.4,
-        "cache_read": 0.005,
-        "cache_write": 0
-      },
-      "gpt-5-pro": {
-        "input": 15,
-        "output": 120,
-        "cache_read": 0,
+        "cache_read": 0.01,
         "cache_write": 0
       },
       "gpt-5.1": {
@@ -650,6 +638,12 @@
         "cache_read": 0.1,
         "cache_write": 2.5
       },
+      "gpt-6.3-astra": {
+        "input": 8,
+        "output": 40,
+        "cache_read": 0.4,
+        "cache_write": 10
+      },
       "gpt-audio": {
         "input": 2.5,
         "output": 10,
@@ -684,18 +678,6 @@
         "input": 0.17,
         "output": 0.36,
         "cache_read": 0.09,
-        "cache_write": 0
-      },
-      "o3": {
-        "input": 2,
-        "output": 8,
-        "cache_read": 0.5,
-        "cache_write": 0
-      },
-      "o3-pro": {
-        "input": 20,
-        "output": 80,
-        "cache_read": 0,
         "cache_write": 0
       }
     }
