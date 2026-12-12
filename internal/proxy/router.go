@@ -31,6 +31,13 @@ var ErrRouteNotFound = errors.New("unknown kfuse route")
 // Route maps a local prefix to one upstream API family.
 type Route struct {
 	Provider budget.Provider
+	// Pricing names the vendor whose published rate card prices this route.
+	// It differs from Provider when the wire protocol and the served vendor
+	// are not the same: /deepseek speaks OpenAI's protocol while serving
+	// DeepSeek models, and an Anthropic base URL pointed at DeepSeek speaks
+	// Anthropic's protocol while serving DeepSeek models. Empty means
+	// Provider.
+	Pricing  budget.Provider
 	Prefix   string
 	// Name is a stable, human-readable identifier used in banners and audit
 	// events. Custom routes are named "custom/<name>", configured aliases use
@@ -41,6 +48,15 @@ type Route struct {
 	// request path. Dynamic routes are never registered up front, so their
 	// ReverseProxy is built on first use.
 	Dynamic bool
+}
+
+// PriceProvider returns the provider whose rates price this route. It is the
+// resolved pricing vendor, falling back to the wire provider.
+func (route Route) PriceProvider() budget.Provider {
+	if route.Pricing != "" {
+		return route.Pricing
+	}
+	return route.Provider
 }
 
 // RouterConfig describes every local route and its upstream origin. Empty
@@ -122,15 +138,17 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 	}
 
 	routes := []Route{
-		{Provider: budget.ProviderAnthropic, Prefix: AnthropicPrefix, Name: "anthropic", Target: anthropicURL},
-		{Provider: budget.ProviderOpenAI, Prefix: OpenAIPrefix, Name: "openai", Target: openAIURL},
-		{Provider: budget.ProviderGemini, Prefix: GeminiPrefix, Name: "gemini", Target: geminiURL},
-		{Provider: budget.ProviderOpenRouter, Prefix: OpenRouterPrefix, Name: "openrouter", Target: openRouterURL},
-		{Provider: budget.ProviderGrok, Prefix: GrokPrefix, Name: "grok", Target: grokURL},
+		{Provider: budget.ProviderAnthropic, Pricing: pricingProvider(budget.ProviderAnthropic, anthropicURL), Prefix: AnthropicPrefix, Name: "anthropic", Target: anthropicURL},
+		{Provider: budget.ProviderOpenAI, Pricing: pricingProvider(budget.ProviderOpenAI, openAIURL), Prefix: OpenAIPrefix, Name: "openai", Target: openAIURL},
+		{Provider: budget.ProviderGemini, Pricing: pricingProvider(budget.ProviderGemini, geminiURL), Prefix: GeminiPrefix, Name: "gemini", Target: geminiURL},
+		{Provider: budget.ProviderOpenRouter, Pricing: pricingProvider(budget.ProviderOpenRouter, openRouterURL), Prefix: OpenRouterPrefix, Name: "openrouter", Target: openRouterURL},
+		{Provider: budget.ProviderGrok, Pricing: pricingProvider(budget.ProviderGrok, grokURL), Prefix: GrokPrefix, Name: "grok", Target: grokURL},
 		// DeepSeek speaks the OpenAI Chat Completions dialect, so it reuses
 		// the OpenAI route semantics (usage parsing, stream_options, tool
-		// firewall) while keeping its own local prefix and price table.
-		{Provider: budget.ProviderOpenAI, Prefix: DeepSeekPrefix, Name: "deepseek", Target: deepSeekURL},
+		// firewall) while keeping its own local prefix and price table. The
+		// pricing provider is explicit so a fake or local target is still
+		// billed from DeepSeek's published card.
+		{Provider: budget.ProviderOpenAI, Pricing: budget.ProviderDeepSeek, Prefix: DeepSeekPrefix, Name: "deepseek", Target: deepSeekURL},
 	}
 
 	names := make([]string, 0, len(cfg.CustomUpstreams))
@@ -145,6 +163,7 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 		}
 		routes = append(routes, Route{
 			Provider: budget.ProviderCustom,
+			Pricing:  pricingProvider(budget.ProviderCustom, target),
 			Prefix:   CustomPrefix + "/" + name,
 			Name:     "custom/" + name,
 			Target:   target,
@@ -166,6 +185,7 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 		}
 		routes = append(routes, Route{
 			Provider: budget.ProviderOpenAI,
+			Pricing:  pricingProvider(budget.ProviderOpenAI, target),
 			Prefix:   "/" + name,
 			Name:     name,
 			Target:   target,
@@ -173,6 +193,20 @@ func NewRouterWithConfig(cfg RouterConfig) (*Router, error) {
 	}
 
 	return &Router{routes: routes}, nil
+}
+
+// pricingProvider resolves the vendor whose published rates price a route.
+// A host that names a known vendor wins so a custom ANTHROPIC_BASE_URL (or a
+// configured alias) pointed at api.deepseek.com bills DeepSeek rates instead
+// of charging Claude rates for a client's hardcoded Anthropic model name.
+// Loopback and unrecognized hosts keep the route's own provider.
+func pricingProvider(provider budget.Provider, target *url.URL) budget.Provider {
+	if target != nil {
+		if inferred, ok := budget.ProviderForHost(target.Host); ok {
+			return inferred
+		}
+	}
+	return provider
 }
 
 // Routes returns a copy of the route table.

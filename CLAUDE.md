@@ -34,11 +34,13 @@ cmd/kfuse/status.go     kfuse status read-only snapshot of state.json
 cmd/kfuse/watch.go      kfuse watch config/state/log wiring
 cmd/kfuse/audit.go      kfuse audit JSONL/CSV export + summary
 cmd/kfuse/update_pricing.go  kfuse update-pricing manual refresh
-cmd/sync-pricing/main.go     OpenRouter -> pricing.json generator for CI
+cmd/sync-pricing/main.go     Full OpenRouter -> pricing.json generator for CI
 internal/cli/session.go    Shared tracker/scanner/proxy/log/state/audit wiring
-internal/pricing/pricing.go  pricing.json schema, validation, atomic writes
-internal/pricing/openrouter.go  OpenRouter extraction + model normalization
-internal/pricing/sync.go     ETag-aware non-blocking cache refresh
+internal/pricing/pricing.go  pricing.json schema, validation, atomic writes,
+                             shared model-ID normalization
+internal/pricing/embedded.go Embedded pricing.json access (0ms startup load)
+internal/pricing/openrouter.go  Full-catalog OpenRouter extraction
+internal/pricing/sync.go     ETag-aware non-blocking daily cache refresh
 internal/cli/runner.go  Listener, HTTP server, child process, env, signals, summary
 internal/cli/serve.go   Fixed-port foreground proxy for IDE extensions
 internal/cli/watch.go   ANSI terminal monitor (progress bar, endpoints, alerts)
@@ -46,8 +48,8 @@ internal/cli/sessionlog.go  ~/.kfuse/latest.log live-alert writer
 internal/cli/signals_*  Platform-specific signal notification/forwarding
 .goreleaser.yaml        Cross-platform build/archive config
 .github/workflows/release.yml  Tag-driven release pipeline
-.github/workflows/sync-pricing.yml  12-hour pricing.json refresh + commit
-pricing.json            Published provider catalog (USD/MTok + fallbacks)
+.github/workflows/update-pricing.yml  Daily full-catalog refresh + commit
+pricing.json            Published/embedded provider catalog (USD/MTok + fallbacks)
 internal/proxy/router.go  Multi-provider route matching + provider path mapping
 internal/proxy/upstream.go  Dynamic /upstream/{host} validation + SSRF guard
 internal/proxy/server.go  ReverseProxy, loop + scan + stream_options injection,
@@ -130,14 +132,16 @@ Rules that must hold in this repository:
    `kfuse -- <command>` is a shorthand for `kfuse run -- <command>`, and when no
    config file exists at all the zero-config defaults are a `10.00` session
    budget in `redact` mode (`config.ZeroConfigBudgetUSD`).
-2. The shared session loads and validates `~/.kfuse/pricing.json` before
-   building the in-memory `state.Ledger`, `budget.Tracker`, `scanner.Scanner`,
-   `guard.Detector`, sanitized `audit.Logger`, and `proxy.Server` with the
-   live-alert log. The ledger is the tracker's daily meter. An optional
-   commercial extension may add in-memory quota leases. The ledger flushes
-   dirty deltas every second and on hard stops/top-up detection/shutdown. When `auto_update_pricing` is true, a missing, corrupt, or
-   12-hour-old cache starts a detached ETag-aware refresh; the proxy never
-   waits for it. Runner then binds `127.0.0.1:0` and starts `http.Server`.
+2. The shared session loads the embedded `pricing.json`, then validates
+   `~/.kfuse/pricing.json`, before building the in-memory `state.Ledger`,
+   `budget.Tracker`, `scanner.Scanner`, `guard.Detector`, sanitized
+   `audit.Logger`, and `proxy.Server` with the live-alert log. The ledger is the
+   tracker's daily meter. An optional commercial extension may add in-memory
+   quota leases. The ledger flushes dirty deltas every second and on hard
+   stops/top-up detection/shutdown. When `auto_update_pricing` is true and
+   `offline` is false, a missing, corrupt, or 24-hour-old cache starts a
+   detached ETag-aware refresh; the proxy never waits for it. Runner then binds
+   `127.0.0.1:0` and starts `http.Server`.
 3. Runner merges `os.Environ()` with overrides for:
    - `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/anthropic`
    - `OPENAI_BASE_URL=http://127.0.0.1:<port>/openai`
@@ -360,11 +364,16 @@ Rules that must hold in this repository:
     cap is active, `X-Kfuse-Daily-Remaining` (remaining USD, six decimals);
     SSE gets pre-stream values. These headers never carry model, prompt, or
     secret data.
-29. **Pre-flight estimates are reserved before egress.** Atomically reserve
-    estimated input cost against the session cap so parallel requests cannot
-    all pass the same check. Release unused reservation after the request;
-    actual response charges consume the reservation first. A pre-flight
-    rejection must not contact upstream and uses the actionable estimate 429.
+29. **Pre-flight estimates are reserved before egress.** Atomically reserve the
+    actual input cost plus a minimal 256-token output buffer against the session
+    cap so parallel requests cannot all pass the same check; the client's
+    `max_tokens` ceiling is never reserved. Estimates use the route's resolved
+    pricing vendor (for example DeepSeek behind `/deepseek` or an Anthropic base
+    URL pointed at `api.deepseek.com`), so a hardcoded Claude model name is
+    never pre-charged at Claude rates. Release unused reservation after the
+    request; actual response charges consume the reservation first. A
+    pre-flight rejection must not contact upstream and uses the actionable
+    estimate 429.
 30. **Provider-reported USD cost is authoritative.** A valid
     `X-OpenRouter-Cost` header, top-level JSON `cost`, or `usage.cost` replaces
     token-estimated cost for that response. Never charge token estimates and
@@ -374,19 +383,24 @@ Rules that must hold in this repository:
     expansion is capped at 10 MiB. Loop observations use a fixed-capacity ring
     with at most 4096 entries.
 32. **Pricing refresh is non-blocking, validated, and override-respecting.**
-    The proxy request path never fetches prices. A stale/missing/corrupt cache
-    triggers a detached refresh with a 2-second timeout, `If-None-Match` ETag
-    support, and no telemetry headers. Downloaded JSON is bounded, schema/rate
-    validated, then atomically renamed at mode `0600`; failures leave the
-    previous cache active. `model_pricing` config wins over the cache, the cache
-    wins over built-in exact rates, and zero-priced entries are rejected.
-    `auto_update_pricing: false` disables all background network activity but
-    does not disable reading an existing cache.
-33. **The published catalog is deterministic.** `cmd/sync-pricing` accepts only
-    Anthropic, OpenAI, Gemini/Google, and xAI/Grok entries, excludes variant and
-    free models, preserves manually curated `fallbacks` and curated provider
-    blocks it does not generate (such as `deepseek`), and retains
-    `generated_at` when rates are unchanged so CI commits only real changes.
+    The proxy request path never fetches prices. `pricing.json` is embedded in
+    the binary and loaded at startup with no network wait; a local cache is
+    loaded synchronously over it. A stale (older than 24h), missing, or corrupt
+    cache triggers a detached refresh with a 2-second timeout, `If-None-Match`
+    ETag support, and no telemetry headers. Downloaded JSON is bounded,
+    schema/rate validated, then atomically renamed at mode `0600`; failures
+    leave the previous cache active. `model_pricing` config wins over the
+    cache, the cache wins over built-in exact rates, and an all-zero rate is
+    never charged (it falls through to a family or fallback rate).
+    `auto_update_pricing: false` or `offline: true` / `--offline` disables the
+    background fetch but still reads the embedded and existing caches.
+33. **The published catalog covers every vendor.** `cmd/sync-pricing` keeps
+    every OpenRouter model except `:batch` endpoints, across Anthropic, OpenAI,
+    Google, DeepSeek, xAI, Qwen, MiniMax, Meta, Mistral, and every other vendor.
+    It preserves `fallbacks`, merges curated-only model cards (for example
+    DeepSeek's published reasoner), retains `generated_at` when rates are
+    unchanged, and canonicalizes provider prefixes, Bedrock/Vertex namespaces,
+    variant tags, and snapshot dates through `pricing.NormalizeModelID`.
 34. **Organization policy is a floor, never a ceiling.** Policy Lock applies the
     remote daily cap and mode so local flags, environment, and `.kfuse.yaml` can
     be stricter but never weaker: the effective daily cap is the lower of the two
@@ -437,24 +451,26 @@ Rules that must hold in this repository:
 
 ## Pricing and rules
 
-- Update `internal/budget/pricing.go` when provider rates change. Include the
-  verification date and source in the comment. `PriceFor` deliberately returns a
-  conservative fallback for unknown models. The cached OpenRouter catalog is
-  consulted before built-in exact rates so published updates take effect
-  without a binary release.
+- Update `internal/budget/pricing.go` when a hand-verified provider rate is
+  missing from the published catalog. Include the verification date and source
+  in the comment. `PriceFor` resolves exact built-in IDs, then the longest
+  multi-segment family prefix, then a conservative fallback; it never returns
+  an all-zero rate.
 - `model_pricing` config entries are the highest-precedence rates and override
   or add USD/MTok values. They are per-tracker in-memory maps matched against
   the provider-normalized model ID and the raw model ID; they are not baked
   into the global pricing table.
-- `pricing.json` is normalized USD/MTok with `providers` keyed by
-  `anthropic`, `openai`, `gemini`, `grok`, and `deepseek`. OpenRouter vendor
-  prefixes, Anthropic dot-versions, and dated OpenAI snapshots are normalized
-  before generation. Per-provider `fallbacks` are preserved by the sync
-  command, and curated provider blocks the generator does not produce (for
-  example `deepseek`) are carried over so a scheduled refresh never drops them.
-  `pricing.json` and its `.etag` sidecar are local copies under `~/.kfuse/`
-  owned by the client; the repository copy is generated by
-  `.github/workflows/sync-pricing.yml`.
+- `pricing.json` contains every OpenRouter vendor and model except `:batch`
+  endpoints, keyed by canonical provider (`anthropic`, `openai`, `gemini`,
+  `grok`, `deepseek`, `qwen`, `minimax`, `meta`, and so on). Provider prefixes,
+  Bedrock/Vertex namespaces, variant tags, revision suffixes, and snapshot
+  dates are normalized by `pricing.NormalizeModelID` before generation and
+  lookup. Per-provider `fallbacks` and curated-only model cards are preserved by
+  the sync command. The same file is embedded into the binary via the root
+  `preset` package, so a fresh install has full coverage before any network
+  call. `pricing.json` and its `.etag` sidecar are local copies under
+  `~/.kfuse/` owned by the client; the repository copy is regenerated daily by
+  `.github/workflows/update-pricing.yml`.
 - DeepSeek is an OpenAI-compatible route family: `/deepseek`, configured
   `upstreams` aliases, and `/upstream/{host}` all use the OpenAI usage parser,
   `stream_options` injection, and tool firewall. `deepseek-chat`,
@@ -462,6 +478,11 @@ Rules that must hold in this repository:
   `pricing.json`. DeepSeek reports `prompt_cache_hit_tokens` directly; it is a
   subset of `prompt_tokens` and normalizes to `CacheRead` exactly like OpenAI
   `cached_tokens`, so a cache hit is never charged twice.
+- The `/deepseek` route and any upstream host that names a known vendor price
+  from that vendor's card (`budget.ProviderDeepSeek`), so a client that hardcodes
+  `claude-sonnet-4-6` is billed at DeepSeek rates. The model named by the
+  upstream response overrides the request model for billing; an echoed request
+  alias is detected and still priced from the route's card.
 - `fallback_input_per_1m` / `fallback_output_per_1m` override the fallback rate
   used for a model that appears in no pricing source. Both must be positive and
   set together. The override wins over catalog fallbacks but never over an exact

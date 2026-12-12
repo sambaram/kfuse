@@ -355,7 +355,8 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 				}
 				var parser *budget.StreamParser
 				if !hasReportedCost {
-					parser = budget.NewStreamParserWithModel(route.Provider, s.tracker, model)
+					parser = budget.NewStreamParserForPricing(
+						route.Provider, route.PriceProvider(), s.tracker, model)
 				}
 				body := &trackedSSEBody{
 					body:     resp.Body,
@@ -525,7 +526,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 					if model == "" {
 						model = modelFromRequestBody(body)
 					}
-					estimated := s.avoidedCost(route.Provider, model, body)
+					estimated := s.avoidedCost(route.PriceProvider(), model, body)
 					if signal.First {
 						s.reportLoopTrip(route.Name, model, signal.Tool, signal.Count, estimated)
 					} else {
@@ -615,7 +616,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		model = modelHintFromPath(route, upstreamPath)
 	}
 	inputTokens := estimateInputTokens(bodyToForward)
-	reservation, allowed := s.tracker.PreflightPrice(route.Provider, model, inputTokens)
+	reservation, allowed := s.tracker.PreflightPrice(route.PriceProvider(), model, inputTokens)
 	if !allowed {
 		if s.shadow {
 			s.observeShadowBudget(route.Name, model)
@@ -623,7 +624,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 			s.incBudgetRejected()
 			// Persist the input-plus-output estimate the pre-flight stop
 			// prevented from reaching upstream so "Estimated saved" reflects it.
-			s.recordPreflightReject(route.Name, model, s.avoidedCost(route.Provider, model, bodyToForward))
+			s.recordPreflightReject(route.Name, model, s.avoidedCost(route.PriceProvider(), model, bodyToForward))
 			s.reportTrip()
 			s.reportSoftWarnings()
 			s.setBudgetHeaders(w.Header())
@@ -741,7 +742,7 @@ func (s *Server) rejectBudget(w http.ResponseWriter, r *http.Request, route Rout
 	model := modelFromRequestBody(body)
 	// The breaker is already open, so this payload never reaches upstream.
 	// Price it anyway: a prior 401/500 often recorded $0 actual spend.
-	s.recordPreflightReject(route.Name, model, s.avoidedCost(route.Provider, model, body))
+	s.recordPreflightReject(route.Name, model, s.avoidedCost(route.PriceProvider(), model, body))
 	s.reportTrip()
 	s.reportSoftWarnings()
 	s.setBudgetHeaders(w.Header())
@@ -1253,9 +1254,12 @@ func (s *Server) trackJSONResponse(route Route, resp *http.Response) error {
 	resp.Body = &replacedBody{Reader: bytes.NewReader(body), closer: original}
 	modelHint := ""
 	if resp.Request != nil {
-		modelHint = modelHintFromPath(route, resp.Request.URL.Path)
+		modelHint = requestModelFromContext(resp.Request)
+		if modelHint == "" {
+			modelHint = modelHintFromPath(route, resp.Request.URL.Path)
+		}
 	}
-	if s.tracker.ChargeJSONResponseWithModel(route.Provider, modelHint, body) {
+	if s.tracker.ChargeJSONResponseWithPricing(route.Provider, route.PriceProvider(), modelHint, body) {
 		s.reportTrip()
 	}
 	s.observeShadowBudget(route.Name, "")

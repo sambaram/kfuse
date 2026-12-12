@@ -3,6 +3,7 @@
 package budget
 
 import (
+	"net"
 	"sort"
 	"strings"
 
@@ -20,6 +21,11 @@ const (
 	ProviderGrok       Provider = "grok"
 	ProviderQwen       Provider = "qwen"
 	ProviderMiniMax    Provider = "minimax"
+	// ProviderDeepSeek selects DeepSeek's published rate card. DeepSeek
+	// serves both OpenAI-compatible and Anthropic-compatible endpoints, so
+	// this provider only changes pricing: SSE/JSON usage parsing still
+	// follows the route's wire provider.
+	ProviderDeepSeek Provider = "deepseek"
 	// ProviderCustom covers user-defined /custom/<name> routes. Usage from a
 	// custom gateway is auto-detected as Anthropic, OpenAI, Gemini, or
 	// OpenRouter shaped.
@@ -158,7 +164,11 @@ var fallbackPrices = map[Provider]ModelPrice{
 	ProviderGrok:       {Input: 5, Output: 25, CacheWrite: 0, CacheRead: 1.25},
 	ProviderQwen:       {Input: 4, Output: 12, CacheWrite: 0, CacheRead: 0.40},
 	ProviderMiniMax:    {Input: 0.80, Output: 3.10, CacheWrite: 0, CacheRead: 0.08},
-	ProviderCustom:     {Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50},
+	// DeepSeek's own card is the only sane floor for a DeepSeek route: an
+	// Anthropic model alias forwarded there must never be billed at Claude
+	// rates. Its published cache-hit rate is used for prompt-cache reads.
+	ProviderDeepSeek: {Input: 0.28, Output: 0.42, CacheWrite: 0, CacheRead: 0.028},
+	ProviderCustom:   {Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50},
 }
 
 // SavingsFallback is the mid-tier rate used only to estimate spend that a
@@ -182,6 +192,8 @@ func SavingsFallback(provider Provider) ModelPrice {
 		return ModelPrice{Input: 2, Output: 6}
 	case ProviderMiniMax:
 		return ModelPrice{Input: 0.60, Output: 1.80}
+	case ProviderDeepSeek:
+		return ModelPrice{Input: 0.28, Output: 0.42}
 	default:
 		return ModelPrice{Input: 3, Output: 15}
 	}
@@ -199,21 +211,167 @@ func usablePrice(price ModelPrice) bool {
 // family prefix (claude-fable-5.3 -> claude-fable-5, gpt-6.4 -> gpt-6) before
 // the conservative per-provider fallback is used, so an unknown model can
 // never silently bypass the budget.
+//
+// The rate table is vendor-scoped for single-vendor providers: a client that
+// hardcodes an Anthropic model ID while routed to DeepSeek must be priced from
+// DeepSeek's card, never Claude's. Multi-vendor providers (OpenRouter, custom
+// gateways, OpenAI-compatible aliases) still search the whole table because
+// they may proxy any vendor.
 func PriceFor(provider Provider, model string) (ModelPrice, bool) {
 	key := normalizeModel(provider, model)
-	if p, ok := pricing[key]; ok && usablePrice(p) {
-		return p, true
-	}
-	// The embedded table only matches multi-segment family prefixes. A bare
-	// brand stem is too generic for the static table; the full catalog uses it
-	// below once the embedded/local OpenRouter data is loaded.
-	if p, ok := familyPrice(pricing, key, false); ok {
-		return p, true
+	if rateTableApplies(provider, key) {
+		if p, ok := pricing[key]; ok && usablePrice(p) {
+			return p, true
+		}
+		// The embedded table only matches multi-segment family prefixes. A
+		// bare brand stem is too generic for the static table; the full
+		// catalog uses it once the embedded/local OpenRouter data is loaded.
+		if p, ok := familyPrice(pricing, key, false); ok {
+			return p, true
+		}
 	}
 	if p, ok := fallbackPrices[provider]; ok {
 		return p, false
 	}
 	return ModelPrice{Input: 30, Output: 180, CacheWrite: 18.75, CacheRead: 7.50}, false
+}
+
+// PriceForServed returns pricing for a model ID the upstream response itself
+// reported. That ID is authoritative even when it names another vendor's model
+// because a self-hosted or OpenAI-compatible gateway may serve anything, so an
+// exact table entry wins. Family and fallback resolution stays scoped to the
+// route's provider: an unknown served model is still priced conservatively for
+// the route that received it, never at a guessed cheaper family rate.
+func PriceForServed(provider Provider, model string) (ModelPrice, bool) {
+	key := normalizeModel(provider, model)
+	if p, ok := pricing[key]; ok && usablePrice(p) {
+		return p, true
+	}
+	return PriceFor(provider, model)
+}
+
+// rateTableApplies reports whether the shared rate table may price a model on
+// behalf of a provider.
+//
+// Single-vendor providers only inherit their own published card. This is what
+// stops an alias such as claude-sonnet-4-6 from being billed at Claude rates
+// when the real upstream is DeepSeek. Models whose vendor cannot be identified
+// keep the table lookup so a self-hosted or brand-new name can still match an
+// operator entry; if nothing matches, the provider's conservative fallback
+// applies.
+func rateTableApplies(provider Provider, model string) bool {
+	vendor := providerVendor(provider)
+	if vendor == "" {
+		return true
+	}
+	detected := modelVendor(model)
+	return detected == "" || detected == vendor
+}
+
+// providerVendor returns the single vendor a provider publishes models for, or
+// "" for routes that may proxy any vendor.
+func providerVendor(provider Provider) Provider {
+	switch provider {
+	case ProviderAnthropic, ProviderGemini, ProviderGrok, ProviderQwen, ProviderMiniMax, ProviderDeepSeek:
+		return provider
+	default:
+		return ""
+	}
+}
+
+// modelVendor identifies the vendor that publishes a canonical model ID. It
+// returns "" when the name does not clearly belong to a known vendor, so
+// unknown models keep the catalog/family/fallback path.
+func modelVendor(model string) Provider {
+	name := strings.ToLower(strings.TrimSpace(model))
+	if name == "" {
+		return ""
+	}
+	// OpenRouter-style vendor/model IDs still carry the namespace here.
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	switch {
+	case strings.HasPrefix(name, "claude"):
+		return ProviderAnthropic
+	case strings.HasPrefix(name, "gemini"), strings.HasPrefix(name, "palm"),
+		strings.HasPrefix(name, "imagen"), strings.HasPrefix(name, "veo"):
+		return ProviderGemini
+	case strings.HasPrefix(name, "grok"):
+		return ProviderGrok
+	case strings.HasPrefix(name, "deepseek"):
+		return ProviderDeepSeek
+	case strings.HasPrefix(name, "qwen"), strings.HasPrefix(name, "qwq"):
+		return ProviderQwen
+	case strings.HasPrefix(name, "minimax"):
+		return ProviderMiniMax
+	case openAIModelName(name):
+		return ProviderOpenAI
+	default:
+		return ""
+	}
+}
+
+// openAIModelName matches GPT/o-series family names without matching an
+// unrelated model that merely starts with the same letter.
+func openAIModelName(name string) bool {
+	for _, prefix := range []string{"gpt", "chatgpt", "davinci", "text-embedding", "text-davinci"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	if len(name) >= 2 && name[0] == 'o' && name[1] >= '1' && name[1] <= '9' {
+		return len(name) == 2 || name[2] == '-' || name[2] == '.'
+	}
+	return false
+}
+
+// ProviderForHost maps an upstream host to the vendor whose published rates
+// price its traffic. It recognizes the official API hosts and any host that
+// names a known vendor, so a custom ANTHROPIC_BASE_URL pointed at
+// api.deepseek.com bills DeepSeek rates instead of Claude rates.
+//
+// Loopback, private, IP-literal, and unrecognized hosts return false: an
+// operator-configured gateway keeps its route's pricing because its traffic
+// cannot be attributed to a public vendor card from the host alone.
+func ProviderForHost(host string) (Provider, bool) {
+	name := strings.ToLower(strings.TrimSpace(host))
+	if name == "" {
+		return "", false
+	}
+	if parsed, _, err := net.SplitHostPort(name); err == nil {
+		name = parsed
+	}
+	name = strings.Trim(name, "[]")
+	name = strings.TrimSuffix(name, ".")
+	if name == "" || name == "localhost" || strings.HasSuffix(name, ".localhost") ||
+		strings.HasSuffix(name, ".local") || strings.HasSuffix(name, ".internal") ||
+		strings.HasSuffix(name, ".home.arpa") {
+		return "", false
+	}
+	if net.ParseIP(name) != nil {
+		return "", false
+	}
+	switch {
+	case strings.Contains(name, "deepseek"):
+		return ProviderDeepSeek, true
+	case strings.Contains(name, "anthropic"), strings.Contains(name, "claude"):
+		return ProviderAnthropic, true
+	case strings.Contains(name, "openrouter"):
+		return ProviderOpenRouter, true
+	case strings.Contains(name, "openai"), strings.Contains(name, "azure"):
+		return ProviderOpenAI, true
+	case strings.Contains(name, "gemini"), strings.Contains(name, "googleapis"):
+		return ProviderGemini, true
+	case strings.Contains(name, "xai"), strings.Contains(name, "x.ai"), strings.Contains(name, "grok"):
+		return ProviderGrok, true
+	case strings.Contains(name, "dashscope"), strings.Contains(name, "alibaba"), strings.Contains(name, "qwen"):
+		return ProviderQwen, true
+	case strings.Contains(name, "minimax"):
+		return ProviderMiniMax, true
+	default:
+		return "", false
+	}
 }
 
 // normalizeModel canonicalizes a provider model ID for built-in and catalog

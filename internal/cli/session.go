@@ -518,7 +518,10 @@ func budgetProvider(raw string) (budget.Provider, bool) {
 		return budget.ProviderOpenAI, true
 	case "deepseek":
 		// DeepSeek's published card is billed through the OpenAI-compatible
-		// route family, so its catalog entries join that price table.
+		// route family, so its catalog entries join that price table. The
+		// dedicated /deepseek route prices from the embedded direct-API card
+		// (budget.ProviderDeepSeek) so OpenRouter's resale rates never bill a
+		// direct DeepSeek call.
 		return budget.ProviderOpenAI, true
 	case "gemini":
 		return budget.ProviderGemini, true

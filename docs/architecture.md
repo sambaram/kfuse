@@ -99,7 +99,8 @@ link into the client.
 5. Apply built-in rules, workspace `.env` canaries, and custom rules.
 6. Block, redact, or pass through according to mode.
 7. Rewrite the model at the downgrade threshold when configured.
-8. Reserve estimated input cost.
+8. Reserve actual input cost plus a minimal 256-token output buffer, priced
+   against the route's vendor card (never the `max_tokens` ceiling).
 9. Recalculate body length and dispatch through `httputil.ReverseProxy`.
 
 `FlushInterval` remains `-1`. Request inspection completes before upstream
@@ -134,6 +135,14 @@ Supported usage shapes:
 
 Token events are charged as positive deltas. Provider-reported USD cost is
 authoritative and is never combined with token estimates for the same response.
+
+The model named by the upstream response always wins over the client payload.
+A client such as Claude Code that hardcodes `claude-sonnet-4-6` while routed to
+`/deepseek` is billed from DeepSeek's card once the response reports
+`deepseek-chat`; the request model is used only when the response omits one.
+Reasoning tokens are parsed from `completion_tokens_details.reasoning_tokens`
+and are never billed twice: they stay inside `completion_tokens` when that count
+already includes them.
 
 ## Non-streaming accounting
 
@@ -205,11 +214,23 @@ fingerprinting.
 
 ## Pricing
 
-The built-in catalog is conservative. A validated `pricing.json` cache may
-override it, and user `model_pricing` overrides take precedence.
+Every provider model is covered by a four-step resolver: an exact provider
+`usage.cost`, a normalized catalog match (provider prefixes, variant tags,
+Bedrock/Vertex namespaces, and snapshot dates stripped), a longest-family-prefix
+match for brand-new versions, and finally a conservative fallback that is never
+`$0.00`.
 
-Background refreshes are ETag-aware, non-blocking, bounded, and never run on the
-proxy request path.
+Rates are vendor-scoped. `/deepseek`, and any route whose configured upstream
+host names a known vendor (for example `ANTHROPIC_UPSTREAM_URL=https://api.deepseek.com/anthropic`),
+price from that vendor's card, so an Anthropic model alias is never billed at
+Claude rates. OpenRouter, custom gateways, and OpenAI-compatible aliases remain
+multi-vendor and search the whole catalog.
+
+The full OpenRouter catalog is embedded into the binary, loaded synchronously
+from `~/.kfuse/pricing.json` when present, and refreshed in the background at
+most once a day. Refreshes are ETag-aware, non-blocking, bounded to two seconds,
+and never run on the proxy request path. `offline: true` and `--offline` keep
+using the embedded and local catalogs without any network call.
 
 ## Control plane and telemetry
 
@@ -230,8 +251,8 @@ behaviors, both off the proxy request path:
 There is no telemetry client in this repository and no default endpoint. Without
 `kfuse login` the CLI never contacts a control plane, and `kfuse init` never
 prompts for anything. The only other background request is the documented
-`auto_update_pricing` catalog fetch, which is read-only and can be disabled in
-config.
+daily `auto_update_pricing` catalog fetch, which is read-only and can be
+disabled in config or with `offline: true` / `--offline`.
 
 ## Security invariants
 

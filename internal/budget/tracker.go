@@ -28,15 +28,21 @@ var ErrBudgetExceeded = errors.New("kfuse: session budget limit exceeded")
 // For Anthropic, Input excludes cache-write and cache-read tokens. For OpenAI,
 // Input excludes cached prompt tokens; OpenAI usage reports cached tokens as a
 // subset of prompt_tokens, so the parser subtracts them.
+//
+// Output includes reasoning/thinking tokens whenever the upstream folds them
+// into completion/output counts (OpenAI, DeepSeek, Anthropic). Reasoning holds
+// only the reasoning tokens a gateway reported *outside* completion counts; it
+// is billed at the output rate so the same tokens are never counted twice.
 type Usage struct {
 	Input      int64
 	CacheWrite int64
 	CacheRead  int64
 	Output     int64
+	Reasoning  int64
 }
 
 func (u Usage) isZero() bool {
-	return u.Input == 0 && u.CacheWrite == 0 && u.CacheRead == 0 && u.Output == 0
+	return u.Input == 0 && u.CacheWrite == 0 && u.CacheRead == 0 && u.Output == 0 && u.Reasoning == 0
 }
 
 // Snapshot is a consistent read of the tracker state.
@@ -359,6 +365,13 @@ func (t *Tracker) SetPricingCache(prices map[Provider]map[string]ModelPrice, fal
 }
 
 func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
+	return t.resolvePrice(provider, model, false)
+}
+
+// resolvePrice selects a rate for a model. When served is true the model ID
+// came from the upstream response and may name any vendor; otherwise it is a
+// client-supplied alias and the route's vendor card is authoritative.
+func (t *Tracker) resolvePrice(provider Provider, model string, served bool) (ModelPrice, bool) {
 	normalized := normalizeModel(provider, model)
 	raw := strings.ToLower(strings.TrimSpace(model))
 
@@ -392,8 +405,28 @@ func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
 		return price, true
 	}
 	builtin, exact := PriceFor(provider, model)
+	if served {
+		builtin, exact = PriceForServed(provider, model)
+	}
 	if exact {
 		return builtin, true
+	}
+	if served {
+		// A served model may belong to any vendor, so search the whole catalog
+		// (including resale blocks) before charging the route's conservative
+		// fallback.
+		if price, ok := lookupCachedPricing(cloud, ProviderOpenRouter, normalized, raw); ok {
+			return price, true
+		}
+		if price, ok := lookupCachedFamily(cloud, ProviderOpenRouter, normalized); ok {
+			return price, true
+		}
+		if price, ok := lookupCachedPricing(cached, ProviderOpenRouter, normalized, raw); ok {
+			return price, true
+		}
+		if price, ok := lookupCachedFamily(cached, ProviderOpenRouter, normalized); ok {
+			return price, true
+		}
 	}
 	// A locally configured fallback is an explicit operator decision, so it
 	// wins over catalog fallbacks while exact matches above still win over it.
@@ -750,6 +783,15 @@ func (t *Tracker) AllowRequest() bool {
 		}
 	}
 
+	// The hard USD stop is the exact spend boundary: once cumulative actual
+	// spend reaches the session ceiling, every further request is rejected with
+	// HTTP 429 even if a concurrent charge has not yet recorded the trip flag.
+	// Shadow mode records the hypothetical trip and keeps serving.
+	if spent+1e-12 >= sessionLimit {
+		t.trip("session_budget")
+		return shadow
+	}
+
 	if tripped {
 		// Without a top-up, a trip is terminal for this process, matching the
 		// pre-flight and daily-state fail-closed behavior.
@@ -816,13 +858,21 @@ func (t *Tracker) clearTrip(sessionLimit, dailyLimit, dailySpent float64, checkD
 	return true
 }
 
+// preflightOutputBufferTokens is the minimal completion allowance added to a
+// pre-flight estimate. It is deliberately tiny: reserving a client's declared
+// max_tokens ceiling would trip a healthy budget on turn one.
+const preflightOutputBufferTokens int64 = 256
+
 // PreflightPrice estimates the input-only cost for a request and reserves it
 // against the active session cap. The reservation is included in concurrent
 // admission checks and is reduced as actual response cost is charged. Callers
 // must call ReleasePreflight with the returned amount once the request ends.
 //
-// A daily cap is also checked against persisted state. The returned false
-// value means the request must not be sent upstream.
+// The estimate uses only the actual input tokens plus a minimal output buffer,
+// never the declared max_tokens ceiling, and it prices the model against the
+// route's resolved provider (for example DeepSeek behind a Claude alias). A
+// daily cap is also checked against persisted state. The returned false value
+// means the request must not be sent upstream.
 func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens int64) (float64, bool) {
 	// A hot top-up can re-open a tripped breaker; let admission decide before
 	// estimating the next request.
@@ -832,12 +882,25 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 	if inputTokens <= 0 {
 		return 0, !t.WouldTrip() || t.shadowMode()
 	}
-	cost := t.EstimateInputUSD(provider, model, inputTokens)
+	cost := t.EstimatePreflightUSD(provider, model, inputTokens)
 	if cost <= 0 {
 		return 0, !t.WouldTrip() || t.shadowMode()
 	}
 
 	sessionLimit, dailyLimit, _, _ := t.effectiveLimits()
+
+	// The output buffer is a hint, not an actual charge. When only the buffer
+	// would cross the session ceiling, reserve the real input cost instead so
+	// a small but healthy budget is never rejected before its first response
+	// is billed. Actual usage still enforces the hard stop.
+	if inputCost := t.EstimateInputUSD(provider, model, inputTokens); inputCost < cost {
+		t.mu.Lock()
+		available := sessionLimit - t.spentUSD - t.reservedUSD
+		t.mu.Unlock()
+		if cost > available+1e-12 && inputCost <= available+1e-12 {
+			cost = inputCost
+		}
+	}
 
 	t.mu.Lock()
 	if t.tripped {
@@ -904,6 +967,23 @@ func (t *Tracker) EstimateInputUSD(provider Provider, model string, inputTokens 
 	}
 	price, _ := t.priceFor(provider, model)
 	cost := float64(inputTokens) * price.Input / tokensPerMillion
+	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return 0
+	}
+	return cost
+}
+
+// EstimatePreflightUSD prices the reservation a pre-flight check holds for a
+// request: the actual input tokens plus a minimal output buffer. The declared
+// max_tokens ceiling is never reserved, which keeps a small but healthy budget
+// from tripping before the first response is billed.
+func (t *Tracker) EstimatePreflightUSD(provider Provider, model string, inputTokens int64) float64 {
+	if inputTokens <= 0 {
+		return 0
+	}
+	price, _ := t.priceFor(provider, model)
+	cost := (float64(inputTokens)*price.Input +
+		float64(preflightOutputBufferTokens)*price.Output) / tokensPerMillion
 	if cost <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
 		return 0
 	}
@@ -1080,17 +1160,39 @@ func (t *Tracker) trip(reason string) {
 
 // Charge adds a token delta at the model's price and trips the breaker when
 // the cumulative spend reaches or exceeds the configured limit. It returns the
-// post-charge breaker state.
+// post-charge breaker state. The model is treated as authoritative for pricing
+// (an upstream-reported model ID), so an exact rate is used when one exists.
 func (t *Tracker) Charge(provider Provider, model string, usage Usage) bool {
+	return t.chargeWithPricing(provider, provider, model, usage, true)
+}
+
+// ChargeWithPricing bills a token delta using pricingProvider rates while
+// attributing the charge to provider. The proxy uses it when the wire protocol
+// and the published rate card differ, such as an Anthropic-shaped response
+// served by DeepSeek.
+func (t *Tracker) ChargeWithPricing(provider, pricingProvider Provider, model string, usage Usage) bool {
+	return t.chargeWithPricing(provider, pricingProvider, model, usage, true)
+}
+
+// chargeWithPricing is the shared billing path. served marks a model ID that
+// the upstream response reported; a client-supplied alias must be priced
+// against the route's vendor card instead.
+func (t *Tracker) chargeWithPricing(provider, pricingProvider Provider, model string, usage Usage, served bool) bool {
 	if usage.isZero() {
 		return t.Tripped()
 	}
-
-	price, _ := t.priceFor(provider, model)
+	price, _ := t.resolvePrice(pricingProvider, model, served)
+	cacheWriteRate := price.CacheWrite
+	if cacheWriteRate == 0 && usage.CacheWrite > 0 {
+		// Rate cards without a separate cache-write line (OpenAI, DeepSeek,
+		// Gemini) still had to ingest those tokens, so bill them as input.
+		cacheWriteRate = price.Input
+	}
 	cost := (float64(usage.Input)*price.Input +
 		float64(usage.Output)*price.Output +
-		float64(usage.CacheWrite)*price.CacheWrite +
-		float64(usage.CacheRead)*price.CacheRead) / tokensPerMillion
+		float64(usage.CacheWrite)*cacheWriteRate +
+		float64(usage.CacheRead)*price.CacheRead +
+		float64(usage.Reasoning)*price.Output) / tokensPerMillion
 	return t.chargeCost(provider, model, cost)
 }
 
@@ -1200,10 +1302,24 @@ func (t *Tracker) ChargeJSONResponse(provider Provider, body []byte) bool {
 // ChargeJSONResponseWithModel is ChargeJSONResponse with a model identifier
 // learned from the request path (for example Gemini's /models/<id> URL).
 func (t *Tracker) ChargeJSONResponseWithModel(provider Provider, modelHint string, body []byte) bool {
+	return t.ChargeJSONResponseWithPricing(provider, provider, modelHint, body)
+}
+
+// ChargeJSONResponseWithPricing prices usage reported in a complete,
+// non-streaming provider response body using pricingProvider rates while
+// attributing the charge to provider.
+//
+// The model named by the upstream response always wins. modelHint (usually the
+// client's request model) is used only when the response omits one, so a
+// hardcoded Claude model ID forwarded to DeepSeek bills DeepSeek rates.
+func (t *Tracker) ChargeJSONResponseWithPricing(provider, pricingProvider Provider, modelHint string, body []byte) bool {
 	usage, model, cost, ok := parseJSONUsage(provider, body)
 	if !ok {
 		return t.Tripped()
 	}
+	// A response model that differs from the request model is an authoritative
+	// served-model identifier; an identical ID may simply be an echo.
+	served := model != "" && !strings.EqualFold(model, modelHint)
 	if model == "" {
 		model = modelHint
 	}
@@ -1213,7 +1329,7 @@ func (t *Tracker) ChargeJSONResponseWithModel(provider Provider, modelHint strin
 	if cost != nil {
 		return t.ChargeUSD(provider, model, *cost)
 	}
-	return t.Charge(provider, model, usage)
+	return t.chargeWithPricing(provider, pricingProvider, model, usage, served)
 }
 
 // BudgetStatus is a lightweight view for response headers. Persistent daily
@@ -1286,12 +1402,25 @@ func (t *Tracker) Snapshot() Snapshot {
 // Each parser belongs to one response and is not safe for concurrent use.
 type StreamParser struct {
 	provider Provider
-	tracker  *Tracker
-	model    string
-	seen     Usage
-	lineBuf  []byte
-	discard  bool
-	tripped  bool
+	// pricing selects the published rate card. It differs from provider when a
+	// route speaks one vendor's wire format while serving another (for
+	// example Claude Code talking to DeepSeek through an Anthropic-compatible
+	// base URL).
+	pricing Provider
+	tracker *Tracker
+	model   string
+	// requestModel is the client-supplied model seeded at construction. A
+	// response model identical to it may be an echo, so it is not trusted as
+	// an authoritative cross-vendor identifier.
+	requestModel string
+	// modelFromResponse records that model came from the upstream response
+	// rather than the client payload. Until it is set, every chunk that may
+	// name the served model is inspected.
+	modelFromResponse bool
+	seen              Usage
+	lineBuf           []byte
+	discard           bool
+	tripped           bool
 	// reportedCostHigh tracks cumulative usage.cost from gateways such as
 	// OpenRouter so repeated usage events are charged only once.
 	reportedCostHigh float64
@@ -1300,18 +1429,40 @@ type StreamParser struct {
 
 // NewStreamParser returns a parser for one upstream response stream.
 func NewStreamParser(provider Provider, tracker *Tracker) *StreamParser {
-	return NewStreamParserWithModel(provider, tracker, "")
+	return NewStreamParserForPricing(provider, provider, tracker, "")
 }
 
 // NewStreamParserWithModel seeds the model from the request path so pricing is
 // accurate before the first usage event reveals it.
 func NewStreamParserWithModel(provider Provider, tracker *Tracker, model string) *StreamParser {
-	return &StreamParser{provider: provider, tracker: tracker, model: model}
+	return NewStreamParserForPricing(provider, provider, tracker, model)
 }
 
-// Model returns the most recently observed model identifier.
+// NewStreamParserForPricing returns a parser that reads usage in provider's
+// wire format while pricing it with pricingProvider. The model named by the
+// upstream response always replaces the seeded request model.
+func NewStreamParserForPricing(provider, pricingProvider Provider, tracker *Tracker, model string) *StreamParser {
+	if pricingProvider == "" {
+		pricingProvider = provider
+	}
+	return &StreamParser{provider: provider, pricing: pricingProvider, tracker: tracker, model: model, requestModel: model}
+}
+
+// Model returns the most recently observed model identifier. Once the
+// upstream response names a model, that served ID replaces any request model
+// seeded by the proxy.
 func (p *StreamParser) Model() string {
 	return p.model
+}
+
+// observeModel records a model ID reported by the upstream response. An empty
+// value is ignored so a usage-only chunk cannot erase a model learned earlier.
+func (p *StreamParser) observeModel(model string) {
+	if model == "" {
+		return
+	}
+	p.model = model
+	p.modelFromResponse = true
 }
 
 // Feed consumes a chunk of the SSE byte stream and returns true once the
@@ -1367,9 +1518,10 @@ func (p *StreamParser) processLine(line []byte) bool {
 	}
 	// Content and tool-input deltas dominate a stream but cannot contain
 	// usage. Skip JSON decoding for them so chunk forwarding stays cheap. The
-	// first OpenAI chunk is parsed to learn the model before the final usage
-	// chunk arrives.
-	needsModel := p.model == ""
+	// first chunk that can name the served model is parsed even when the
+	// request payload already seeded a model: the upstream's own model ID has
+	// to win over a client alias such as claude-sonnet-4-6 routed to DeepSeek.
+	needsModel := !p.modelFromResponse
 	if !bytes.Contains(data, []byte(`"usage"`)) &&
 		!bytes.Contains(data, []byte(`"usageMetadata"`)) &&
 		!bytes.Contains(data, []byte(`"cost"`)) &&
@@ -1391,9 +1543,7 @@ func (p *StreamParser) processLine(line []byte) bool {
 	switch p.provider {
 	case ProviderAnthropic:
 		if event.Message != nil {
-			if event.Message.Model != "" {
-				p.model = event.Message.Model
-			}
+			p.observeModel(event.Message.Model)
 			usage = event.Message.Usage
 		}
 		if event.Usage != nil {
@@ -1403,27 +1553,17 @@ func (p *StreamParser) processLine(line []byte) bool {
 			usage = event.UsageMetadata
 		}
 	case ProviderGemini:
-		if event.ModelVersion != "" {
-			p.model = event.ModelVersion
-		}
-		if event.Model != "" {
-			p.model = event.Model
-		}
+		p.observeModel(event.ModelVersion)
+		p.observeModel(event.Model)
 		usage = event.UsageMetadata
 		if usage == nil {
 			usage = event.Usage
 		}
-	case ProviderOpenAI, ProviderOpenRouter, ProviderGrok:
-		if event.Model != "" {
-			p.model = event.Model
-		}
-		if event.ModelVersion != "" {
-			p.model = event.ModelVersion
-		}
+	case ProviderOpenAI, ProviderOpenRouter, ProviderGrok, ProviderDeepSeek:
+		p.observeModel(event.Model)
+		p.observeModel(event.ModelVersion)
 		if event.Response != nil {
-			if event.Response.Model != "" {
-				p.model = event.Response.Model
-			}
+			p.observeModel(event.Response.Model)
 			usage = event.Response.Usage
 		}
 		if event.Usage != nil {
@@ -1434,24 +1574,16 @@ func (p *StreamParser) processLine(line []byte) bool {
 		}
 	case ProviderCustom:
 		// Auto-detect Anthropic, OpenAI, Gemini, and OpenRouter event shapes.
-		if event.Model != "" {
-			p.model = event.Model
-		}
-		if event.ModelVersion != "" {
-			p.model = event.ModelVersion
-		}
+		p.observeModel(event.Model)
+		p.observeModel(event.ModelVersion)
 		if event.Message != nil {
-			if event.Message.Model != "" {
-				p.model = event.Message.Model
-			}
+			p.observeModel(event.Message.Model)
 			if event.Message.Usage != nil {
 				usage = event.Message.Usage
 			}
 		}
 		if event.Response != nil {
-			if event.Response.Model != "" {
-				p.model = event.Response.Model
-			}
+			p.observeModel(event.Response.Model)
 			if event.Response.Usage != nil {
 				usage = event.Response.Usage
 			}
@@ -1512,7 +1644,10 @@ func (p *StreamParser) processLine(line []byte) bool {
 	if model == "" {
 		model = "unknown"
 	}
-	return p.tracker.Charge(p.provider, model, delta)
+	// A response model that merely repeats the client's alias may be an echo;
+	// only a different upstream-reported ID is trusted as cross-vendor.
+	served := p.modelFromResponse && !strings.EqualFold(model, p.requestModel)
+	return p.tracker.chargeWithPricing(p.provider, p.pricing, model, delta, served)
 }
 
 type sseEvent struct {
@@ -1552,6 +1687,12 @@ type usageFields struct {
 	InputTokensDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
+	// CompletionTokensDetails carries reasoning/thinking tokens. OpenAI and
+	// DeepSeek include them in completion_tokens already, so they are only
+	// used as a floor when a gateway reports them separately.
+	CompletionTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 
 	// DeepSeek reports prompt cache hits and misses directly instead of the
 	// OpenAI prompt_tokens_details object. prompt_cache_hit_tokens is a subset
@@ -1597,7 +1738,7 @@ func normalizeUsage(provider Provider, u *usageFields) (Usage, bool) {
 		return normalizeAnthropicUsage(u)
 	case ProviderGemini:
 		return normalizeGeminiUsage(u)
-	case ProviderOpenRouter, ProviderOpenAI, ProviderGrok:
+	case ProviderOpenRouter, ProviderOpenAI, ProviderGrok, ProviderDeepSeek:
 		return normalizeOpenAIUsage(u)
 	case ProviderCustom:
 		// Custom gateways may proxy any supported API shape.
@@ -1614,6 +1755,8 @@ func normalizeUsage(provider Provider, u *usageFields) (Usage, bool) {
 	}
 }
 
+// normalizeAnthropicUsage maps Anthropic's four disjoint buckets. input_tokens
+// already excludes cache writes and cache reads, so nothing is subtracted.
 func normalizeAnthropicUsage(u *usageFields) (Usage, bool) {
 	usage := Usage{
 		Input:      u.InputTokens,
@@ -1639,6 +1782,10 @@ func normalizeGeminiUsage(u *usageFields) (Usage, bool) {
 }
 
 func normalizeOpenAIUsage(u *usageFields) (Usage, bool) {
+	// Cached prompt tokens are reported as a subset of prompt_tokens (OpenAI
+	// prompt_tokens_details.cached_tokens, input_tokens_details.cached_tokens)
+	// or directly as DeepSeek's prompt_cache_hit_tokens. Some gateways also
+	// emit Anthropic-style cache_read_input_tokens for the same subset.
 	cached := int64(0)
 	if u.PromptTokensDetails != nil {
 		cached = u.PromptTokensDetails.CachedTokens
@@ -1649,6 +1796,9 @@ func normalizeOpenAIUsage(u *usageFields) (Usage, bool) {
 	if cached == 0 && u.PromptCacheHitTokens > 0 {
 		cached = u.PromptCacheHitTokens
 	}
+	if cached == 0 && u.CacheReadInputTokens > 0 {
+		cached = u.CacheReadInputTokens
+	}
 
 	prompt := u.PromptTokens
 	if prompt == 0 && u.InputTokens != 0 {
@@ -1657,17 +1807,34 @@ func normalizeOpenAIUsage(u *usageFields) (Usage, bool) {
 	if prompt == 0 && (u.PromptCacheHitTokens > 0 || u.PromptCacheMissTokens > 0) {
 		prompt = u.PromptCacheHitTokens + u.PromptCacheMissTokens
 	}
+
 	output := u.CompletionTokens
 	if output == 0 && u.OutputTokens != 0 {
 		output = u.OutputTokens
 	}
+	// OpenAI and DeepSeek fold reasoning tokens into completion_tokens, so a
+	// smaller reasoning count is a subset and is billed once via Output. A
+	// reasoning count above completion means a gateway reported them
+	// separately; the excess is billed at the output rate via Reasoning.
+	reasoning := int64(0)
+	if u.CompletionTokensDetails != nil {
+		if reported := u.CompletionTokensDetails.ReasoningTokens; reported > output {
+			reasoning = reported - output
+		}
+	}
+	cacheWrite := u.CacheCreationInputTokens
+
+	// Never price more cached tokens than prompt tokens: the cached count is
+	// a subset, and subtracting more would go negative.
 	if cached > prompt {
 		cached = prompt
 	}
 	usage := Usage{
-		Input:     prompt - cached,
-		CacheRead: cached,
-		Output:    output,
+		Input:      prompt - cached,
+		CacheWrite: cacheWrite,
+		CacheRead:  cached,
+		Output:     output,
+		Reasoning:  reasoning,
 	}
 	return usage, !usage.isZero()
 }
@@ -1718,6 +1885,7 @@ func nonNegativeDelta(current, previous Usage) Usage {
 		CacheWrite: maxInt64(current.CacheWrite-previous.CacheWrite, 0),
 		CacheRead:  maxInt64(current.CacheRead-previous.CacheRead, 0),
 		Output:     maxInt64(current.Output-previous.Output, 0),
+		Reasoning:  maxInt64(current.Reasoning-previous.Reasoning, 0),
 	}
 }
 
@@ -1727,6 +1895,7 @@ func maxUsage(a, b Usage) Usage {
 		CacheWrite: maxInt64(a.CacheWrite, b.CacheWrite),
 		CacheRead:  maxInt64(a.CacheRead, b.CacheRead),
 		Output:     maxInt64(a.Output, b.Output),
+		Reasoning:  maxInt64(a.Reasoning, b.Reasoning),
 	}
 }
 

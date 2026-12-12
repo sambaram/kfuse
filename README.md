@@ -62,6 +62,12 @@ kfuse receipt --share   # compact screenshot card
   before they leave your machine. Every string value in the outbound body is
   inspected, so secrets returned by `Read`, `Grep`, or `Bash` are replaced with
   `[REDACTED_BY_KFUSE]` when the tool result is sent to the provider.
+- **Accurate pricing for every model.** The complete OpenRouter catalog is
+  embedded in the binary and cached at `~/.kfuse/pricing.json`, then refreshed
+  at most once a day with no user data. Exact `usage.cost` wins, normalized
+  provider/variant IDs match the catalog, brand-new versions inherit their
+  longest family rate, and unknown or self-hosted models use a conservative
+  fallback instead of `$0.00`.
 
 The tool-call firewall keeps ordinary text streaming zero-latency: `text_delta`
 events bypass policy decoding and are forwarded as soon as an SSE line is
@@ -108,6 +114,8 @@ budget: 10.00                  # hard session cap
 daily_budget: 25.00            # hard local-day cap; 0 disables
 loop_threshold: 5              # repeated failing calls before a hard stop
 guardrails: true               # no policy rewriting when false
+auto_update_pricing: true      # daily full-catalog refresh; false disables network
+offline: false                 # true skips the refresh, keeps embedded + local
 webhook_url: ""                # Slack or Discord webhook; empty disables
 on_limit: block                # block, or ask for a $5 interactive top-up
 night_mode: false              # floor budget at $50, loop_threshold 2, guardrails

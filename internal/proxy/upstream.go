@@ -59,6 +59,7 @@ func matchDynamicUpstream(path string) (Route, string, error) {
 	suffix = normalizeOpenAIPath(suffix)
 	return Route{
 		Provider: budget.ProviderOpenAI,
+		Pricing:  pricingProvider(budget.ProviderOpenAI, target),
 		Prefix:   UpstreamPrefix + "/" + target.Host,
 		Name:     "upstream/" + target.Host,
 		Target:   target,

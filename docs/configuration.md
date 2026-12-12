@@ -27,7 +27,8 @@ mode: redact              # redact, block, or shadow
 port: 8787
 
 receipt: true             # print an ASCII receipt after `kfuse run`
-auto_update_pricing: true
+auto_update_pricing: true # daily full-catalog refresh; false disables network
+offline: false            # true skips the refresh, keeps embedded + local catalog
 
 loop_threshold: 3
 loop_window_sec: 60
@@ -290,6 +291,46 @@ allowlist:
 
 Only allowlist values that are definitely non-secret documentation fixtures.
 
+## Pricing catalog
+
+kfuse resolves every model in four steps:
+
+1. **Provider-reported cost.** When the response includes an exact USD
+   `usage.cost` (OpenRouter and compatible gateways), that value is charged
+   directly and no token estimate is added.
+2. **Normalized exact match.** The model ID is stripped of provider prefixes
+   (`anthropic/`, `openai/`, `deepseek/`, `qwen/`, `~vendor/`), Bedrock/Vertex
+   prefixes (`us.anthropic.`, `publishers/google/models/`), variant tags
+   (`:free`, `:tee`, `:thinking`, `:batch`), revision suffixes (`-v1:0`), and
+   snapshot dates (`-20261109`, `-2026-11-09`) before matching the catalog.
+3. **Longest family prefix.** A brand-new version inherits the most
+   conservative rate from its closest known family: `claude-fable-5.3` uses the
+   `claude-fable-5` family and `gpt-6.4` uses the `gpt-6` family.
+4. **Safe fallback.** A model with no exact or family match uses
+   `fallback_input_per_1m` / `fallback_output_per_1m` (or the provider's
+   conservative fallback), so an unknown or self-hosted model never bills
+   `$0.00`.
+
+The catalog itself has three layers:
+
+- `pricing.json` is embedded into the binary, so a fresh install has complete
+  coverage with no network wait.
+- `~/.kfuse/pricing.json` is loaded synchronously at startup when present and
+  overrides the embedded copy.
+- A background refresh runs at most once per day when the local cache is
+  missing, corrupt, or older than 24 hours. It downloads the public repository
+  catalog with a 2-second timeout, atomically replaces the local file, and
+  hot-reloads the tracker. The request is a read-only `GET` with no prompts,
+  paths, identity, or telemetry.
+
+`auto_update_pricing: false` or `offline: true` (or `kfuse --offline ...`,
+`kfuse serve --offline`) disables the background refresh while still loading the
+embedded and local catalogs. `kfuse update-pricing` performs an on-demand
+refresh.
+
+The daily GitHub Action regenerates the full catalog from OpenRouter, keeping
+every vendor and model except `:batch` endpoints.
+
 ## Pricing overrides
 
 Rates are USD per million tokens.
@@ -370,9 +411,29 @@ fallback_output_per_1m: 3.00
 ```
 
 Both keys must be set together and must be positive. They replace the built-in
-and catalog fallback rates for unknown models only; exact matches and
-`model_pricing` entries still win. `deepseek-chat` and `deepseek-reasoner` are
-priced from DeepSeek's published card, including the prompt cache hit rate.
+and catalog fallback rates for unknown models only; exact and family matches and
+`model_pricing` entries still win. Family matching covers brand-new versions
+before this fallback is reached. Free catalog entries are retained for complete
+coverage but an all-zero rate is never charged. `deepseek-chat` and
+`deepseek-reasoner` are priced from DeepSeek's published card, including the
+prompt cache hit rate. Self-hosted vLLM, Ollama, Qwen, and MiniMax models use
+the same resolution path through OpenAI-compatible aliases.
+
+### Route-resolved pricing and the served model
+
+Billing and the pre-flight guard use the vendor the route actually reaches.
+`/deepseek`, and any route whose configured upstream host names a known vendor
+(for example `ANTHROPIC_UPSTREAM_URL=https://api.deepseek.com/anthropic`),
+prices from that vendor's card instead of the model name the client sent. A
+Claude Code request that hardcodes `claude-sonnet-4-6` is therefore billed at
+`$0.28` input / `$0.42` output / `$0.028` cache hit per million tokens.
+
+The model reported by the upstream response (`model` in the JSON body, the first
+`message_start` or `chat.completion.chunk`) always wins over the request model.
+The request model is used only when the response omits one, and an upstream that
+merely echoes the request alias is still priced from the route's card.
+Pre-flight reserves only actual input tokens plus a 256-token output buffer, so a
+`$0.005` budget is not rejected before the first response arrives.
 
 ## Control plane (`kfuse login`)
 
