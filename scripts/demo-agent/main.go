@@ -230,7 +230,7 @@ func printRedacted(body []byte) {
 		switch v := value.(type) {
 		case string:
 			for _, line := range strings.Split(v, "\n") {
-				if strings.Contains(line, "[KFUSE_REDACTED:") {
+				if strings.Contains(line, "[REDACTED_BY_KFUSE]") {
 					fmt.Printf("  %s\n", line)
 					found++
 				}

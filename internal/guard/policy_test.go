@@ -1,0 +1,251 @@
+package guard
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func denyPathPolicy() Policy {
+	return Policy{
+		Enabled:   true,
+		DenyPaths: []string{".env", ".kfuse.yaml", ".github/workflows/", ".git/"},
+	}
+}
+
+func evaluateFields(t *testing.T, tool string, fields map[string]string) (bool, string) {
+	t.Helper()
+	payload, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return denyPathPolicy().Evaluate(tool, string(payload))
+}
+
+func TestDenyPathsCoversFileReadSearchAndListTools(t *testing.T) {
+	tests := []struct {
+		name  string
+		tool  string
+		input map[string]string
+		rule  string
+	}{
+		{"read env", "Read", map[string]string{"file_path": ".env"}, RuleProtectedPath},
+		{"read env path field", "Read", map[string]string{"path": ".env"}, RuleProtectedPath},
+		{"read env variant", "Read", map[string]string{"file_path": ".env.local"}, RuleProtectedPath},
+		{"read workflow", "Read", map[string]string{"file_path": ".github/workflows/deploy.yml"}, RuleProtectedPath},
+		{"read nested env", "read_file", map[string]string{"file_path": "app/.env"}, RuleProtectedPath},
+		{"edit env", "Edit", map[string]string{"file_path": ".env", "old_string": "a", "new_string": "b"}, RuleProtectedPath},
+		{"write env", "Write", map[string]string{"file_path": ".env", "content": "x"}, RuleProtectedPath},
+		{"multiedit env", "MultiEdit", map[string]string{"file_path": ".env"}, RuleProtectedPath},
+		{"grep in env", "Grep", map[string]string{"pattern": "API_KEY", "path": ".env"}, RuleProtectedPath},
+		{"grep in git dir", "Grep", map[string]string{"pattern": "TODO", "path": ".git"}, RuleProtectedPath},
+		{"grep glob targeting env", "Grep", map[string]string{"pattern": "TODO", "glob": "**/.env*"}, RuleProtectedPath},
+		{"grep sensitive broad", "Grep", map[string]string{"pattern": "API_KEY"}, RuleProtectedPath},
+		{"grep sensitive dot", "Grep", map[string]string{"pattern": "sk-ant-", "path": "."}, RuleProtectedPath},
+		{"grep password broad", "Grep", map[string]string{"pattern": "password"}, RuleProtectedPath},
+		{"glob env pattern", "Glob", map[string]string{"pattern": ".env*"}, RuleProtectedPath},
+		{"glob env pattern path", "Glob", map[string]string{"pattern": "**/.env*", "path": "src"}, RuleProtectedPath},
+		{"ls env", "LS", map[string]string{"path": ".env"}, RuleProtectedPath},
+		{"search files env glob", "search_files", map[string]string{"pattern": "*.env"}, RuleProtectedPath},
+		{"read source", "Read", map[string]string{"file_path": "internal/proxy/server.go"}, ""},
+		{"grep normal code", "Grep", map[string]string{"pattern": "func main", "path": "."}, ""},
+		{"grep token narrow", "Grep", map[string]string{"pattern": "token", "path": "internal/auth"}, ""},
+		{"glob go files", "Glob", map[string]string{"pattern": "**/*.go"}, ""},
+		{"ls workspace", "LS", map[string]string{"path": "."}, ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed, rule := evaluateFields(t, tc.tool, tc.input)
+			if tc.rule == "" {
+				if !allowed {
+					t.Fatalf("unexpectedly denied as %s", rule)
+				}
+				return
+			}
+			if allowed || rule != tc.rule {
+				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, tc.rule)
+			}
+		})
+	}
+}
+
+func TestShellCannotBypassDenyPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		rule    string
+	}{
+		{"cat env", `cat .env`, RuleProtectedPath},
+		{"head env", `head -n 5 .env`, RuleProtectedPath},
+		{"tail env", `tail -n 5 .env`, RuleProtectedPath},
+		{"grep env", `grep API_KEY .env`, RuleProtectedPath},
+		{"rg env", `rg API_KEY .env`, RuleProtectedPath},
+		{"find env", `find . -name "*.env"`, RuleProtectedPath},
+		{"type env", `type .env`, RuleProtectedPath},
+		{"get content", `Get-Content .env`, RuleProtectedPath},
+		{"get content path flag", `Get-Content -Path .env`, RuleProtectedPath},
+		{"base64 env", `base64 .env`, RuleProtectedPath},
+		{"input redirect", `cat < .env`, RuleProtectedPath},
+		{"attached input redirect", `cat 0<.env`, RuleProtectedPath},
+		{"output redirect", `cat .env > out.txt`, RuleProtectedPath},
+		{"quoted env", `cat ".env"`, RuleProtectedPath},
+		{"relative env", `cat ./.env`, RuleProtectedPath},
+		{"env variant", `cat .env.production`, RuleProtectedPath},
+		{"glob question mark", `cat .e?v`, RuleProtectedPath},
+		{"glob character class", `cat .e[n]v`, RuleProtectedPath},
+		{"extra whitespace", "  cat \t .env  ", RuleProtectedPath},
+		{"nested bash", `bash -lc "cat .env"`, RuleProtectedPath},
+		{"nested rm", `bash -c "rm -rf ./data"`, RuleDestructiveShell},
+		{"nested bash wildcard", `bash -c "cat .e?v"`, RuleProtectedPath},
+		{"nested bash include", `bash -c "grep --include=*.env KEY ."`, RuleProtectedPath},
+		{"windows cmd", `cmd /c "type .env"`, RuleProtectedPath},
+		{"env word split", `cat$IFS.env`, RuleUnparseableShell},
+		{"sensitive recursive grep", `grep -rn "sk-ant" .`, RuleProtectedPath},
+		{"grep include env", `grep -r --include="*.env" KEY .`, RuleProtectedPath},
+		{"rg attached glob", `rg -g"*.env" KEY .`, RuleProtectedPath},
+		{"grep attached file", `grep -f.env .`, RuleProtectedPath},
+		{"find delete", `find . -delete`, RuleDestructiveShell},
+		{"find env delete", `find . -name "*.env" -delete`, RuleDestructiveShell},
+		{"find exec rm", `find . -exec rm -rf {} +`, RuleDestructiveShell},
+		{"xargs rm", `echo x | xargs rm -rf y`, RuleDestructiveShell},
+		{"powershell wrapped", `powershell -Command "Remove-Item -Recurse -Force x"`, RuleDestructiveShell},
+		{"git show env", `git show HEAD:.env`, RuleProtectedPath},
+		{"safe commit message", `git commit -m "document .env handling"`, ""},
+		{"safe echo", `echo "hello .env world"`, ""},
+		{"safe cat", `cat README.md`, ""},
+		{"safe grep", `grep -rn "func main" ./internal`, ""},
+		{"safe find", `find . -name "*.go"`, ""},
+		{"safe test", `go test ./...`, ""},
+		{"safe git", `git status`, ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"command": tc.command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed, rule := denyPathPolicy().Evaluate("Bash", string(payload))
+			if tc.rule == "" {
+				if !allowed {
+					t.Fatalf("safe command denied as %s", rule)
+				}
+				return
+			}
+			if allowed || rule != tc.rule {
+				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, tc.rule)
+			}
+		})
+	}
+}
+
+func TestDenyShellIgnoresWhitespaceAndQuotes(t *testing.T) {
+	policy := Policy{Enabled: true, DenyShell: []string{"docker   rm"}, DenyPaths: []string{".env"}}
+	for _, command := range []string{
+		"docker\trm container",
+		"docker   rm container",
+		`docker "rm" container`,
+		`DOCKER RM container`,
+	} {
+		payload, err := json.Marshal(map[string]string{"command": command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, rule := policy.Evaluate("Bash", string(payload))
+		if allowed || rule != RuleDestructiveShell {
+			t.Fatalf("%q allowed=%t rule=%q", command, allowed, rule)
+		}
+	}
+}
+
+func TestSearchInputsMustBeParseable(t *testing.T) {
+	allowed, rule := denyPathPolicy().Evaluate("Grep", `{not json`)
+	if allowed || rule != RuleUnparseableShell {
+		t.Fatalf("allowed=%t rule=%q", allowed, rule)
+	}
+}
+
+func TestDenyPathsDefaultsProtectSearchTools(t *testing.T) {
+	policy := Policy{Enabled: true}.Resolved()
+	for _, tool := range []string{"Read", "Grep", "Glob", "LS"} {
+		payload, err := json.Marshal(map[string]string{
+			"file_path": ".github/workflows/deploy.yml",
+			"path":      ".github/workflows/deploy.yml",
+			"pattern":   ".github/workflows/deploy.yml",
+			"glob":      ".github/workflows/deploy.yml",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, rule := policy.Evaluate(tool, string(payload))
+		if allowed || rule != RuleProtectedPath {
+			t.Fatalf("%s allowed=%t rule=%q", tool, allowed, rule)
+		}
+	}
+}
+
+func TestSearchPatternKeepsOrdinaryWordsAllowed(t *testing.T) {
+	// "risk-" and "disk-" contain "sk-" but must not be mistaken for a
+	// credential prefix hunt.
+	for _, pattern := range []string{"risk-", "disk-", "task-", "monkey"} {
+		payload, err := json.Marshal(map[string]string{"pattern": pattern, "path": "."})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed, rule := denyPathPolicy().Evaluate("Grep", string(payload))
+		if !allowed {
+			t.Fatalf("%q denied as %s", pattern, rule)
+		}
+	}
+}
+
+func TestSensitiveSearchMarkersAreRecognized(t *testing.T) {
+	for _, pattern := range []string{
+		"sk_live_abc", "sk_test_abc", "sk-proj-abc", "sk-ant-abc", "re_abcdefghijk",
+		"ghp_abcdefghij", "AKIAABCDEFGHIJKLMNOP", "API_KEY", "access-token",
+		"client_secret", "password", ".env.local", "id_rsa", ".pem",
+		"akia[0-9a-z]{8,}", "BEGIN RSA PRIVATE KEY", "API KEY", "auth token",
+	} {
+		if !sensitiveSearchPattern.MatchString(pattern) {
+			t.Fatalf("%q was not recognized as sensitive", pattern)
+		}
+	}
+}
+
+func TestPathDeniedMatchesDotfileVariants(t *testing.T) {
+	rules := []string{".env"}
+	for _, path := range []string{".env", ".env.local", ".envrc", "app/.env", `app\.env`, ".ENV"} {
+		if !pathDenied(path, rules) {
+			t.Fatalf("%q was not denied", path)
+		}
+	}
+	for _, path := range []string{"env", ".gitignore", "app/environment.go"} {
+		if pathDenied(path, rules) {
+			t.Fatalf("%q was unexpectedly denied", path)
+		}
+	}
+}
+
+func TestArgTargetsDeniedRecognizesGlobs(t *testing.T) {
+	rules := []string{".env", ".github/workflows/"}
+	for _, arg := range []string{"*.env", ".env*", "**/.env", "Get-Content(.env)", "deploy/.github/workflows/ci.yml", ".e?v", ".e[n]v"} {
+		if !argTargetsDenied(arg, rules) {
+			t.Fatalf("%q was not denied", arg)
+		}
+	}
+	for _, arg := range []string{"*.go", "improve.env", "environment.go"} {
+		if argTargetsDenied(arg, rules) {
+			t.Fatalf("%q was unexpectedly denied", arg)
+		}
+	}
+}
+
+func TestNormalizeShellTextCollapsesQuotesAndSpace(t *testing.T) {
+	if got := normalizeShellText(`  RM   "-RF"  `); got != "rm -rf" {
+		t.Fatalf("normalizeShellText = %q", got)
+	}
+	if !strings.Contains(normalizeShellText("git   push\t--force"), "git push --force") {
+		t.Fatal("normalized command lost the deny phrase")
+	}
+}

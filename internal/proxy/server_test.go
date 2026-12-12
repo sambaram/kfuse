@@ -271,7 +271,7 @@ func TestRedactionUpdatesBodyAndContentLength(t *testing.T) {
 	if got.path != "/v1/messages" {
 		t.Fatalf("path = %q", got.path)
 	}
-	if strings.Contains(got.body, secret) || !strings.Contains(got.body, "[KFUSE_REDACTED:ANTHROPIC_API_KEY]") {
+	if strings.Contains(got.body, secret) || !strings.Contains(got.body, scanner.RedactionMarker) {
 		t.Fatalf("upstream body not redacted: %s", got.body)
 	}
 	if got.contentLength != int64(len(got.body)) {
@@ -334,7 +334,7 @@ func TestChunkedRedactedRequestUpdatesBodyAndContentLength(t *testing.T) {
 	}
 
 	got := <-seen
-	if strings.Contains(got.body, secret) || !strings.Contains(got.body, "[KFUSE_REDACTED:ANTHROPIC_API_KEY]") {
+	if strings.Contains(got.body, secret) || !strings.Contains(got.body, scanner.RedactionMarker) {
 		t.Fatalf("upstream body not correctly redacted: %s", got.body)
 	}
 	if got.contentLength != int64(len(got.body)) || got.header != fmt.Sprint(len(got.body)) {
@@ -398,7 +398,7 @@ func TestGzipRequestIsDecompressedScannedAndForwardedUncompressed(t *testing.T) 
 	}
 
 	got := <-seen
-	if strings.Contains(got.body, envValue) || !strings.Contains(got.body, "[KFUSE_REDACTED:ENV_VAR]") {
+	if strings.Contains(got.body, envValue) || !strings.Contains(got.body, scanner.RedactionMarker) {
 		t.Fatal("decompressed request was not redacted with the env canary")
 	}
 	if got.contentLength != int64(len(got.body)) {
@@ -550,7 +550,7 @@ func TestURLQuerySecretIsBlockedOrRedactedBeforeForwarding(t *testing.T) {
 			if strings.Contains(query, token) {
 				t.Fatalf("query secret reached upstream: %s", query)
 			}
-			if !strings.Contains(query, "%5BKFUSE_REDACTED%3AURL_QUERY_SECRET%5D") {
+			if !strings.Contains(query, "%5BREDACTED_BY_KFUSE%5D") {
 				t.Fatalf("query marker missing: %s", query)
 			}
 			if !strings.Contains(query, "limit=10") {
@@ -581,7 +581,7 @@ func TestDefaultAllowlistFixtureIsForwardedUnchanged(t *testing.T) {
 	}
 
 	got := <-seen
-	if strings.Contains(got, "[KFUSE_REDACTED") {
+	if strings.Contains(got, scanner.RedactionMarker) {
 		t.Fatalf("documentation example was redacted: %s", got)
 	}
 	if got != string(body) {
@@ -1219,7 +1219,7 @@ func TestOpenAIStreamingRedactionRunsBeforeUsageInjection(t *testing.T) {
 	if strings.Contains(got.body, secret) {
 		t.Fatalf("secret reached upstream: %s", got.body)
 	}
-	if !strings.Contains(got.body, "[KFUSE_REDACTED:OPENAI_API_KEY]") {
+	if !strings.Contains(got.body, scanner.RedactionMarker) {
 		t.Fatalf("redaction marker missing: %s", got.body)
 	}
 	var payload struct {
@@ -1615,7 +1615,7 @@ func TestMultiProviderRouteMapping(t *testing.T) {
 					t.Fatalf("query %q missing %q", got.query, part)
 				}
 			}
-			if strings.Contains(got.query, "KFUSE_REDACTED") {
+			if strings.Contains(got.query, "REDACTED_BY_KFUSE") {
 				t.Fatalf("Gemini auth query key was redacted: %s", got.query)
 			}
 		})
@@ -1653,13 +1653,13 @@ func TestGeminiAuthKeyPreservedWhileBodySecretRedacted(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	got := <-seen
-	if strings.Contains(got.body, secret) || !strings.Contains(got.body, "[KFUSE_REDACTED:ANTHROPIC_API_KEY]") {
+	if strings.Contains(got.body, secret) || !strings.Contains(got.body, scanner.RedactionMarker) {
 		t.Fatalf("Gemini body was not redacted: %s", got.body)
 	}
 	if !strings.Contains(got.query, "key=AIzaFakeAuthKey1234567890") {
 		t.Fatalf("Gemini auth key was altered: %s", got.query)
 	}
-	if strings.Contains(got.query, "KFUSE_REDACTED") {
+	if strings.Contains(got.query, "REDACTED_BY_KFUSE") {
 		t.Fatalf("Gemini auth key was redacted: %s", got.query)
 	}
 	provider, findings, blocked := recorder.secretsSnapshot()
@@ -2780,5 +2780,85 @@ func TestInheritedUpstreamPathAndAuthHeaders(t *testing.T) {
 	}
 	if gotAuth != "Bearer kfuse-test-openai-key" || gotKey != "" {
 		t.Fatal("openai request did not receive the environment bearer token")
+	}
+}
+
+// TestProxyRedactsSecretsInToolResults covers the indirect-leak path: an agent
+// ran Read, Grep, or Bash, and the tool output is sent back to the provider in
+// the next request. Every credential in those tool_result strings must be
+// replaced before the body leaves the machine.
+func TestProxyRedactsSecretsInToolResults(t *testing.T) {
+	seen := make(chan string, 1)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen <- string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+
+	secrets := []string{
+		"sk-ant-api03-AbCdEf0123456789",
+		"sk_live_AbCdEf0123456789ghIJkl",
+		"sk_test_AbCdEf0123456789ghIJkl",
+		"sk-proj-AbCdEf0123456789_ghIJkl",
+		"re_AbCdEf0123456789ghIJklMNop",
+		"ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+		"AKIAZZ7QW3XY4PQR8TST",
+	}
+	payload := map[string]any{
+		"model":      "claude-sonnet-4-5",
+		"max_tokens": 64,
+		"messages": []any{
+			map[string]any{
+				"role": "assistant",
+				"content": []any{
+					map[string]any{"type": "tool_use", "id": "t1", "name": "Read", "input": map[string]any{"file_path": "README.md"}},
+					map[string]any{"type": "tool_use", "id": "t2", "name": "Grep", "input": map[string]any{"pattern": "key"}},
+					map[string]any{"type": "tool_use", "id": "t3", "name": "Bash", "input": map[string]any{"command": "printenv"}},
+				},
+			},
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "API_KEY=" + secrets[0]},
+					map[string]any{"type": "tool_result", "tool_use_id": "t2", "content": "config.go:1: stripe(" + secrets[1] + ") replicate(" + secrets[2] + ")"},
+					map[string]any{
+						"type":        "tool_result",
+						"tool_use_id": "t3",
+						"content": "OPENAI_API_KEY=" + secrets[3] + "\nREPLICATE_API_TOKEN=" + secrets[4] +
+							"\nGITHUB_TOKEN=" + secrets[5] + "\nAWS_ACCESS_KEY_ID=" + secrets[6],
+					},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		responseBody, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d: %s", resp.StatusCode, responseBody)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	forwarded := <-seen
+	for _, secret := range secrets {
+		if strings.Contains(forwarded, secret) {
+			t.Fatalf("tool_result secret reached upstream: %s", secret)
+		}
+	}
+	if got := strings.Count(forwarded, scanner.RedactionMarker); got < len(secrets) {
+		t.Fatalf("redaction markers = %d, want at least %d: %s", got, len(secrets), forwarded)
+	}
+	if stats := f.proxy.Stats(); stats.RedactedRequests != 1 || stats.SecretsCaught < int64(len(secrets)) {
+		t.Fatalf("stats = %+v", stats)
 	}
 }

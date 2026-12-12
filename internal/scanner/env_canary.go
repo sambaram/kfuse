@@ -65,7 +65,7 @@ func (s *Scanner) LoadEnvCanaryFromDir(dir string) (int, error) {
 
 	pairs := make([]string, 0, len(canary)*2)
 	for _, value := range canary {
-		pairs = append(pairs, value, redactionPrefix+TypeEnvVar+"]")
+		pairs = append(pairs, value, redactionPrefix)
 	}
 	var replacer *strings.Replacer
 	if len(pairs) > 0 {
@@ -211,7 +211,7 @@ func redactEnvCanary(policy scanPolicy, value string, counts map[string]int) (st
 
 	count := 0
 	working := value
-	marker := redactionPrefix + TypeEnvVar + "]"
+	marker := redactionPrefix
 	for _, candidate := range policy.envValues {
 		n := strings.Count(working, candidate)
 		if n == 0 {
@@ -234,7 +234,7 @@ func redactEnvCanaryBytes(policy scanPolicy, value []byte, counts map[string]int
 
 	count := 0
 	redacted := value
-	marker := []byte(redactionPrefix + TypeEnvVar + "]")
+	marker := []byte(redactionPrefix)
 	for _, candidate := range policy.envValues {
 		raw := []byte(candidate)
 		n := bytes.Count(redacted, raw)

@@ -462,3 +462,43 @@ func TestGlobDenyPaths(t *testing.T) {
 		}
 	}
 }
+
+// TestAssemblerBlocksIndirectDenyPathBypasses drives the full pre-execution
+// path: a denied tool block is never released to the client, even when the
+// bypass uses Read, Grep, Glob, LS, or a shell read command.
+func TestAssemblerBlocksIndirectDenyPathBypasses(t *testing.T) {
+	policy := Policy{Enabled: true, DenyPaths: []string{".env", ".kfuse.yaml"}}
+	cases := []struct {
+		name  string
+		tool  string
+		input string
+		rule  string
+	}{
+		{"read env", "Read", `{"file_path":".env"}`, RuleProtectedPath},
+		{"grep in env", "Grep", `{"pattern":"API_KEY","path":".env"}`, RuleProtectedPath},
+		{"grep broad key hunt", "Grep", `{"pattern":"sk-ant-"}`, RuleProtectedPath},
+		{"glob env", "Glob", `{"pattern":".env*"}`, RuleProtectedPath},
+		{"ls env", "LS", `{"path":".env"}`, RuleProtectedPath},
+		{"cat env", "Bash", `{"command":"cat .env"}`, RuleProtectedPath},
+		{"find delete", "Bash", `{"command":"find . -delete"}`, RuleDestructiveShell},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := anthropicTool(1, tc.tool, tc.input) + messageDelta()
+			var verdicts []Verdict
+			a := NewAssembler(budget.ProviderAnthropic, policy, false, func(v Verdict) {
+				verdicts = append(verdicts, v)
+			})
+			got := string(feed(a, stream))
+			if !strings.Contains(got, tc.rule) || !strings.Contains(got, `"stop_reason":"end_turn"`) {
+				t.Fatalf("missing %s denial:\\n%s", tc.rule, got)
+			}
+			if strings.Contains(got, ".env") || strings.Contains(got, "sk-ant-") || strings.Contains(got, "find .") {
+				t.Fatalf("denied tool input leaked:\\n%s", got)
+			}
+			if len(verdicts) != 1 || verdicts[0].RuleID != tc.rule {
+				t.Fatalf("verdicts = %+v", verdicts)
+			}
+		})
+	}
+}

@@ -74,8 +74,11 @@ func TestStartupLoadsNonTrivialEnvCanaryValues(t *testing.T) {
 	if !bytes.Contains(result.Body, []byte("outside-secret-value")) {
 		t.Fatal("non-.env file was loaded into the canary")
 	}
-	if got := bytes.Count(result.Body, []byte("[KFUSE_REDACTED:ENV_VAR]")); got != 3 {
-		t.Fatalf("ENV_VAR marker count = %d, body = %s", got, result.Body)
+	if got := bytes.Count(result.Body, []byte(RedactionMarker)); got != 3 {
+		t.Fatalf("redaction marker count = %d, body = %s", got, result.Body)
+	}
+	if bytes.Contains(result.Body, []byte(RedactionMarker+"ENV_VAR]")) {
+		t.Fatalf("env marker kept a type suffix: %s", result.Body)
 	}
 	if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvVar || result.Findings[0].Count != 3 {
 		t.Fatalf("findings = %+v, want one ENV_VAR finding with count 3", result.Findings)

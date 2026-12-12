@@ -6,19 +6,30 @@ import (
 	"strings"
 )
 
-// Secret type labels are used in the redaction marker and the stderr alert.
+// Secret type labels are used in findings and the stderr alert. The redacted
+// value itself is replaced with RedactionMarker so no type-specific hint about
+// the credential survives in the outbound payload.
 const (
 	TypeAnthropic = "ANTHROPIC_API_KEY"
 	TypeOpenAI    = "OPENAI_API_KEY"
 	TypeAWS       = "AWS_ACCESS_KEY_ID"
 	TypeGitHub    = "GITHUB_TOKEN"
+	TypeGitLab    = "GITLAB_TOKEN"
 	TypeStripe    = "STRIPE_SECRET_KEY"
+	TypeReplicate = "REPLICATE_API_TOKEN"
+	TypeGoogle    = "GOOGLE_API_KEY"
+	TypeSlack     = "SLACK_TOKEN"
+	TypeNPM       = "NPM_TOKEN"
 	TypeBearer    = "BEARER_TOKEN"
 	TypeQuery     = "URL_QUERY_SECRET"
 	TypeEnvValue  = "HIGH_ENTROPY_ENV"
 )
 
-const redactionPrefix = "[KFUSE_REDACTED:"
+// RedactionMarker replaces every detected credential. It is intentionally
+// value- and type-free so a tool result cannot be used to infer the secret.
+const RedactionMarker = "[REDACTED_BY_KFUSE]"
+
+const redactionPrefix = RedactionMarker
 
 const maxDecodedPayloadBytes = 2 << 20
 
@@ -66,8 +77,28 @@ var Rules = []Rule{
 		Pattern: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`),
 	},
 	{
+		Type:    TypeGitLab,
+		Pattern: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`),
+	},
+	{
 		Type:    TypeStripe,
-		Pattern: regexp.MustCompile(`\bsk_live_[0-9A-Za-z]{16,}\b`),
+		Pattern: regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b`),
+	},
+	{
+		Type:    TypeReplicate,
+		Pattern: regexp.MustCompile(`\br8_[A-Za-z0-9]{20,}\b|\bre_[A-Za-z0-9]{20,}\b`),
+	},
+	{
+		Type:    TypeGoogle,
+		Pattern: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
+	},
+	{
+		Type:    TypeSlack,
+		Pattern: regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+	},
+	{
+		Type:    TypeNPM,
+		Pattern: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
 	},
 	{
 		Type:        TypeBearer,

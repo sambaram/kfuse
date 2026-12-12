@@ -63,7 +63,12 @@ var findingOrder = []string{
 	TypeOpenAI,
 	TypeAWS,
 	TypeGitHub,
+	TypeGitLab,
 	TypeStripe,
+	TypeReplicate,
+	TypeGoogle,
+	TypeSlack,
+	TypeNPM,
 	TypeBearer,
 	TypeQuery,
 	TypeEnvValue,
@@ -461,8 +466,6 @@ func (s *Scanner) redactBase64WithCounts(policy scanPolicy, value string, counts
 
 		out.WriteString(value[last:start])
 		out.WriteString(redactionPrefix)
-		out.WriteString(findings[0].Type)
-		out.WriteByte(']')
 		last = end
 		counts[findings[0].Type]++
 		if forceBlock {
@@ -539,8 +542,6 @@ func (s *Scanner) applyRule(policy scanPolicy, value string, rule Rule, counts m
 
 		out.WriteString(value[last:start])
 		out.WriteString(redactionPrefix)
-		out.WriteString(rule.Type)
-		out.WriteByte(']')
 		last = end
 		count++
 	}
@@ -611,8 +612,6 @@ func (s *Scanner) applyRuleBytes(policy scanPolicy, value []byte, rule Rule, cou
 		}
 		out.Write(value[last:start])
 		out.WriteString(redactionPrefix)
-		out.WriteString(rule.Type)
-		out.WriteByte(']')
 		last = end
 		count++
 	}

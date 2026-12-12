@@ -148,7 +148,7 @@ Status, watch, receipt, and share are read-only. They never mutate state.
 
 ### `redact`
 
-Replaces detected credentials with `[KFUSE_REDACTED:<TYPE>]` and forwards the
+Replaces detected credentials with `[REDACTED_BY_KFUSE]` and forwards the
 request.
 
 ### `block`

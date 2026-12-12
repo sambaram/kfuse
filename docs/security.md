@@ -12,6 +12,11 @@ limits. It cannot stop a credential that the agent has already read or written.
 - Built-in credential families, high-entropy `.env` assignments, workspace
   `.env` canaries, custom rules, and narrowly decoded base64/escaped layers.
 
+Every string value in an outbound request is in scope, including `tool_result`
+content returned by `Read`, `Grep`, `Glob`, `LS`, and `Bash`. A credential in a
+tool result is replaced with `[REDACTED_BY_KFUSE]` before the next request is
+forwarded, so an agent cannot leak a file indirectly after a read or search.
+
 Authentication headers are deliberately not scanned: the upstream needs
 `x-api-key`, `Authorization`, and similar headers. On the built-in Gemini
 route, the `?key=` query value is treated as authentication and excluded;
@@ -58,7 +63,9 @@ Redaction is a backstop. Keep live secrets out of the workspace, avoid storing
 `.env` files in the project root, and inject values only into the process that
 needs them. Workspace guard files (`.claude/settings.json`, `.cursorignore`,
 `.clineignore`) guide cooperating agents but are not an access-control
-boundary.
+boundary. The proxy-side `deny_paths` firewall covers file reads, searches,
+edits, writes, and shell commands, and it removes secrets from tool results on
+the way back out.
 
 ## Loop and budget enforcement
 

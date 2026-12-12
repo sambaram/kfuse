@@ -44,7 +44,7 @@ func TestKnownSecretFamiliesAreDetectedAndRedacted(t *testing.T) {
 			if bytes.Contains(result.Body, []byte(test.secret)) {
 				t.Fatal("secret survived redaction")
 			}
-			if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+test.wantType+"]")) {
+			if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 				t.Fatalf("missing %s marker in %s", test.wantType, result.Body)
 			}
 			if len(result.Findings) != 1 || result.Findings[0].Type != test.wantType || result.Findings[0].Count != 1 {
@@ -112,13 +112,13 @@ func TestHighEntropyEnvAssignment(t *testing.T) {
 	if !result.Modified {
 		t.Fatal("expected high-entropy env value to be redacted")
 	}
-	if !bytes.Contains(result.Body, []byte("APP_SECRET=[KFUSE_REDACTED:HIGH_ENTROPY_ENV]")) {
+	if !bytes.Contains(result.Body, []byte("APP_SECRET="+RedactionMarker)) {
 		t.Fatalf("env value was not redacted: %s", result.Body)
 	}
-	if bytes.Contains(result.Body, []byte("LOW_ENTROPY=[KFUSE_REDACTED")) {
+	if bytes.Contains(result.Body, []byte("LOW_ENTROPY="+RedactionMarker)) {
 		t.Fatal("low-entropy value should not be redacted")
 	}
-	if bytes.Contains(result.Body, []byte("API_URL=[KFUSE_REDACTED")) {
+	if bytes.Contains(result.Body, []byte("API_URL="+RedactionMarker)) {
 		t.Fatal("URL should not be treated as an env secret")
 	}
 	if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvValue {
@@ -158,7 +158,7 @@ func TestLowerCaseAndMixedCaseEnvAssignments(t *testing.T) {
 			if bytes.Contains(result.Body, []byte(secret)) {
 				t.Fatal("secret survived redaction")
 			}
-			if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+TypeEnvValue+"]")) {
+			if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 				t.Fatalf("missing env redaction marker: %s", result.Body)
 			}
 			if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvValue || result.Findings[0].Count != 1 {
@@ -208,8 +208,8 @@ func TestKnownSecretInEnvIsNotDoubleCounted(t *testing.T) {
 	if len(result.Findings) != 1 || result.Findings[0].Type != TypeOpenAI {
 		t.Fatalf("findings = %+v, want only OPENAI_API_KEY", result.Findings)
 	}
-	if bytes.Contains(result.Body, []byte("HIGH_ENTROPY_ENV")) {
-		t.Fatalf("placeholder was scanned as an env secret: %s", result.Body)
+	if bytes.Count(result.Body, []byte(RedactionMarker)) != 1 {
+		t.Fatalf("placeholder was counted as a second secret: %s", result.Body)
 	}
 }
 
@@ -228,7 +228,7 @@ func TestMultipleOccurrencesAreCounted(t *testing.T) {
 	if len(result.Findings) != 1 || result.Findings[0].Count != 2 {
 		t.Fatalf("findings = %+v, want count 2", result.Findings)
 	}
-	if bytes.Count(result.Body, []byte("KFUSE_REDACTED")) != 2 {
+	if bytes.Count(result.Body, []byte(RedactionMarker)) != 2 {
 		t.Fatalf("expected two markers: %s", result.Body)
 	}
 }
@@ -301,7 +301,7 @@ func TestSecretInJSONKeyIsDetected(t *testing.T) {
 	if !result.Modified || bytes.Contains(result.Body, []byte(secret)) {
 		t.Fatalf("key secret survived redaction: %s", result.Body)
 	}
-	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:ANTHROPIC_API_KEY]")) {
+	if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 		t.Fatalf("missing key marker: %s", result.Body)
 	}
 }
@@ -374,11 +374,13 @@ func TestCustomAllowlistSuppressesSubstringAndRegex(t *testing.T) {
 	if len(result.Findings) != 1 || result.Findings[0].Type != TypeGitHub || result.Findings[0].Count != 1 {
 		t.Fatalf("findings = %+v, want only GITHUB_TOKEN", result.Findings)
 	}
-	if bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:AWS_ACCESS_KEY_ID]")) ||
-		bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:ANTHROPIC_API_KEY]")) {
-		t.Fatalf("allowlisted credential was redacted: %s", result.Body)
+	if !bytes.Contains(result.Body, []byte("AKIAZZ7QW3XY4PQR8TST")) {
+		t.Fatalf("allowlisted AWS credential was redacted: %s", result.Body)
 	}
-	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:GITHUB_TOKEN]")) {
+	if !bytes.Contains(result.Body, []byte("sk-ant-fixture-123456")) {
+		t.Fatalf("allowlisted Anthropic credential was redacted: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 		t.Fatalf("non-allowlisted credential was not redacted: %s", result.Body)
 	}
 	if strings.Contains(warning.String(), "AWS_ACCESS_KEY_ID") || strings.Contains(warning.String(), "ANTHROPIC_API_KEY") {
@@ -443,10 +445,10 @@ func TestJSONEscapedBearerAndMultilineEnvDumpAreDetected(t *testing.T) {
 	if bytes.Contains(result.Body, []byte(bearer)) || bytes.Contains(result.Body, []byte(envSecret)) {
 		t.Fatalf("escaped secret survived redaction: %s", result.Body)
 	}
-	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+TypeBearer+"]")) {
+	if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 		t.Fatalf("bearer header was not detected: %s", result.Body)
 	}
-	if !bytes.Contains(result.Body, []byte("APP_SECRET=[KFUSE_REDACTED:"+TypeEnvValue+"]")) {
+	if !bytes.Contains(result.Body, []byte("APP_SECRET="+RedactionMarker)) {
 		t.Fatalf("multiline env value was not detected: %s", result.Body)
 	}
 	if len(result.Findings) != 2 {
@@ -491,7 +493,7 @@ func TestRecursiveEscapedToolArgumentsAreDetected(t *testing.T) {
 	if bytes.Contains(result.Body, []byte(secret)) {
 		t.Fatal("secret survived recursive escaped scanning")
 	}
-	if !bytes.Contains(result.Body, []byte("HIGH_ENTROPY_ENV")) {
+	if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 		t.Fatalf("missing env marker: %s", result.Body)
 	}
 	if len(result.Findings) != 1 || result.Findings[0].Type != TypeEnvValue {
@@ -536,7 +538,7 @@ func TestHighEntropyGitSHAAndUUIDDoNotTriggerUnlessKeyIsSensitive(t *testing.T) 
 	if !bytes.Contains(result.Body, []byte("TRACE_ID="+uuid)) {
 		t.Fatalf("UUID trace ID was redacted: %s", result.Body)
 	}
-	if !bytes.Contains(result.Body, []byte("API_KEY=[KFUSE_REDACTED:"+TypeEnvValue+"]")) {
+	if !bytes.Contains(result.Body, []byte("API_KEY="+RedactionMarker)) {
 		t.Fatalf("secret-like key was not redacted: %s", result.Body)
 	}
 	if len(result.Findings) != 1 || result.Findings[0].Count != 1 {
@@ -600,7 +602,7 @@ func TestBase64WrappedCredentialsAreDetectedWithoutChangingBenignData(t *testing
 	if !bytes.Contains(result.Body, []byte(benign)) {
 		t.Fatalf("benign base64 data was changed: %s", result.Body)
 	}
-	if bytes.Count(result.Body, []byte("[KFUSE_REDACTED:")) != 2 {
+	if bytes.Count(result.Body, []byte(RedactionMarker)) != 2 {
 		t.Fatalf("expected two encoded-secret markers: %s", result.Body)
 	}
 	if len(result.Findings) != 1 || result.Findings[0].Type != TypeAnthropic || result.Findings[0].Count != 2 {
@@ -628,7 +630,7 @@ func TestSensitiveURLQueryValuesAreDetected(t *testing.T) {
 	if !result.Modified || bytes.Contains(result.Body, []byte(token)) {
 		t.Fatalf("URL query credential survived: %s", result.Body)
 	}
-	if !bytes.Contains(result.Body, []byte("[KFUSE_REDACTED:"+TypeQuery+"]")) {
+	if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
 		t.Fatalf("missing query redaction marker: %s", result.Body)
 	}
 	if !bytes.Contains(result.Body, []byte("safe=next_page")) {
@@ -723,7 +725,7 @@ func TestPolicyOverrideAppliesModeAllowlistAndOrgPatterns(t *testing.T) {
 	if len(result.Findings) != 1 || result.Findings[0].Type != "ACME_TOKEN" || result.Findings[0].Count != 1 {
 		t.Fatalf("findings = %+v", result.Findings)
 	}
-	if bytes.Contains(result.Body, []byte("KFUSE_REDACTED:ACME_TOKEN")) {
+	if bytes.Contains(result.Body, []byte(RedactionMarker)) {
 		t.Fatal("block mode must leave the body intact")
 	}
 
@@ -819,5 +821,75 @@ func TestPolicyOverrideLockedModeEscalatesFromShadow(t *testing.T) {
 	}
 	if got := s.Mode(); got != ModeBlock {
 		t.Fatalf("locked override left the scanner in %s mode, want block", got)
+	}
+}
+
+func TestRedactionMarkerIsStableAndTypeFree(t *testing.T) {
+	if RedactionMarker != "[REDACTED_BY_KFUSE]" {
+		t.Fatalf("RedactionMarker = %q", RedactionMarker)
+	}
+}
+
+func TestAdditionalSecretPrefixesAreRedacted(t *testing.T) {
+	tests := []struct {
+		name     string
+		secret   string
+		wantType string
+	}{
+		{"stripe-test", "sk_test_AbCdEf0123456789ghIJkl", TypeStripe},
+		{"stripe-restricted", "rk_live_AbCdEf0123456789ghIJkl", TypeStripe},
+		{"replicate", "re_AbCdEf0123456789ghIJklMNop", TypeReplicate},
+		{"gitlab", "glpat-AbCdEf0123456789ghIJ", TypeGitLab},
+		{"google", "AIzaSyAbCdEf0123456789ghIJklMNopQRstuv", TypeGoogle},
+		{"slack", "xoxb-1234567890-abcdefghijkl", TypeSlack},
+		{"npm", "npm_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", TypeNPM},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s, err := New(ModeRedact, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Appendf(nil, `{"tool":"output","content":%q}`, "found "+test.secret)
+			result, err := s.ScanJSON(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.Modified || bytes.Contains(result.Body, []byte(test.secret)) {
+				t.Fatalf("secret survived redaction: %s", result.Body)
+			}
+			if !bytes.Contains(result.Body, []byte(RedactionMarker)) {
+				t.Fatalf("missing redaction marker: %s", result.Body)
+			}
+			if len(result.Findings) != 1 || result.Findings[0].Type != test.wantType {
+				t.Fatalf("findings = %+v, want one %s", result.Findings, test.wantType)
+			}
+		})
+	}
+}
+
+func TestToolResultContentIsRedactedInPlace(t *testing.T) {
+	// This mirrors what the proxy forwards after Read, Grep, or Bash runs:
+	// tool_result strings are ordinary JSON string values and must be scanned.
+	s, err := New(ModeRedact, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "sk-ant-api03-AbCdEf0123456789"
+	body := fmt.Appendf(nil, `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":%q}]}]}`,
+		"grep hit .env:12: API_KEY="+secret)
+	result, err := s.ScanJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Modified || bytes.Contains(result.Body, []byte(secret)) {
+		t.Fatalf("tool_result secret survived: %s", result.Body)
+	}
+	if !bytes.Contains(result.Body, []byte("API_KEY="+RedactionMarker)) {
+		t.Fatalf("tool_result content was not redacted in place: %s", result.Body)
+	}
+	if !json.Valid(result.Body) {
+		t.Fatalf("redacted tool_result body is invalid JSON: %s", result.Body)
 	}
 }

@@ -215,7 +215,7 @@ func TestDynamicUpstreamRedactsSecrets(t *testing.T) {
 	if strings.Contains(forwarded, secret) {
 		t.Fatalf("credential was forwarded to the dynamic upstream")
 	}
-	if !strings.Contains(forwarded, "[KFUSE_REDACTED:") {
+	if !strings.Contains(forwarded, scanner.RedactionMarker) {
 		t.Fatalf("redaction marker missing: %s", forwarded)
 	}
 	if stats := f.proxy.Stats(); stats.SecretsCaught != 1 || stats.RedactedRequests != 1 {

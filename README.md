@@ -53,8 +53,15 @@ kfuse receipt --share   # compact screenshot card
   Anthropic `tool_use` or OpenAI `tool_calls` block for a policy check. Allowed
   blocks are forwarded byte-for-byte. Denied blocks become a normal assistant
   text turn with `end_turn`, so the agent stops cleanly instead of retrying.
+  `deny_paths` covers `Read`, `Edit`, `Write`, `MultiEdit`, `Grep`, `Glob`,
+  `LS`, and equivalent tools: a direct path, glob, or pattern aimed at a
+  protected file is blocked before the client can run it. Broad searches whose
+  query hunts for credentials are blocked too, and anything a permitted search
+  does return is scrubbed by the redaction pass.
 - **Secret egress.** Requests can have detected credentials redacted or blocked
-  before they leave your machine.
+  before they leave your machine. Every string value in the outbound body is
+  inspected, so secrets returned by `Read`, `Grep`, or `Bash` are replaced with
+  `[REDACTED_BY_KFUSE]` when the tool result is sent to the provider.
 
 The tool-call firewall keeps ordinary text streaming zero-latency: `text_delta`
 events bypass policy decoding and are forwarded as soon as an SSE line is
@@ -84,8 +91,11 @@ code, use an OS sandbox or disposable VM in addition to kfuse.
 
 The built-in shell parser fails closed for malformed quoting, command
 substitution, newlines, `eval`, and denied commands hidden behind
-`bash -lc`/`sh -c` wrappers. Shell tokenization and path policy are defense in
-depth for model-generated tool calls, not a complete shell parser.
+`bash -lc`/`sh -c`, PowerShell `-Command`, or `cmd /c` wrappers. Reads and
+searches of a denied path are refused whether they arrive as `cat .env`,
+`grep ... .env`, `find ... -delete`, an input/output redirect, or a
+`Read`/`Grep`/`Glob`/`LS` tool call. Shell tokenization and path policy are
+defense in depth for model-generated tool calls, not a complete shell parser.
 
 ## Configuration
 
