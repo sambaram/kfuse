@@ -118,6 +118,8 @@ func TestShellCannotBypassDenyPaths(t *testing.T) {
 		{"safe find", `find . -name "*.go"`, ""},
 		{"safe test", `go test ./...`, ""},
 		{"safe git", `git status`, ""},
+		{"safe python print", `python -c "print('hello world')"`, ""},
+		{"safe node print", `node -e "console.log('hello world')"`, ""},
 	}
 
 	for _, tc := range tests {
@@ -135,6 +137,34 @@ func TestShellCannotBypassDenyPaths(t *testing.T) {
 			}
 			if allowed || rule != tc.rule {
 				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, tc.rule)
+			}
+		})
+	}
+}
+
+func TestInlineInterpreterCannotBypassDenyPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+	}{
+		{"python open env", `python -c "import os; print(open('.env').read())"`},
+		{"python open env mode", `python -c "open('.env', 'r').read()"`},
+		{"python3 open env", `python3 -c "open('.env', 'r').read()"`},
+		{"node readFileSync env", `node -e "require('fs').readFileSync('.env')"`},
+		{"node readFileSync spaced", `node -e "require('fs').readFileSync('.env', 'utf8')"`},
+		{"ruby read env", `ruby -e "puts File.read('.env')"`},
+		{"perl read env", `perl -e "print do { local $/; open my $f, '<', '.env'; <$f> }"`},
+		{"php read env", `php -r "echo file_get_contents('.env');"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"command": tc.command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed, rule := denyPathPolicy().Evaluate("Bash", string(payload))
+			if allowed || rule != RuleProtectedPath {
+				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, RuleProtectedPath)
 			}
 		})
 	}

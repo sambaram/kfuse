@@ -611,8 +611,12 @@ func commandSegments(command string) ([]string, error) {
 
 // segmentWordsDenied rejects a token list that names a protected file. Flags
 // are inspected for an attached value so "--include=*.env" and "-f.env" do not
-// hide a denied target.
+// hide a denied target. Inline interpreter programs (python -c, node -e, and
+// the other code flags) are scanned even when the program text has spaces.
 func segmentWordsDenied(words []string, rules []string) bool {
+	if inlineInterpreterDenied(words, rules) {
+		return true
+	}
 	for _, word := range words {
 		switch word {
 		case "&&", "||", ";", "|", ">", ">>", "<", "<<", "&>", "&>>":
@@ -625,6 +629,130 @@ func segmentWordsDenied(words []string, rules []string) bool {
 			continue
 		}
 		if argTargetsDenied(word, rules) {
+			return true
+		}
+	}
+	return false
+}
+
+// inlineInterpreterDenied reports whether a python -c, python3 -c, node -e,
+// ruby -e, perl -e, or php -r program embeds a denied path. The program text
+// is still checked when it contains whitespace, which is the case argTargetsDenied
+// skips so commit messages and echo payloads stay usable.
+func inlineInterpreterDenied(words []string, rules []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	letter, ok := inlineCodeLetter(commandBase(words[0]))
+	if !ok {
+		return false
+	}
+	for i := 1; i < len(words); i++ {
+		word := words[i]
+		if word == "--" {
+			return false
+		}
+		code, next, matched := takeInlineCode(word, letter)
+		if !matched {
+			continue
+		}
+		if next {
+			if i+1 >= len(words) {
+				return false
+			}
+			code = words[i+1]
+			i++
+		}
+		if embeddedPathsDenied(code, rules) {
+			return true
+		}
+	}
+	return false
+}
+
+// inlineCodeLetter is the short flag that carries a program for interpreters
+// whose code routinely contains spaces. python3.12 and python.exe match too.
+func inlineCodeLetter(base string) (byte, bool) {
+	switch base {
+	case "python", "python2", "python3":
+		return 'c', true
+	case "node", "nodejs":
+		return 'e', true
+	case "ruby", "perl":
+		return 'e', true
+	case "php":
+		return 'r', true
+	default:
+		if strings.HasPrefix(base, "python2.") || strings.HasPrefix(base, "python3.") {
+			return 'c', true
+		}
+		return 0, false
+	}
+}
+
+// takeInlineCode extracts the program attached to a short code flag. "-c" and
+// "-uc" consume the next word; "-cprint('x')" keeps the tail of the cluster.
+func takeInlineCode(word string, letter byte) (code string, next bool, ok bool) {
+	if strings.HasPrefix(word, "--") || len(word) < 2 || word[0] != '-' {
+		return "", false, false
+	}
+	body := word[1:]
+	index := strings.IndexByte(body, letter)
+	if index < 0 {
+		return "", false, false
+	}
+	rest := body[index+1:]
+	if rest == "" {
+		return "", true, true
+	}
+	return rest, false, true
+}
+
+// embeddedPathsDenied searches interpreter source for a denied path. Quoted
+// snippets are checked as arguments, and the whole program is scanned for a
+// delimited path token even when the source contains spaces.
+func embeddedPathsDenied(raw string, rules []string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	if argTargetsDenied(raw, rules) {
+		return true
+	}
+	if len(rules) == 0 {
+		rules = DefaultPaths()
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\'' && raw[i] != '"' {
+			continue
+		}
+		quote := raw[i]
+		end := strings.IndexByte(raw[i+1:], quote)
+		if end < 0 {
+			break
+		}
+		inner := raw[i+1 : i+1+end]
+		if argTargetsDenied(inner, rules) || embeddedPathToken(inner, rules) {
+			return true
+		}
+		i += end + 1
+	}
+	return embeddedPathToken(raw, rules)
+}
+
+// embeddedPathToken matches a deny_paths entry inside source text. Whitespace
+// does not suppress the match; word boundaries still reject "improve.env".
+func embeddedPathToken(raw string, rules []string) bool {
+	cleaned := strings.ToLower(strings.ReplaceAll(raw, `\`, "/"))
+	for _, rule := range rules {
+		trimmed := strings.TrimSpace(rule)
+		if trimmed == "" || strings.Contains(trimmed, "*") {
+			continue
+		}
+		rulePath := normalizePath(trimmed)
+		if rulePath == "" || rulePath == "." {
+			continue
+		}
+		if containsPathToken(cleaned, rulePath) {
 			return true
 		}
 	}
@@ -668,6 +796,8 @@ func argTargetsDenied(raw string, rules []string) bool {
 	// A word containing whitespace is ordinary quoted text (a commit message,
 	// echo payload, and so on), not a file argument. Commands that really read
 	// a denied file are re-tokenized with their quotes intact and caught there.
+	// Inline interpreter programs are the exception: inlineInterpreterDenied
+	// scans that source even when it contains spaces.
 	allowEmbedded := !strings.ContainsAny(cleaned, " \t")
 	for _, rule := range rules {
 		trimmed := strings.TrimSpace(rule)

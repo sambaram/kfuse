@@ -1,7 +1,8 @@
 // Package guard detects repeated failing tool calls and semantically repeated
-// outbound agent requests. Identical model/tool/argument/error fingerprints or
-// identical generic user/tool-result payloads inside the window trip a hard
-// stop before more upstream spend is incurred.
+// outbound agent requests. Identical model/tool/argument/error fingerprints,
+// repeated tool-plus-error signatures with varied arguments, or identical
+// generic user/tool-result payloads inside the window trip a hard stop before
+// more upstream spend is incurred.
 package guard
 
 import (
@@ -136,6 +137,11 @@ type Token struct {
 	hasKey        bool
 	counted       bool
 	toolTransient bool
+	// errorSig identifies a smart-mode (tool name + error signature) streak
+	// that ignores argument variation. Rollback and transient completion
+	// clear it so a rejected or retryable call does not count.
+	errorSig    [32]byte
+	hasErrorSig bool
 }
 
 // Decision is the result of inspecting one outbound request. Token must be
@@ -162,6 +168,7 @@ type Detector struct {
 	counts         map[[32]byte]int
 	fileCounts     map[[32]byte]int
 	failures       map[[32]byte]failureState
+	errorSigs      map[[32]byte]failureState
 	transient      map[[32]byte]transientState
 	completed      map[uint64]struct{}
 	completedOrder []uint64
@@ -221,6 +228,7 @@ func New(cfg Config) *Detector {
 		counts:         make(map[[32]byte]int),
 		fileCounts:     make(map[[32]byte]int),
 		failures:       make(map[[32]byte]failureState),
+		errorSigs:      make(map[[32]byte]failureState),
 		transient:      make(map[[32]byte]transientState),
 		completed:      make(map[uint64]struct{}),
 		completedOrder: make([]uint64, 0, maxObservations),
@@ -309,6 +317,9 @@ func (d *Detector) ObserveRequest(body []byte) Decision {
 		delete(d.failures, fp.key)
 		delete(d.transient, fp.key)
 	}
+	if fp.succeeded && fp.hasErrorSigKey {
+		delete(d.errorSigs, fp.errorSigKey)
+	}
 
 	d.counts[sum]++
 	index := (d.head + d.size) % len(d.events)
@@ -354,16 +365,44 @@ func (d *Detector) ObserveRequest(body []byte) Decision {
 		consecutiveTripped = consecutive >= 2
 	}
 
-	tripped := primaryTripped || fileTripped || consecutiveTripped
+	// Varied arguments that fail with the same normalized error share a
+	// tool-name signature. File edits stay on the per-path counter so distinct
+	// files are still progress. Same-argument retries already trip at two via
+	// the consecutive counter above; this one uses the configured threshold.
+	errorSigCount := 0
+	errorSigTripped := false
+	if d.mode == ModeSmart && fp.trippable && fp.hasErrorSigKey {
+		state, ok := d.errorSigs[fp.errorSigKey]
+		if !ok || state.errorHash != fp.errorHash || now.Sub(state.at) > d.window {
+			state = failureState{errorHash: fp.errorHash, count: 1}
+		} else {
+			state.count++
+		}
+		state.at = now
+		if len(d.errorSigs) >= maxFailureStates {
+			d.errorSigs = make(map[[32]byte]failureState)
+		}
+		d.errorSigs[fp.errorSigKey] = state
+		errorSigCount = state.count
+		errorSigTripped = errorSigCount >= d.threshold
+		token.hasErrorSig = true
+		token.errorSig = fp.errorSigKey
+	}
+
+	tripped := primaryTripped || fileTripped || consecutiveTripped || errorSigTripped
 	first := (primaryTripped && count == d.threshold) ||
 		(fileTripped && fileCount == FileEditTripCount) ||
-		(consecutiveTripped && consecutive == 2)
+		(consecutiveTripped && consecutive == 2) ||
+		(errorSigTripped && errorSigCount == d.threshold && consecutive < 2)
 	reported := count
 	if fileCount > reported {
 		reported = fileCount
 	}
 	if consecutive > reported {
 		reported = consecutive
+	}
+	if errorSigCount > reported {
+		reported = errorSigCount
 	}
 	return Decision{
 		Signal:  Signal{Model: fp.model, Tool: fp.tool, Count: reported, First: first},
@@ -396,6 +435,9 @@ func (d *Detector) Complete(token Token, transient bool) {
 	}
 	if transient {
 		delete(d.failures, token.key)
+		if token.hasErrorSig {
+			delete(d.errorSigs, token.errorSig)
+		}
 		d.bumpTransientLocked(token.key, d.now())
 		return
 	}
@@ -427,6 +469,9 @@ func (d *Detector) Rollback(token Token) {
 		// A locally rejected request must not contribute to a consecutive
 		// deterministic-failure streak.
 		delete(d.failures, token.key)
+	}
+	if token.hasErrorSig {
+		delete(d.errorSigs, token.errorSig)
 	}
 }
 
@@ -610,6 +655,10 @@ type loopFingerprint struct {
 	hasKey bool
 	// errorHash is the normalized error hash used only in smart mode.
 	errorHash [32]byte
+	// errorSigKey groups varied arguments that fail with the same tool and
+	// normalized error. File-edit tools leave it unset.
+	errorSigKey    [32]byte
+	hasErrorSigKey bool
 }
 
 // fingerprintForLoop extracts a content-free loop key. A completed tool call is
@@ -707,6 +756,13 @@ func applyFingerprint(fp *loopFingerprint, outcome toolOutcome, mode Mode) {
 	case mode == ModeSmart:
 		fp.key = sha256.Sum256([]byte("args\x00" + outcome.name + "\x00" + exact))
 		fp.hasKey = true
+	}
+	// Search and read tools keep an exact argument hash above, and also a
+	// tool-plus-error signature so the same failure with a different path
+	// still counts. File edits stay per-path: distinct files are progress.
+	if mode == ModeSmart && !isFileEditTool(outcome.name) {
+		fp.errorSigKey = toolErrorSigKey(outcome.name)
+		fp.hasErrorSigKey = true
 	}
 	if mode != ModeSmart {
 		return
@@ -863,6 +919,15 @@ func extractFilePath(arguments string) string {
 		return ""
 	}
 	return trimmed
+}
+
+// toolErrorSigKey identifies a tool for the varied-argument error streak.
+// The normalized error hash is stored beside it, not inside the key, so a
+// changed error resets the count.
+func toolErrorSigKey(name string) [32]byte {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	normalized = strings.ReplaceAll(normalized, "-", "_")
+	return sha256.Sum256([]byte("errsig\x00" + normalized))
 }
 
 // isFileEditTool recognizes file mutation tools. The primary hash stays exact;

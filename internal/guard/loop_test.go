@@ -637,6 +637,33 @@ func TestExactModeDoesNotTrackRepeatedFileEdits(t *testing.T) {
 	}
 }
 
+func TestSmartModeErrorSignatureTripsVariedArguments(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	const signature = "Error: no such file or directory"
+	paths := []string{"missing/a", "missing/b", "missing/c"}
+	for i, path := range paths {
+		args := fmt.Sprintf(`{"path":%q,"pattern":"TODO"}`, path)
+		body := openAIToolBody("gpt-5.4", fmt.Sprintf("call_%d", i), "Grep", args, signature)
+		signal, tripped := detector.Observe(body)
+		if i < len(paths)-1 {
+			if tripped {
+				t.Fatalf("failure %d with a varied path tripped early", i+1)
+			}
+			continue
+		}
+		if !tripped || !signal.First || signal.Count != 3 || signal.Tool != "Grep" {
+			t.Fatalf("signal = %+v tripped=%t, want first trip at count 3", signal, tripped)
+		}
+	}
+
+	// A different error signature starts a new streak.
+	other := openAIToolBody("gpt-5.4", "call_other", "Grep", `{"path":"missing/d","pattern":"TODO"}`, "Error: permission denied")
+	if _, tripped := detector.Observe(other); tripped {
+		t.Fatal("a different error signature reused the previous streak")
+	}
+}
+
 func TestSmartModeLeavesNonCommandToolsExact(t *testing.T) {
 	clock := startClock()
 	detector := New(Config{Threshold: 2, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
