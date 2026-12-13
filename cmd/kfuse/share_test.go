@@ -37,6 +37,7 @@ func seedShareState(t *testing.T) (string, time.Time) {
 }
 
 func TestPrintShareCard(t *testing.T) {
+	setTempHome(t)
 	path, now := seedShareState(t)
 	var out bytes.Buffer
 	if code := printShare(&out, config.Config{BudgetUSD: 5, Mode: "redact"}, path, now); code != 0 {

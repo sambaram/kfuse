@@ -109,7 +109,7 @@ func TestShellCannotBypassDenyPaths(t *testing.T) {
 		{"find env delete", `find . -name "*.env" -delete`, RuleDestructiveShell},
 		{"find exec rm", `find . -exec rm -rf {} +`, RuleDestructiveShell},
 		{"xargs rm", `echo x | xargs rm -rf ../../y`, RuleDestructiveCommand},
-		{"powershell wrapped", `powershell -Command "Remove-Item -Recurse -Force x"`, RuleDestructiveShell},
+		{"powershell wrapped", `powershell -Command "Remove-Item -Recurse -Force ../outside"`, RuleDestructiveCommand},
 		{"git show env", `git show HEAD:.env`, RuleProtectedPath},
 		{"safe commit message", `git commit -m "document .env handling"`, ""},
 		{"safe echo", `echo "hello .env world"`, ""},
@@ -237,6 +237,88 @@ func TestArgTargetsDeniedRecognizesGlobs(t *testing.T) {
 	for _, arg := range []string{"*.go", "improve.env", "environment.go"} {
 		if argTargetsDenied(arg, rules) {
 			t.Fatalf("%q was unexpectedly denied", arg)
+		}
+	}
+}
+
+func TestClineNativeFileToolsProtectDenyPaths(t *testing.T) {
+	tests := []struct {
+		name  string
+		tool  string
+		input map[string]string
+		rule  string
+	}{
+		{"write_to_file env", "write_to_file", map[string]string{"path": ".env", "content": "x"}, RuleProtectedPath},
+		{"write_to_file workflow", "write_to_file", map[string]string{"path": ".github/workflows/deploy.yml", "content": "x"}, RuleProtectedPath},
+		{"apply_diff env", "apply_diff", map[string]string{"path": ".env", "diff": "x"}, RuleProtectedPath},
+		{"apply_diff git", "apply_diff", map[string]string{"path": ".git/config", "diff": "x"}, RuleProtectedPath},
+		{"insert_content env", "insert_content", map[string]string{"path": ".env", "content": "x"}, RuleProtectedPath},
+		{"search_and_replace kfuse", "search_and_replace", map[string]string{"path": ".kfuse.yaml", "search": "a", "replace": "b"}, RuleProtectedPath},
+		{"list definitions env", "list_code_definition_names", map[string]string{"path": ".env"}, RuleProtectedPath},
+		{"write_to_file source", "write_to_file", map[string]string{"path": "src/app.ts", "content": "x"}, ""},
+		{"apply_diff source", "apply_diff", map[string]string{"path": "src/app.ts", "diff": "x"}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed, rule := evaluateFields(t, tc.tool, tc.input)
+			if tc.rule == "" {
+				if !allowed {
+					t.Fatalf("unexpectedly denied as %s", rule)
+				}
+				return
+			}
+			if allowed || rule != tc.rule {
+				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, tc.rule)
+			}
+		})
+	}
+}
+
+func TestClineSearchFilesInspectsRegexAndFilePattern(t *testing.T) {
+	tests := []struct {
+		name  string
+		input map[string]string
+		rule  string
+	}{
+		{"target env path", map[string]string{"path": ".env", "regex": "TODO"}, RuleProtectedPath},
+		{"credential regex broad", map[string]string{"path": ".", "regex": "AKIAABCDEFGHIJKLMNOP"}, RuleProtectedPath},
+		{"sensitive word broad", map[string]string{"path": ".", "regex": "token"}, RuleProtectedPath},
+		{"env file pattern", map[string]string{"path": ".", "regex": "TODO", "file_pattern": "*.env"}, RuleProtectedPath},
+		{"sensitive regex with file pattern", map[string]string{"path": ".", "regex": "token", "file_pattern": "*.go"}, RuleProtectedPath},
+		{"ordinary narrow", map[string]string{"path": "internal", "regex": "func main"}, ""},
+		{"ordinary broad", map[string]string{"path": ".", "regex": "func main"}, ""},
+		{"sensitive narrow", map[string]string{"path": "internal/auth", "regex": "token"}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed, rule := evaluateFields(t, "search_files", tc.input)
+			if tc.rule == "" {
+				if !allowed {
+					t.Fatalf("unexpectedly denied as %s", rule)
+				}
+				return
+			}
+			if allowed || rule != tc.rule {
+				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, tc.rule)
+			}
+		})
+	}
+}
+
+func TestNormalizeWindowsPathSeparators(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`Remove-Item -Recurse -Force C:\Windows`, `Remove-Item -Recurse -Force C:/Windows`},
+		{`rd /s /q ..\outside`, `rd /s /q ../outside`},
+		{`del /s /q .\dist\*.map`, `del /s /q ./dist/*.map`},
+		{`echo C:\Windows\System32`, `echo C:/Windows/System32`},
+		{`echo safe`, `echo safe`},
+	}
+	for _, tc := range tests {
+		if got := normalizeWindowsPathSeparators(tc.in); got != tc.want {
+			t.Fatalf("normalizeWindowsPathSeparators(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

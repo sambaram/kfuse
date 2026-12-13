@@ -53,6 +53,10 @@ const (
 
 	maxCompressedRequestBytes   = 10 << 20
 	maxDecompressedRequestBytes = 10 << 20
+	// maxIdentityRequestBytes bounds an uncompressed JSON request body. Cline
+	// can attach multi-megabyte base64 screenshots; 32 MiB is generous enough
+	// for a large multimodal turn while still preventing unbounded buffering.
+	maxIdentityRequestBytes = 32 << 20
 )
 
 type requestModelKey struct{}
@@ -63,6 +67,7 @@ var requestModelPattern = regexp.MustCompile(`"model"[ \t]*:[ \t]*"([^"\\\x00-\x
 var maxTokensPattern = regexp.MustCompile(`"(?:max_tokens|max_completion_tokens|maxOutputTokens)"[ \t]*:[ \t]*([0-9]{1,9})`)
 
 var errCompressedRequestLimit = errors.New("compressed request exceeds inspection limit")
+var errIdentityRequestLimit = errors.New("request exceeds inspection limit")
 
 // Recorder receives sanitized proxy events for persistence and audit. The CLI
 // session implements it; a nil recorder disables persistence.
@@ -256,8 +261,13 @@ func forwardAuthHeaders(dst, src http.Header) {
 
 // ensureAuthFromEnv fills a missing authentication header from the process
 // environment. A client-supplied header is never replaced, and a key is never
-// logged.
+// logged. Dynamic /upstream/{host} routes never receive an environment key:
+// the host comes from the request path, so injecting a provider credential
+// there would leak it to an arbitrary public target.
 func ensureAuthFromEnv(header http.Header, route Route) {
+	if route.Dynamic {
+		return
+	}
 	if header.Get("Authorization") != "" || header.Get("X-Api-Key") != "" {
 		return
 	}
@@ -487,14 +497,36 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	findings := queryFindings
 
 	scanBody := shouldScan(r)
+	if !scanBody && requiresInspectableJSON(route, upstreamPath) && hasRequestBody(r) {
+		writeError(w, http.StatusUnsupportedMediaType, "kfuse_unsupported_content_type",
+			"chat and completion requests must use application/json so kfuse can inspect them", nil)
+		return 0, false
+	}
 	bodyToForward := []byte(nil)
 	decompressed := false
+	var loopDecision guard.Decision
+	loopObserved := false
+	loopCommitted := false
+	// A locally rejected request must not leave a loop observation behind.
+	// ObserveRequest still runs before scanning so the fingerprint sees the
+	// original payload, but the trip is not acted on until secret and
+	// pre-flight checks have passed.
+	defer func() {
+		if loopObserved && !loopCommitted && s.loop != nil {
+			s.loop.Rollback(loopDecision.Token)
+		}
+	}()
 	if scanBody {
 		originalBody := r.Body
 		contentEncoding := strings.Join(r.Header.Values("Content-Encoding"), ",")
 		body, wasGzip, err := readInspectableRequest(originalBody, contentEncoding)
 		_ = originalBody.Close()
 		if err != nil {
+			if errors.Is(err, errIdentityRequestLimit) {
+				writeError(w, http.StatusRequestEntityTooLarge, "kfuse_request_too_large",
+					"request body exceeds the 32 MiB inspection limit", nil)
+				return 0, false
+			}
 			if errors.Is(err, errCompressedRequestLimit) || isGzipEncoding(contentEncoding) ||
 				(strings.TrimSpace(contentEncoding) != "" &&
 					!strings.EqualFold(strings.TrimSpace(contentEncoding), "identity")) {
@@ -507,38 +539,16 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		}
 		decompressed = wasGzip
 
-		// Loop detection runs before scanning and forwarding. Tool-call
-		// fingerprints contain only the model, tool name, normalized arguments,
-		// and error flag; generic traffic falls back to semantic content.
+		// Loop detection runs before scanning and forwarding. The decision is
+		// provisional: it is committed only after local checks pass, so a
+		// secret or pre-flight rejection is not counted as a retry loop.
 		if s.loop != nil {
-			decision := s.loop.ObserveRequest(body)
-			if decision.Backoff > 0 && !s.shadow && s.sleep != nil {
-				s.sleep(decision.Backoff)
+			loopDecision = s.loop.ObserveRequest(body)
+			loopObserved = true
+			if loopDecision.Backoff > 0 && !s.shadow && s.sleep != nil {
+				s.sleep(loopDecision.Backoff)
 			}
-			*r = *r.WithContext(context.WithValue(r.Context(), requestLoopKey{}, decision.Token))
-			if decision.Tripped {
-				signal := decision.Signal
-				if s.shadow {
-					s.observeShadowLoop(route.Name, signal.Model, signal.First)
-				} else {
-					s.incLoopRejected()
-					model := signal.Model
-					if model == "" {
-						model = modelFromRequestBody(body)
-					}
-					estimated := s.avoidedCost(route.PriceProvider(), model, body)
-					if signal.First {
-						s.reportLoopTrip(route.Name, model, signal.Tool, signal.Count, estimated)
-					} else {
-						// Later repeats stay blocked without another audit
-						// event, but each one still avoided a paid call.
-						s.recordPreflightReject(route.Name, model, estimated)
-					}
-					s.setBudgetHeaders(w.Header())
-					writeLoopHardStop(w, route.Provider)
-					return 0, false
-				}
-			}
+			*r = *r.WithContext(context.WithValue(r.Context(), requestLoopKey{}, loopDecision.Token))
 		}
 
 		result, err := s.scanner.ScanJSON(body)
@@ -572,6 +582,35 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 					types)
 				return 0, false
 			}
+		}
+	}
+
+	// Act on a provisional loop decision only after local secret checks have
+	// passed. A denied secret or pre-flight stop below rolls the observation
+	// back, so a retry after the user fixes the issue is not misclassified as
+	// a retry loop.
+	if loopObserved && loopDecision.Tripped {
+		signal := loopDecision.Signal
+		if s.shadow {
+			s.observeShadowLoop(route.Name, signal.Model, signal.First)
+		} else {
+			loopCommitted = true
+			s.incLoopRejected()
+			model := signal.Model
+			if model == "" {
+				model = modelFromRequestBody(bodyToForward)
+			}
+			estimated := s.avoidedCost(route.PriceProvider(), model, bodyToForward)
+			if signal.First {
+				s.reportLoopTrip(route.Name, model, signal.Tool, signal.Count, estimated)
+			} else {
+				// Later repeats stay blocked without another audit event, but
+				// each one still avoided a paid call.
+				s.recordPreflightReject(route.Name, model, estimated)
+			}
+			s.setBudgetHeaders(w.Header())
+			writeLoopHardStop(w, route.Provider)
+			return 0, false
 		}
 	}
 
@@ -635,6 +674,9 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 	if model != "" {
 		*r = *r.WithContext(context.WithValue(r.Context(), requestModelKey{}, model))
 	}
+	// The request is being forwarded; keep the loop observation so the
+	// upstream outcome can complete it.
+	loopCommitted = true
 	return reservation, true
 }
 
@@ -900,11 +942,57 @@ func shouldScan(r *http.Request) bool {
 	return isJSONContentType(r.Header.Get("Content-Type"))
 }
 
+// hasRequestBody reports whether the request carries a body that must be
+// inspected. A chunked request normally has ContentLength -1.
+func hasRequestBody(r *http.Request) bool {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	return r.ContentLength != 0
+}
+
+// requiresInspectableJSON reports whether a mapped upstream path is a known
+// chat/completion endpoint whose body must be JSON. File uploads and other
+// non-generation endpoints keep their original content handling.
+func requiresInspectableJSON(route Route, upstreamPath string) bool {
+	path := strings.ToLower(upstreamPath)
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	path = strings.TrimSuffix(path, "/")
+	if strings.Contains(path, ":generatecontent") ||
+		strings.Contains(path, ":streamgeneratecontent") ||
+		strings.Contains(path, ":counttokens") {
+		return true
+	}
+	if route.Provider == budget.ProviderAnthropic &&
+		(path == "/v1/messages" || path == "/messages" || strings.HasPrefix(path, "/v1/messages/")) {
+		return true
+	}
+	trimmed := strings.TrimPrefix(path, "/api")
+	switch trimmed {
+	case "/v1/chat/completions", "/v1/completions", "/v1/complete",
+		"/v1/responses", "/v1/embeddings", "/v1/messages", "/messages":
+		return true
+	}
+	return strings.HasPrefix(trimmed, "/v1/messages/")
+}
+
 func readInspectableRequest(body io.Reader, contentEncoding string) ([]byte, bool, error) {
+	return readInspectableRequestLimit(body, contentEncoding, maxIdentityRequestBytes)
+}
+
+func readInspectableRequestLimit(body io.Reader, contentEncoding string, identityLimit int64) ([]byte, bool, error) {
 	encoding := strings.TrimSpace(contentEncoding)
 	if encoding == "" || strings.EqualFold(encoding, "identity") {
-		decoded, err := io.ReadAll(body)
-		return decoded, false, err
+		decoded, err := io.ReadAll(io.LimitReader(body, identityLimit+1))
+		if err != nil {
+			return decoded, false, err
+		}
+		if int64(len(decoded)) > identityLimit {
+			return nil, false, errIdentityRequestLimit
+		}
+		return decoded, false, nil
 	}
 	if !isGzipEncoding(encoding) {
 		return nil, false, fmt.Errorf("unsupported content encoding %q", encoding)
@@ -1072,13 +1160,150 @@ func modelFromRequestBody(body []byte) string {
 	return string(body[match[2]:match[3]])
 }
 
+const imageInputTokenEstimate int64 = 1600
+
+// estimateInputTokens approximates text tokens at four bytes per token while
+// discounting base64 image payloads. Providers bill an image by its dimensions,
+// not by the size of its base64 envelope, so a multi-megabyte Cline screenshot
+// must not reserve millions of text tokens at pre-flight.
 func estimateInputTokens(body []byte) int64 {
 	if len(body) == 0 {
 		return 0
 	}
-	// Four bytes per token is the standard approximation used by model APIs
-	// (len(body)/4, rounded up). Tiny requests still reserve a positive input cost.
-	return int64((len(body) + 3) / 4)
+	textBytes, images := base64ImageStats(body)
+	tokens := int64((textBytes + 3) / 4)
+	if images > 0 {
+		tokens += int64(images) * imageInputTokenEstimate
+	}
+	if tokens < 1 {
+		tokens = 1
+	}
+	return tokens
+}
+
+// base64ImageStats returns the body length after image payloads are removed
+// and the number of image payloads found. It recognizes data URIs and the
+// Anthropic/Gemini base64 image blocks used by Cline screenshots.
+func base64ImageStats(body []byte) (int64, int) {
+	textBytes := int64(len(body))
+	images := 0
+	var discounted [][2]int
+
+	addRange := func(start, end int) bool {
+		if end <= start || end-start < 64 {
+			return false
+		}
+		for _, r := range discounted {
+			if start < r[1] && r[0] < end {
+				return false
+			}
+		}
+		discounted = append(discounted, [2]int{start, end})
+		textBytes -= int64(end - start)
+		return true
+	}
+
+	// data:image/...;base64,... (OpenAI image_url, Cline screenshots).
+	for offset := 0; offset < len(body); {
+		idx := bytes.Index(body[offset:], []byte("data:image/"))
+		if idx < 0 {
+			break
+		}
+		start := offset + idx
+		comma := bytes.Index(body[start:], []byte("base64,"))
+		if comma < 0 || comma > 256 {
+			offset = start + len("data:image/")
+			continue
+		}
+		payloadStart := start + comma + len("base64,")
+		payloadEnd := payloadStart
+		for payloadEnd < len(body) && isBase64Byte(body[payloadEnd]) {
+			payloadEnd++
+		}
+		if addRange(payloadStart, payloadEnd) {
+			images++
+		}
+		offset = payloadEnd
+	}
+
+	// Anthropic/Gemini image blocks: "media_type":"image/png","data":"...".
+	for offset := 0; offset < len(body); {
+		idx := bytes.Index(body[offset:], []byte(`"image/`))
+		if idx < 0 {
+			break
+		}
+		marker := offset + idx
+		if !precededByImageField(body, marker) {
+			offset = marker + len(`"image/`)
+			continue
+		}
+		dataKey := bytes.Index(body[marker:], []byte(`"data"`))
+		if dataKey < 0 || dataKey > 512 {
+			offset = marker + len(`"image/`)
+			continue
+		}
+		payloadStart := jsonStringValueStart(body, marker+dataKey)
+		if payloadStart < 0 {
+			offset = marker + len(`"image/`)
+			continue
+		}
+		payloadEnd := payloadStart
+		for payloadEnd < len(body) && body[payloadEnd] != '"' {
+			payloadEnd++
+		}
+		if addRange(payloadStart, payloadEnd) {
+			images++
+		}
+		offset = payloadEnd
+	}
+	if textBytes < 1 {
+		textBytes = 1
+	}
+	return textBytes, images
+}
+
+func precededByImageField(body []byte, marker int) bool {
+	start := marker - 64
+	if start < 0 {
+		start = 0
+	}
+	prefix := strings.ToLower(string(body[start:marker]))
+	return strings.Contains(prefix, "media_type") ||
+		strings.Contains(prefix, "mime_type") ||
+		strings.Contains(prefix, "mimetype")
+}
+
+func jsonStringValueStart(body []byte, from int) int {
+	i := from
+	for i < len(body) && body[i] != ':' {
+		i++
+	}
+	if i >= len(body) {
+		return -1
+	}
+	i++
+	for i < len(body) && isJSONWhitespaceByte(body[i]) {
+		i++
+	}
+	if i >= len(body) || body[i] != '"' {
+		return -1
+	}
+	return i + 1
+}
+
+func isJSONWhitespaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func isBase64Byte(b byte) bool {
+	switch {
+	case b >= 'A' && b <= 'Z', b >= 'a' && b <= 'z', b >= '0' && b <= '9':
+		return true
+	case b == '+', b == '/', b == '=', b == '-', b == '_':
+		return true
+	default:
+		return false
+	}
 }
 
 // estimateOutputTokens returns a declared generation limit when the payload

@@ -945,6 +945,60 @@ func TestToolOutputTextExtraction(t *testing.T) {
 	}
 }
 
+func TestDetectorRollbackRemovesObservation(t *testing.T) {
+	clock := startClock()
+	detector := newTestDetector(clock)
+	body := chatBody("claude-sonnet-5", "same failing test")
+
+	first := detector.ObserveRequest(body)
+	second := detector.ObserveRequest(body)
+	if first.Tripped || second.Tripped {
+		t.Fatal("requests tripped before the threshold")
+	}
+	detector.Rollback(second.Token)
+
+	third := detector.ObserveRequest(body)
+	if third.Tripped {
+		t.Fatal("a rolled-back observation still counted toward the threshold")
+	}
+	fourth := detector.ObserveRequest(body)
+	if !fourth.Tripped || !fourth.Signal.First || fourth.Signal.Count != 3 {
+		t.Fatalf("decision = %+v, want the third counted observation to trip", fourth)
+	}
+
+	// A Complete arriving after Rollback must not decrement twice.
+	detector.Complete(second.Token, false)
+	if fifth := detector.ObserveRequest(body); !fifth.Tripped {
+		t.Fatal("Complete after Rollback disturbed the counter")
+	}
+}
+
+func TestDetectorRollbackClearsConsecutiveFailure(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{
+		Threshold: 10,
+		Window:    DefaultWindow,
+		Mode:      ModeSmart,
+		Now:       clock.Now,
+	})
+	body := toolCallBody("claude-sonnet-5", "Bash", `{"command":"go test ./..."}`, "AssertionError: expected 1 got 2", true)
+
+	first := detector.ObserveRequest(body)
+	if first.Tripped {
+		t.Fatal("first deterministic failure tripped")
+	}
+	detector.Rollback(first.Token)
+
+	second := detector.ObserveRequest(body)
+	if second.Tripped {
+		t.Fatal("a rolled-back failure left a consecutive-failure streak")
+	}
+	third := detector.ObserveRequest(body)
+	if !third.Tripped {
+		t.Fatal("two consecutive failures after the rollback did not trip")
+	}
+}
+
 func TestSmartModeDistinguishesStructuredErrors(t *testing.T) {
 	clock := startClock()
 	detector := newTestDetector(clock)

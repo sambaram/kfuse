@@ -98,11 +98,18 @@ func (p Policy) evaluateShell(command string) ShellDecision {
 	decision := inspectCommand(command, 0, p.DenyPaths, p.workspaceRoot())
 	for _, segment := range segments {
 		collapsed := normalizeShellText(segment)
-		for _, phrase := range p.DenyShell {
-			phrase = normalizeShellText(phrase)
-			if phrase != "" && strings.Contains(collapsed, phrase) {
-				decision = stronger(decision, blockDecision(RuleDestructiveShell))
+		for _, rawPhrase := range p.DenyShell {
+			phrase := normalizeShellText(rawPhrase)
+			if phrase == "" || !strings.Contains(collapsed, phrase) {
+				continue
 			}
+			// The built-in Windows phrases are a fallback for wrapped or
+			// unparseable commands. A recognized Remove-Item/rd/rmdir/del
+			// segment has already been classified by the context-aware tier.
+			if p.usingDefaultShell && isDefaultWindowsPhrase(phrase) && isWindowsDeleteSegment(segment) {
+				continue
+			}
+			decision = stronger(decision, blockDecision(RuleDestructiveShell))
 		}
 	}
 	if decision.Tier == ShellWarn && p.BlockHighImpact {
@@ -118,6 +125,7 @@ func inspectCommand(command string, depth int, paths []string, root string) Shel
 	if depth > maxUnwrapDepth {
 		return blockDecision(RuleUnparseableShell)
 	}
+	command = normalizeWindowsPathSeparators(command)
 	argv, err := tokenize(command)
 	if err != nil {
 		return blockDecision(RuleUnparseableShell)
@@ -223,9 +231,9 @@ func trimGrouping(words []string) []string {
 	return words
 }
 
-// destructiveArgv evaluates one argv segment. rm is context-aware; the
-// Windows recursive-delete verbs keep their historical block because an agent
-// running on Windows may use a syntax kfuse cannot resolve reliably.
+// destructiveArgv evaluates one argv segment. rm, Remove-Item, rd/rmdir/del,
+// and erase share one workspace-aware target classifier so a cache cleanup is
+// allowed on every platform while an escape from the workspace is blocked.
 func destructiveArgv(words []string, baseDir, root string) ShellDecision {
 	if len(words) == 0 {
 		return allowDecision()
@@ -234,13 +242,9 @@ func destructiveArgv(words []string, baseDir, root string) ShellDecision {
 	case "rm":
 		return rmDecision(words[1:], baseDir, root)
 	case "remove-item":
-		if removeItemDestructive(words[1:]) {
-			return blockDecision(RuleDestructiveShell)
-		}
-	case "rd", "rmdir", "del":
-		if cmdRecursiveSwitch(words[1:]) {
-			return blockDecision(RuleDestructiveShell)
-		}
+		return windowsDeleteDecision(words[1:], baseDir, root, true)
+	case "rd", "rmdir", "del", "erase":
+		return windowsDeleteDecision(words[1:], baseDir, root, false)
 	case "find":
 		if findDestructive(words[1:]) {
 			return blockDecision(RuleDestructiveShell)
@@ -270,7 +274,7 @@ func rmDecision(args []string, baseDir, root string) ShellDecision {
 			continue
 		}
 		sawTarget = true
-		decision = stronger(decision, rmTargetDecision(arg, baseDir, root))
+		decision = stronger(decision, deleteTargetDecision(arg, baseDir, root))
 	}
 	if !sawTarget {
 		// "rm -rf" with no operand is a no-op.
@@ -279,9 +283,108 @@ func rmDecision(args []string, baseDir, root string) ShellDecision {
 	return decision
 }
 
-// rmTargetDecision classifies one delete target. baseDir is the shell working
-// directory at that point in the chain; root is the workspace boundary.
-func rmTargetDecision(raw, baseDir, root string) ShellDecision {
+// windowsDeleteDecision applies the same workspace/safe-cache rules to
+// PowerShell and CMD recursive deletes. removeItem selects Remove-Item syntax
+// (-Recurse) instead of the CMD /s switch.
+func windowsDeleteDecision(args []string, baseDir, root string, removeItem bool) ShellDecision {
+	recursive := cmdRecursiveSwitch(args)
+	if removeItem {
+		recursive = removeItemDestructive(args)
+	}
+	if !recursive {
+		return allowDecision()
+	}
+	targets := windowsDeleteTargets(args)
+	if len(targets) == 0 {
+		// A recursive delete with no operand is a no-op.
+		return allowDecision()
+	}
+	decision := allowDecision()
+	for _, target := range targets {
+		decision = stronger(decision, deleteTargetDecision(target, baseDir, root))
+	}
+	return decision
+}
+
+// isWindowsDeleteSegment reports whether a tokenized shell segment is a
+// Remove-Item/rd/rmdir/del/erase command, including one carried by a supported
+// shell wrapper. It lets the default Windows phrases defer to the
+// context-aware tier for commands kfuse can actually parse.
+func isWindowsDeleteSegment(segment string) bool {
+	return isWindowsDeleteSegmentDepth(segment, 0)
+}
+
+func isWindowsDeleteSegmentDepth(segment string, depth int) bool {
+	if depth > maxUnwrapDepth {
+		return false
+	}
+	argv, err := tokenize(segment)
+	if err != nil {
+		return false
+	}
+	words := stripWrappers(argv)
+	if len(words) == 0 {
+		return false
+	}
+	switch commandBase(words[0]) {
+	case "remove-item", "rd", "rmdir", "del", "erase":
+		return true
+	}
+	if script, ok := shellScript(words); ok {
+		return isWindowsDeleteSegmentDepth(script, depth+1)
+	}
+	return false
+}
+
+// windowsDeleteTargets extracts operands from Remove-Item, rd, rmdir, del, and
+// erase. Flags are skipped; an attached -Path:value or -Path=value is kept.
+func windowsDeleteTargets(args []string) []string {
+	var targets []string
+	for _, raw := range args {
+		arg := strings.TrimSpace(strings.Trim(raw, `"'`))
+		if arg == "" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			if idx := strings.IndexAny(arg, ":="); idx >= 0 && idx+1 < len(arg) {
+				candidate := strings.TrimSpace(strings.Trim(arg[idx+1:], `"'`))
+				if candidate != "" {
+					targets = append(targets, candidate)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "/") && isCmdDeleteSwitch(arg) {
+			continue
+		}
+		targets = append(targets, arg)
+	}
+	return targets
+}
+
+// isCmdDeleteSwitch recognizes CMD's /s /q /d /a /f /p switches, including an
+// attribute spec such as /a:-r, without treating a POSIX absolute path such as
+// /tmp/file as a switch.
+func isCmdDeleteSwitch(arg string) bool {
+	body := strings.TrimPrefix(strings.ToLower(arg), "/")
+	if body == "" {
+		return true
+	}
+	if strings.ContainsAny(body, `/\`) {
+		return false
+	}
+	if len(body) == 1 {
+		return strings.ContainsRune("sqdafpcrh", rune(body[0]))
+	}
+	if idx := strings.IndexByte(body, ':'); idx == 1 {
+		return strings.ContainsRune("sad", rune(body[0]))
+	}
+	return false
+}
+
+// deleteTargetDecision classifies one delete target. baseDir is the shell
+// working directory at that point in the chain; root is the workspace boundary.
+func deleteTargetDecision(raw, baseDir, root string) ShellDecision {
 	if baseDir == "" {
 		return blockDecision(RuleDestructiveCommand)
 	}
@@ -695,6 +798,37 @@ func systemDestruction(words []string) bool {
 }
 
 var forkBombPattern = regexp.MustCompile(`[A-Za-z0-9_:.$-]+\s*\(\s*\)\s*\{[^}]*\|[^}]*&[^}]*\}`)
+
+var (
+	windowsDrivePathPattern    = regexp.MustCompile(`[A-Za-z]:\\[^ \t"'|&;<>]*`)
+	windowsRelativePathPattern = regexp.MustCompile(
+		`(^|[ \t"'(])(\.{1,2}\\[^ \t"'|&;<>]*)`,
+	)
+	windowsUNCPathPattern = regexp.MustCompile(
+		`(^|[ \t"'(])(\\\\[^ \t"'|&;<>]*)`,
+	)
+)
+
+// normalizeWindowsPathSeparators converts separators inside drive-letter,
+// relative (.\ / ..\), and UNC paths to forward slashes before tokenization.
+// The tokenizer treats a backslash as a POSIX escape, which would otherwise
+// turn C:\Windows into C:Windows and defeat the workspace check.
+func normalizeWindowsPathSeparators(command string) string {
+	command = windowsDrivePathPattern.ReplaceAllStringFunc(command, func(match string) string {
+		return strings.ReplaceAll(match, `\`, `/`)
+	})
+	for _, pattern := range []*regexp.Regexp{windowsRelativePathPattern, windowsUNCPathPattern} {
+		command = pattern.ReplaceAllStringFunc(command, func(match string) string {
+			prefix := ""
+			if len(match) > 0 && !strings.HasPrefix(match, ".") && !strings.HasPrefix(match, `\`) {
+				prefix = match[:1]
+				match = match[1:]
+			}
+			return prefix + strings.ReplaceAll(match, `\`, `/`)
+		})
+	}
+	return command
+}
 
 // highImpactArgv matches reversible but repository or infrastructure level
 // commands that should be gated by policy rather than silently allowed.

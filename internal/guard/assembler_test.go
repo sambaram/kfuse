@@ -396,35 +396,99 @@ func TestChainedShellDeniesEverySegment(t *testing.T) {
 }
 
 func TestPowerShellRecursiveDeleteIsDenied(t *testing.T) {
-	p := enforcePolicy()
-	denied := []string{
-		`Remove-Item -Recurse -Force '.\junk_folder'`,
-		`REMOVE-ITEM -RECURSE -FORCE '.\junk_folder'`,
-		`rd /s /q junk_folder`,
-		`rmdir /S junk_folder`,
+	root := t.TempDir()
+	p := Policy{Enabled: true, WorkspaceRoot: root}
+	blocked := []string{
+		`Remove-Item -Recurse -Force '../outside'`,
+		`rd /s /q ../outside`,
+		`rmdir /S ../outside`,
+		`del /s /q ../outside/*.log`,
 		`del /s /q *.log`,
 	}
-	for _, command := range denied {
-		t.Run(command, func(t *testing.T) {
+	for _, command := range blocked {
+		t.Run("blocked/"+command, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed, rule := p.Evaluate("PowerShell", string(payload))
+			if allowed || rule != RuleDestructiveCommand {
+				t.Fatalf("allowed=%t rule=%s", allowed, rule)
+			}
+		})
+	}
+
+	// A form kfuse cannot parse still falls back to the default phrase. This
+	// keeps `iex "Remove-Item -Recurse ..."` blocked without blanket-blocking
+	// the parseable Remove-Item form.
+	for _, command := range []string{
+		`iex "Remove-Item -Recurse -Force ../outside"`,
+	} {
+		t.Run("fallback/"+command, func(t *testing.T) {
 			payload, err := json.Marshal(map[string]string{"command": command})
 			if err != nil {
 				t.Fatal(err)
 			}
 			allowed, rule := p.Evaluate("PowerShell", string(payload))
 			if allowed || rule != RuleDestructiveShell {
-				t.Fatalf("allowed=%t rule=%s", allowed, rule)
+				t.Fatalf("allowed=%t rule=%s, want %s", allowed, rule, RuleDestructiveShell)
+			}
+		})
+	}
+
+	warned := []string{
+		`Remove-Item -Recurse -Force './junk_folder'`,
+		`REMOVE-ITEM -RECURSE -FORCE './junk_folder'`,
+		`rd /s /q junk_folder`,
+		`rmdir /S junk_folder`,
+		`rm -Recurse ./junk_folder`,
+		`powershell -Command "Remove-Item -Recurse -Force ./junk_folder"`,
+	}
+	for _, command := range warned {
+		t.Run("warn/"+command, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed, rule := p.Evaluate("PowerShell", string(payload))
+			if !allowed || rule != "" {
+				t.Fatalf("%s denied as %s", command, rule)
+			}
+			if decision := p.EvaluateShell(command); decision.Tier != ShellWarn || decision.Rule != RuleHighImpactCommand {
+				t.Fatalf("decision = %+v, want warn/%s", decision, RuleHighImpactCommand)
 			}
 		})
 	}
 
 	for _, command := range []string{
-		`Remove-Item '.\one-file.txt'`,
-		`Remove-Item -Force '.\readonly.txt'`,
+		`Remove-Item -Recurse -Force ./node_modules`,
+		`rd /s /q dist`,
+		`rmdir /S .next`,
+		`del /s /q ./dist/*.map`,
+		`del /s /a:-r /q ./dist/*.map`,
+		`erase /s /q build/*`,
+		`powershell -Command "Remove-Item -Recurse -Force ./node_modules"`,
+	} {
+		t.Run("cache/"+command, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed, rule := p.Evaluate("PowerShell", string(payload))
+			if !allowed || rule != "" {
+				t.Fatalf("%s denied as %s", command, rule)
+			}
+			if decision := p.EvaluateShell(command); decision.Tier != ShellAllow {
+				t.Fatalf("decision = %+v, want allow", decision)
+			}
+		})
+	}
+
+	for _, command := range []string{
+		`Remove-Item './one-file.txt'`,
+		`Remove-Item -Force './readonly.txt'`,
 		`del readme.txt`,
 		`rd empty_dir`,
-		// A recursive delete of an ordinary in-workspace folder is Tier 3:
-		// flagged but allowed so normal cleanups keep working.
-		`rm -Recurse .\junk_folder`,
 	} {
 		payload, err := json.Marshal(map[string]string{"command": command})
 		if err != nil {
@@ -468,6 +532,55 @@ func TestGlobDenyPaths(t *testing.T) {
 // TestAssemblerBlocksIndirectDenyPathBypasses drives the full pre-execution
 // path: a denied tool block is never released to the client, even when the
 // bypass uses Read, Grep, Glob, LS, or a shell read command.
+func TestOpenAITextWithUnrelatedToolCallsFieldIsNotHeld(t *testing.T) {
+	stream := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}],\"meta\":{\"tool_calls\":[]}}\n\n"
+	a := NewAssembler(budget.ProviderOpenAI, enforcePolicy(), false, nil)
+	if got := a.Push([]byte(stream)); string(got) != stream {
+		t.Fatalf("prose with an unrelated tool_calls field was held:\n got %q\nwant %q", got, stream)
+	}
+	if got := a.Finish(); len(got) != 0 {
+		t.Fatalf("finish emitted held prose: %q", got)
+	}
+}
+
+func TestShadowOversizedToolBufferPassesThroughBounded(t *testing.T) {
+	start := "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write_to_file\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n"
+	arguments := strings.Repeat("x", 60000)
+	var stream strings.Builder
+	stream.WriteString(start)
+	for i := 0; i < 6; i++ {
+		stream.WriteString("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"" + arguments + "\"}}]},\"finish_reason\":null}]}\n\n")
+	}
+	stream.WriteString("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+	stream.WriteString("data: [DONE]\n\n")
+	want := stream.String()
+
+	var verdicts []Verdict
+	a := NewAssembler(budget.ProviderOpenAI, enforcePolicy(), true, func(v Verdict) {
+		verdicts = append(verdicts, v)
+	})
+	var out []byte
+	remaining := []byte(want)
+	for len(remaining) > 0 {
+		n := 4096
+		if n > len(remaining) {
+			n = len(remaining)
+		}
+		out = append(out, a.Push(remaining[:n])...)
+		remaining = remaining[n:]
+	}
+	out = append(out, a.Finish()...)
+	if string(out) != want {
+		t.Fatalf("shadow stream was mutated: got %d bytes, want %d", len(out), len(want))
+	}
+	if len(verdicts) != 1 || verdicts[0].RuleID != RuleInputTooLarge || !verdicts[0].Shadow {
+		t.Fatalf("verdicts = %+v", verdicts)
+	}
+	if a.holding || len(a.hold) > maxToolInputBytes {
+		t.Fatalf("oversized shadow hold retained %d bytes (holding=%t)", len(a.hold), a.holding)
+	}
+}
+
 func TestAssemblerBlocksIndirectDenyPathBypasses(t *testing.T) {
 	policy := Policy{Enabled: true, DenyPaths: []string{".env", ".kfuse.yaml"}}
 	cases := []struct {

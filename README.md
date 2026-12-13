@@ -130,7 +130,10 @@ deny_paths:
   - secrets/
 ```
 
-An empty `deny_shell` uses the built-in destructive shell verbs. An empty
+An empty `deny_shell` uses the built-in context-aware destructive checks,
+including recursive `rm`, PowerShell `Remove-Item -Recurse`, and CMD
+`rd`/`rmdir`/`del /s`; known build/cache directories are allowed while targets
+outside the workspace are blocked. An empty
 `deny_paths` protects `.github/workflows/`, `.git/`, and `.kfuse.yaml`.
 
 `webhook_url` posts a background alert (5s timeout) for `destructive_shell`,

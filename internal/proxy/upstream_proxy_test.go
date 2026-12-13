@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,6 +76,61 @@ func TestDynamicUpstreamForwardsPathQueryAndAuth(t *testing.T) {
 	// gpt-4o-mini input is $0.15 per 1M tokens.
 	if spend := f.tracker.SpentUSD(); math.Abs(spend-0.15) > 1e-9 {
 		t.Fatalf("spend = %v, want 0.15", spend)
+	}
+}
+
+func TestDynamicUpstreamNeverReceivesEnvironmentAPIKey(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "env-openai-key")
+	var mu sync.Mutex
+	var auths []string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+	host := upstreamHost(t, f)
+	payload := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`
+
+	req, err := http.NewRequest(http.MethodPost,
+		f.front.URL+"/upstream/"+host+"/v1/chat/completions", strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dynamic status = %d", resp.StatusCode)
+	}
+
+	resp, err = f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("built-in status = %d", resp.StatusCode)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), auths...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("upstream authorizations = %v", got)
+	}
+	if got[0] != "" {
+		t.Fatalf("dynamic upstream received environment credential %q", got[0])
+	}
+	if got[1] != "Bearer env-openai-key" {
+		t.Fatalf("built-in upstream authorization = %q", got[1])
 	}
 }
 

@@ -91,8 +91,10 @@ overridden by an explicit `--budget`-style flag only where a flag exists.
 The proxy never replaces an authentication header the client sent. When none is
 present, `/anthropic` falls back to `ANTHROPIC_AUTH_TOKEN` or
 `ANTHROPIC_API_KEY`, the built-in `/deepseek` route falls back to
-`DEEPSEEK_API_KEY`, and every other OpenAI-compatible route falls back to
-`OPENAI_API_KEY`.
+`DEEPSEEK_API_KEY`, and built-in or configured OpenAI-compatible routes fall
+back to `OPENAI_API_KEY`. Dynamic `/upstream/{host}` routes never receive an
+environment key: their host comes from the request path, so the client must
+send its own `Authorization`/`X-Api-Key` header (or use a configured alias).
 
 ## Commands and flags
 
@@ -255,16 +257,18 @@ chain is applied when resolving later relative targets.
 
 Destructive shell checks are context-aware and use three tiers:
 
-1. **Hard block (`destructive_command`).** A recursive or forced `rm` whose
-   target resolves outside the current workspace (including `/`, `~`, `..`,
-   globs rooted at the workspace, and an unresolvable variable), a network fetch
+1. **Hard block (`destructive_command`).** A recursive or forced `rm`, or a
+   recursive `Remove-Item -Recurse`, `rd`/`rmdir /s`, or `del /s`, whose target
+   resolves outside the current workspace (including `/`, `~`, `..`, globs
+   rooted at the workspace, and an unresolvable variable), a network fetch
    piped into a shell or interpreter (`curl ... | sh`, `wget ... | bash`),
    `mkfs`, `dd` writing to a block device, and fork bombs.
-2. **Safe allow.** `rm -rf` on conventional build and cache directories inside
-   the workspace: `dist`, `build`, `out`, `target`, `node_modules`, `.next`,
-   `.nuxt`, `tmp`, `temp`, `__pycache__`, `coverage`, `.pytest_cache`, and
-   similar. Normal non-recursive `rm` and `go clean`, `npm run build`, and
-   `git status` stay untouched.
+2. **Safe allow.** `rm -rf`, `Remove-Item -Recurse`, `rd`/`rmdir /s`, and
+   `del /s` on conventional build and cache directories inside the workspace:
+   `dist`, `build`, `out`, `target`, `node_modules`, `.next`, `.nuxt`, `tmp`,
+   `temp`, `__pycache__`, `coverage`, `.pytest_cache`, and similar. Normal
+   non-recursive `rm` and `go clean`, `npm run build`, and `git status` stay
+   untouched.
 3. **Warn (`high_impact_command`).** `git push --force`/`-f`, `git reset
    --hard`, `DROP TABLE`/`TRUNCATE TABLE` passed to a database client, and
    `docker system prune`. These are allowed by default so normal builds keep

@@ -38,6 +38,10 @@ type Policy struct {
 	// --hard, DROP TABLE, docker system prune) into denials. False allows
 	// them after flagging, so normal builds are never gated.
 	BlockHighImpact bool
+	// usingDefaultShell marks a policy whose DenyShell list was filled from
+	// DefaultShell, so recognized Windows delete segments can use the
+	// context-aware path instead of the phrase fallback.
+	usingDefaultShell bool
 }
 
 // DefaultPaths are the protected prefixes used when deny_paths is omitted.
@@ -45,11 +49,11 @@ func DefaultPaths() []string {
 	return []string{".github/workflows/", ".git/", ".kfuse.yaml"}
 }
 
-// DefaultShell is the phrase list used when deny_shell is omitted.
-// Recursive rm and git history rewrites are evaluated by context instead of
-// a phrase, so they are intentionally absent here: "rm -rf ./dist" and
-// "git push --force" must not be blanket-blocked. The Windows verbs remain
-// because an agent may express them in a syntax the tokenizer cannot resolve.
+// DefaultShell is the phrase list used when deny_shell is omitted. Recursive
+// rm is context-aware separately; recognized Remove-Item/rd/rmdir/del/erase
+// segments also use the context-aware path and skip these phrases. The phrases
+// remain a fallback for wrapped or unparseable forms such as
+// `iex "Remove-Item -Recurse ..."`.
 func DefaultShell() []string {
 	return []string{
 		"remove-item -recurse", "remove-item -r",
@@ -64,6 +68,9 @@ func (p Policy) Resolved() Policy {
 	}
 	if len(p.DenyShell) == 0 {
 		p.DenyShell = DefaultShell()
+		p.usingDefaultShell = true
+	} else {
+		p.usingDefaultShell = false
 	}
 	if len(p.DenyPaths) == 0 {
 		p.DenyPaths = DefaultPaths()
@@ -82,8 +89,11 @@ type toolFields struct {
 	Filename     string `json:"filename"`
 	Glob         string `json:"glob"`
 	Pattern      string `json:"pattern"`
-	Patch        string `json:"patch"`
-	Input        string `json:"input"`
+	// Regex and FilePattern are the Cline/Roo search_files argument names.
+	Regex       string `json:"regex"`
+	FilePattern string `json:"file_pattern"`
+	Patch       string `json:"patch"`
+	Input       string `json:"input"`
 }
 
 // Evaluate reports whether a finished tool input may be forwarded.
@@ -202,15 +212,25 @@ func searchAllowed(fields toolFields, parsed bool, rules []string) (bool, string
 	if allowed, rule := filePathsAllowed(fields, rules); !allowed {
 		return false, rule
 	}
+	// Cline's search_files uses "regex" and "file_pattern" rather than
+	// "pattern" and "glob"; map both shapes onto the same checks.
+	pattern := fields.Pattern
+	if pattern == "" {
+		pattern = fields.Regex
+	}
+	glob := fields.Glob
+	if glob == "" {
+		glob = fields.FilePattern
+	}
 	// An include filter or query that directly names a denied file is a
 	// targeted read, not a broad search.
-	if argTargetsDenied(fields.Glob, rules) || argTargetsDenied(fields.Pattern, rules) {
+	if argTargetsDenied(glob, rules) || argTargetsDenied(pattern, rules) {
 		return false, RuleProtectedPath
 	}
-	if !broadSearchScope(fields.Path) && !searchIsFilesystemWalk(fields) {
+	if !broadSearchScope(fields.Path) && !searchIsFilesystemWalk(pattern, glob) {
 		return true, ""
 	}
-	if sensitiveSearchPattern.MatchString(fields.Pattern) || sensitiveSearchPattern.MatchString(fields.Glob) {
+	if sensitiveSearchPattern.MatchString(pattern) || sensitiveSearchPattern.MatchString(glob) {
 		return false, RuleProtectedPath
 	}
 	return true, ""
@@ -218,9 +238,9 @@ func searchAllowed(fields toolFields, parsed bool, rules []string) (bool, string
 
 // searchIsFilesystemWalk reports whether a search tool enumerates files by a
 // path or glob only (Glob, LS) instead of taking a content pattern first.
-func searchIsFilesystemWalk(fields toolFields) bool {
-	pattern := strings.TrimSpace(fields.Pattern)
-	return (pattern == "" || strings.ContainsAny(pattern, "*?[]")) && fields.Glob == ""
+func searchIsFilesystemWalk(pattern, glob string) bool {
+	pattern = strings.TrimSpace(pattern)
+	return (pattern == "" || strings.ContainsAny(pattern, "*?[]")) && strings.TrimSpace(glob) == ""
 }
 
 // broadSearchScope reports whether a search target is the workspace root, a
@@ -277,9 +297,9 @@ func normalizeToolName(name string) string {
 
 func isFileTool(name string) bool {
 	switch name {
-	case "write", "write_file", "create_file", "edit", "edit_file", "multiedit", "multi_edit",
-		"notebookedit", "notebook_edit", "search_replace", "str_replace_editor",
-		"replace_in_file", "apply_patch":
+	case "write", "write_file", "write_to_file", "create_file", "edit", "edit_file", "multiedit", "multi_edit",
+		"notebookedit", "notebook_edit", "search_replace", "search_and_replace", "str_replace_editor",
+		"replace_in_file", "apply_patch", "apply_diff", "insert_content":
 		return true
 	default:
 		return false
@@ -292,7 +312,8 @@ func isFileTool(name string) bool {
 func isReadTool(name string) bool {
 	switch name {
 	case "read", "read_file", "readfile", "read_text_file", "read_multiple_files",
-		"view", "view_file", "open_file", "cat", "notebookread", "notebook_read":
+		"view", "view_file", "open_file", "cat", "notebookread", "notebook_read",
+		"list_code_definition_names":
 		return true
 	default:
 		return false
@@ -334,6 +355,18 @@ func patchPaths(patch string) []string {
 		}
 	}
 	return paths
+}
+
+// isDefaultWindowsPhrase reports whether phrase is one of the built-in
+// Windows recursive-delete fallbacks. These are skipped for a segment that the
+// context-aware Windows delete parser recognizes.
+func isDefaultWindowsPhrase(phrase string) bool {
+	switch phrase {
+	case "remove-item -recurse", "remove-item -r", "rd /s", "rmdir /s", "del /s":
+		return true
+	default:
+		return false
+	}
 }
 
 // normalizeShellText lowercases a command fragment and collapses whitespace

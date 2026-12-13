@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -2860,5 +2861,139 @@ func TestProxyRedactsSecretsInToolResults(t *testing.T) {
 	}
 	if stats := f.proxy.Stats(); stats.RedactedRequests != 1 || stats.SecretsCaught < int64(len(secrets)) {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestCompletionEndpointsRejectNonJSONContentType(t *testing.T) {
+	var hits int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	f := newFixture(t, scanner.ModeRedact, 10, upstream)
+
+	for _, path := range []string{
+		"/anthropic/v1/messages",
+		"/openai/v1/chat/completions",
+		"/custom/litellm/v1/chat/completions",
+	} {
+		resp, err := f.client().Post(f.front.URL+path, "text/plain", strings.NewReader(`{"model":"gpt-4o-mini","messages":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload errorPayload
+		decodeErr := json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if decodeErr != nil {
+			t.Fatalf("%s: decode: %v", path, decodeErr)
+		}
+		if resp.StatusCode != http.StatusUnsupportedMediaType || payload.Error.Type != "kfuse_unsupported_content_type" {
+			t.Fatalf("%s: status=%d type=%q", path, resp.StatusCode, payload.Error.Type)
+		}
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("non-JSON completion requests reached upstream %d time(s)", got)
+	}
+
+	resp, err := f.client().Post(f.front.URL+"/openai/v1/files", "text/plain", strings.NewReader("plain upload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("non-completion endpoint status = %d, want 200", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("non-completion endpoint hits = %d, want 1", got)
+	}
+}
+
+func TestReadInspectableRequestIdentityLimit(t *testing.T) {
+	if _, _, err := readInspectableRequestLimit(strings.NewReader("12345"), "", 4); !errors.Is(err, errIdentityRequestLimit) {
+		t.Fatalf("over-limit error = %v, want %v", err, errIdentityRequestLimit)
+	}
+	body, wasGzip, err := readInspectableRequestLimit(strings.NewReader("1234"), "", 4)
+	if err != nil || wasGzip || string(body) != "1234" {
+		t.Fatalf("at-limit body = %q gzip=%t err=%v", body, wasGzip, err)
+	}
+}
+
+func TestEstimateInputTokensDiscountsBase64Images(t *testing.T) {
+	plain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`)
+	if got, want := estimateInputTokens(plain), int64((len(plain)+3)/4); got != want {
+		t.Fatalf("plain tokens = %d, want %d", got, want)
+	}
+
+	payload := strings.Repeat("A", 20000)
+	dataURI := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload + `"}}]}]}`)
+	want := int64((len(dataURI)-len(payload)+3)/4) + imageInputTokenEstimate
+	if got := estimateInputTokens(dataURI); got != want {
+		t.Fatalf("data URI tokens = %d, want %d", got, want)
+	}
+
+	anthropic := []byte(`{"model":"claude","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + payload + `"}}]}]}`)
+	want = int64((len(anthropic)-len(payload)+3)/4) + imageInputTokenEstimate
+	if got := estimateInputTokens(anthropic); got != want {
+		t.Fatalf("anthropic image tokens = %d, want %d", got, want)
+	}
+
+	two := []byte(`{"messages":[{"content":[{"image_url":{"url":"data:image/png;base64,` + payload + `"}},{"image_url":{"url":"data:image/png;base64,` + payload + `"}}]}]}`)
+	want = int64((len(two)-2*len(payload)+3)/4) + 2*imageInputTokenEstimate
+	if got := estimateInputTokens(two); got != want {
+		t.Fatalf("two image tokens = %d, want %d", got, want)
+	}
+
+	notImage := []byte(`{"data":"` + payload + `"}`)
+	if got, want := estimateInputTokens(notImage), int64((len(notImage)+3)/4); got != want {
+		t.Fatalf("non-image base64 tokens = %d, want %d", got, want)
+	}
+	if estimateInputTokens(nil) != 0 {
+		t.Fatal("nil body estimated tokens")
+	}
+}
+
+func TestSecretBlockRollsBackLoopObservation(t *testing.T) {
+	var hits int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	detector := guard.New(guard.Config{Threshold: 3, Window: time.Minute})
+	f := newConfiguredFixture(t, scanner.ModeBlock, 10, upstream, nil, detector)
+
+	secretBody := `{"model":"claude-opus-5","messages":[{"role":"user","content":"OPENAI_API_KEY=sk-proj-AbCdEf0123456789AbCdEf"},{"role":"assistant","content":"noted"},{"role":"user","content":"same failing test"}]}`
+	for attempt := 1; attempt <= 3; attempt++ {
+		resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(secretBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("secret attempt %d status = %d body = %s", attempt, resp.StatusCode, got)
+		}
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("secret requests reached upstream %d time(s)", got)
+	}
+
+	cleanBody := `{"model":"claude-opus-5","messages":[{"role":"user","content":"no secret here"},{"role":"assistant","content":"noted"},{"role":"user","content":"same failing test"}]}`
+	resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(cleanBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clean retry status = %d body = %s", resp.StatusCode, got)
+	}
+	if gotHits := atomic.LoadInt32(&hits); gotHits != 1 {
+		t.Fatalf("clean retry upstream hits = %d, want 1", gotHits)
+	}
+	if stats := f.proxy.Stats(); stats.LoopRejected != 0 {
+		t.Fatalf("secret blocks polluted the loop breaker: %+v", stats)
 	}
 }

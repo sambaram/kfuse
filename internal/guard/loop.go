@@ -389,25 +389,7 @@ func (d *Detector) Complete(token Token, transient bool) {
 	d.rememberCompletedLocked(token.id)
 
 	if transient && token.counted {
-		for i := 0; i < d.size; i++ {
-			obs := &d.events[(d.head+i)%len(d.events)]
-			if obs.id != token.id || !obs.counted {
-				continue
-			}
-			d.counts[obs.hash]--
-			if d.counts[obs.hash] <= 0 {
-				delete(d.counts, obs.hash)
-			}
-			if obs.hasSecondary {
-				d.fileCounts[obs.secondary]--
-				if d.fileCounts[obs.secondary] <= 0 {
-					delete(d.fileCounts, obs.secondary)
-				}
-			}
-			obs.counted = false
-			obs.hasSecondary = false
-			break
-		}
+		d.removeObservationLocked(token.id)
 	}
 	if !token.hasKey {
 		return
@@ -421,6 +403,54 @@ func (d *Detector) Complete(token Token, transient bool) {
 	// observed; keep it for one retry so the next request receives backoff.
 	if !token.toolTransient {
 		delete(d.transient, token.key)
+	}
+}
+
+// Rollback removes a previously observed request from the loop counters. The
+// proxy calls it when a request is rejected locally (secret block, unsupported
+// body, or pre-flight budget stop) so that a later retry after the user fixes
+// the issue is not treated as a repeated loop.
+func (d *Detector) Rollback(token Token) {
+	if d == nil || token.id == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, done := d.completed[token.id]; done {
+		return
+	}
+	d.rememberCompletedLocked(token.id)
+	if token.counted {
+		d.removeObservationLocked(token.id)
+	}
+	if token.hasKey {
+		// A locally rejected request must not contribute to a consecutive
+		// deterministic-failure streak.
+		delete(d.failures, token.key)
+	}
+}
+
+// removeObservationLocked decrements the counters for one observation and
+// marks it uncounted so ring expiry cannot decrement it twice.
+func (d *Detector) removeObservationLocked(id uint64) {
+	for i := 0; i < d.size; i++ {
+		obs := &d.events[(d.head+i)%len(d.events)]
+		if obs.id != id || !obs.counted {
+			continue
+		}
+		d.counts[obs.hash]--
+		if d.counts[obs.hash] <= 0 {
+			delete(d.counts, obs.hash)
+		}
+		if obs.hasSecondary {
+			d.fileCounts[obs.secondary]--
+			if d.fileCounts[obs.secondary] <= 0 {
+				delete(d.fileCounts, obs.secondary)
+			}
+		}
+		obs.counted = false
+		obs.hasSecondary = false
+		return
 	}
 }
 

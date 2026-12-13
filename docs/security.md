@@ -45,6 +45,11 @@ private address on purpose.
 ## Fail-closed behavior
 
 - Malformed or uninspectable compressed request bodies receive HTTP 415.
+- Chat and completion endpoints require `application/json`; a non-JSON body is
+  rejected with HTTP 415 before any secret scan, loop check, or pre-flight
+  pricing could be bypassed.
+- Uncompressed JSON request bodies over 32 MiB receive HTTP 413 instead of
+  being buffered without a bound.
 - Scanner errors receive HTTP 500 and the request is not forwarded.
 - Block mode never contacts upstream.
 - A daily budget that cannot be persisted trips the breaker instead of silently

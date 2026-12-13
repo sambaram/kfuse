@@ -38,9 +38,12 @@ type Assembler struct {
 	partial  bytes.Buffer
 	overflow bool
 	swallow  bool
-	denied   bool
-	kind     streamKind
-	tools    map[int]*openAITool
+	// passthrough streams a held block unchanged after an overflow in shadow
+	// mode. It bounds memory without mutating the shadow byte stream.
+	passthrough bool
+	denied      bool
+	kind        streamKind
+	tools       map[int]*openAITool
 }
 
 type streamKind int
@@ -87,9 +90,25 @@ func (a *Assembler) Push(chunk []byte) []byte {
 	a.lineBuf = append(a.lineBuf, chunk...)
 	if len(a.lineBuf) > maxSSELineBytes && !bytes.Contains(a.lineBuf, []byte("\n")) {
 		if !a.holding {
+			if a.shadow {
+				// Shadow mode must not inject a synthetic event. Release the
+				// buffered bytes and keep the shadow stream intact.
+				a.release(a.lineBuf)
+				a.lineBuf = nil
+				a.note(RuleInputTooLarge)
+			} else {
+				a.lineBuf = nil
+				a.emitDenial(0, RuleInputTooLarge)
+			}
+		} else if a.shadow {
+			// Bound a shadow hold without mutating the stream.
+			a.overflow = true
+			a.passthrough = true
+			a.release(a.hold)
+			a.hold = nil
+			a.release(a.lineBuf)
 			a.lineBuf = nil
-			a.emitDenial(0, RuleInputTooLarge)
-		} else if !a.shadow {
+		} else {
 			a.lineBuf = nil
 			a.overflow = true
 			a.hold = nil
@@ -139,6 +158,13 @@ func (a *Assembler) Finish() []byte {
 
 func (a *Assembler) consume(line []byte) {
 	payload := dataPayload(line)
+	if a.holding && a.passthrough {
+		a.release(line)
+		if isAnthropicStop(payload) || isOpenAIFinish(payload) {
+			a.finishHeld()
+		}
+		return
+	}
 	if a.holding && a.swallow {
 		if isAnthropicStop(payload) || isOpenAIFinish(payload) {
 			a.finishHeld()
@@ -179,14 +205,20 @@ func (a *Assembler) consume(line []byte) {
 	}
 	if len(a.hold)+len(line) > maxToolInputBytes {
 		a.overflow = true
-		if !a.shadow {
+		if a.shadow {
+			// Preserve the shadow stream while bounding the buffer.
+			a.hold = append(a.hold, line...)
+			a.release(a.hold)
 			a.hold = nil
-			a.swallow = true
-			if isAnthropicStop(payload) || isOpenAIFinish(payload) {
-				a.finishHeld()
-			}
+			a.passthrough = true
 			return
 		}
+		a.hold = nil
+		a.swallow = true
+		if isAnthropicStop(payload) || isOpenAIFinish(payload) {
+			a.finishHeld()
+		}
+		return
 	}
 	a.hold = append(a.hold, line...)
 	switch a.kind {
@@ -209,6 +241,7 @@ func (a *Assembler) beginHold(line []byte) {
 	a.partial.Reset()
 	a.overflow = false
 	a.swallow = false
+	a.passthrough = false
 	a.tools = make(map[int]*openAITool)
 	a.name = ""
 	a.index = 0
@@ -334,6 +367,7 @@ func (a *Assembler) applyHold(allowed bool, rule string, replacement []byte) {
 	a.partial.Reset()
 	a.overflow = false
 	a.swallow = false
+	a.passthrough = false
 	a.name = ""
 	a.tools = make(map[int]*openAITool)
 }
@@ -449,7 +483,24 @@ func isAnthropicStop(payload []byte) bool {
 }
 
 func isOpenAIToolLine(payload []byte) bool {
-	return bytes.Contains(payload, []byte(`"tool_calls"`))
+	if len(payload) == 0 || bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
+		return false
+	}
+	// Keep the hot text-delta path cheap; only lines that mention the field
+	// are worth decoding.
+	if !bytes.Contains(payload, []byte(`"tool_calls"`)) {
+		return false
+	}
+	var chunk openAIChunk
+	if json.Unmarshal(payload, &chunk) != nil {
+		return false
+	}
+	for _, choice := range chunk.Choices {
+		if len(choice.Delta.ToolCalls) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func isOpenAIFinish(payload []byte) bool {
