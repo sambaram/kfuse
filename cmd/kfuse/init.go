@@ -68,8 +68,8 @@ const localConfigTemplate = `# kfuse project overrides
 # loop_mode: smart
 # guardrails: true
 # deny_shell:
-#   - rm -r
-#   - git push --force
+#   - docker rm
+#   - kubectl delete
 # deny_paths:
 #   - .github/workflows/
 #   - .git/
@@ -426,11 +426,14 @@ loop_mode: smart
 # Tool-call firewall. Completed shell/file tool blocks are replaced with a
 # harmless assistant turn before they reach the agent executor.
 guardrails: true
-# Empty deny lists use rm -r, git push --force, git push -f, git reset --hard,
-# Remove-Item -Recurse/-Force, rd/rmdir/del /s, plus .github/workflows/, .git/,
-# and .kfuse.yaml.
+# Empty deny lists use context-aware shell checks plus Remove-Item -Recurse,
+# rd/rmdir/del /s, .github/workflows/, .git/, and .kfuse.yaml.
+# Recursive deletes are blocked outside the workspace and allowed in build or
+# cache directories (dist, build, node_modules, .next, tmp, __pycache__,
+# coverage). Add deny_shell phrases to block additional commands outright.
 # deny_shell:
 #   - docker rm
+#   - kubectl delete
 # deny_paths:
 #   - secrets/
 

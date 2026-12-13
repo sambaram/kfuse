@@ -30,6 +30,14 @@ type Policy struct {
 	Enabled   bool
 	DenyShell []string
 	DenyPaths []string
+	// WorkspaceRoot bounds destructive file operations. Recursive deletes are
+	// blocked unless their resolved target stays strictly inside this root.
+	// Empty uses the process working directory.
+	WorkspaceRoot string
+	// BlockHighImpact turns Tier 3 warnings (git push --force, git reset
+	// --hard, DROP TABLE, docker system prune) into denials. False allows
+	// them after flagging, so normal builds are never gated.
+	BlockHighImpact bool
 }
 
 // DefaultPaths are the protected prefixes used when deny_paths is omitted.
@@ -38,12 +46,13 @@ func DefaultPaths() []string {
 }
 
 // DefaultShell is the phrase list used when deny_shell is omitted.
-// The argv matcher covers the same verbs when the caller supplies its own list.
+// Recursive rm and git history rewrites are evaluated by context instead of
+// a phrase, so they are intentionally absent here: "rm -rf ./dist" and
+// "git push --force" must not be blanket-blocked. The Windows verbs remain
+// because an agent may express them in a syntax the tokenizer cannot resolve.
 func DefaultShell() []string {
 	return []string{
-		"rm -r", "rm -recurse",
-		"git push --force", "git push -f", "git reset --hard",
-		"remove-item -recurse", "remove-item -r", "remove-item -force",
+		"remove-item -recurse", "remove-item -r",
 		"rd /s", "rmdir /s", "del /s",
 	}
 }
@@ -129,26 +138,11 @@ func (p Policy) Evaluate(toolName, inputJSON string) (allowed bool, ruleID strin
 		if !parsed || strings.TrimSpace(command) == "" {
 			return false, RuleUnparseableShell
 		}
-		// A safe command chained in front of a destructive one is still
-		// destructive. Inspect the whole command once with quoting intact so a
-		// wrapper script is judged as one argument, then re-check each segment
-		// for deny_shell phrases.
-		segments, err := commandSegments(command)
-		if err != nil || len(segments) == 0 {
-			return false, RuleUnparseableShell
+		decision := p.evaluateShell(command)
+		if decision.Tier == ShellBlock {
+			return false, decision.Rule
 		}
-		if denied, rule := inspectCommand(command, 0, p.DenyPaths); denied {
-			return false, rule
-		}
-		for _, segment := range segments {
-			collapsed := normalizeShellText(segment)
-			for _, phrase := range p.DenyShell {
-				phrase = normalizeShellText(phrase)
-				if phrase != "" && strings.Contains(collapsed, phrase) {
-					return false, RuleDestructiveShell
-				}
-			}
-		}
+		return true, ""
 	}
 	return true, ""
 }
@@ -340,51 +334,6 @@ func patchPaths(patch string) []string {
 		}
 	}
 	return paths
-}
-
-func inspectCommand(command string, depth int, paths []string) (bool, string) {
-	if depth > maxUnwrapDepth {
-		return true, RuleUnparseableShell
-	}
-	argv, err := tokenize(command)
-	if err != nil {
-		return true, RuleUnparseableShell
-	}
-	for _, segment := range splitSegments(argv) {
-		if hasUnsafeWrapper(segment) {
-			return true, RuleUnparseableShell
-		}
-		words := stripWrappers(segment)
-		if len(words) == 0 {
-			continue
-		}
-		base := path.Base(strings.ReplaceAll(words[0], `\`, `/`))
-		if base == "eval" {
-			return true, RuleUnparseableShell
-		}
-		if script, ok := shellScript(words); ok {
-			if strings.TrimSpace(script) == "" {
-				return true, RuleUnparseableShell
-			}
-			if denied, rule := inspectCommand(script, depth+1, paths); denied {
-				return true, rule
-			}
-			continue
-		}
-		if destructiveArgv(words) {
-			return true, RuleDestructiveShell
-		}
-		if denied, rule := shellSearchDenied(words); denied {
-			return true, rule
-		}
-		if redirectDenied(words, paths) {
-			return true, RuleProtectedPath
-		}
-		if segmentWordsDenied(words, paths) {
-			return true, RuleProtectedPath
-		}
-	}
-	return false, ""
 }
 
 // normalizeShellText lowercases a command fragment and collapses whitespace
@@ -707,7 +656,7 @@ func argTargetsDenied(raw string, rules []string) bool {
 			strings.HasPrefix(base, rulePath+"[") ||
 			strings.HasSuffix(base, "*"+rulePath) ||
 			strings.HasSuffix(base, "?"+rulePath) ||
-			(strings.ContainsAny(base, "*?[") && wildcardMatches(base, rulePath)) ||
+			(strings.ContainsAny(base, "*?[") && base != "*" && base != "**" && wildcardMatches(base, rulePath)) ||
 			strings.HasPrefix(cleaned, rulePath+"/") ||
 			strings.Contains(cleaned, "/"+rulePath+"/") ||
 			(allowEmbedded && containsPathToken(cleaned, rulePath)) {
@@ -774,25 +723,6 @@ func normalizePattern(raw string) string {
 	return strings.TrimPrefix(path.Clean(raw), "/")
 }
 
-func splitSegments(argv []string) [][]string {
-	var segments [][]string
-	var cur []string
-	for _, token := range argv {
-		if token == "&&" || token == "||" || token == ";" || token == "|" {
-			if len(cur) > 0 {
-				segments = append(segments, cur)
-				cur = nil
-			}
-			continue
-		}
-		cur = append(cur, token)
-	}
-	if len(cur) > 0 {
-		segments = append(segments, cur)
-	}
-	return segments
-}
-
 func stripWrappers(argv []string) []string {
 	i := 0
 	for i < len(argv) {
@@ -830,6 +760,14 @@ func stripWrappers(argv []string) []string {
 					i += 2
 					continue
 				}
+				i++
+			}
+			continue
+		}
+		if base == "nohup" || base == "setsid" || base == "time" || base == "builtin" ||
+			base == "(" || base == "{" || base == "!" {
+			i++
+			for i < len(argv) && strings.HasPrefix(argv[i], "-") {
 				i++
 			}
 			continue
@@ -948,61 +886,12 @@ func isShortCFlag(flag string) bool {
 	return strings.ContainsRune(flag, 'c')
 }
 
-func destructiveArgv(words []string) bool {
-	if len(words) == 0 {
-		return false
-	}
-	base := strings.ToLower(path.Base(strings.ReplaceAll(words[0], `\`, `/`)))
-	base = strings.TrimSuffix(base, ".exe")
-	switch base {
-	case "rm":
-		return rmRecursive(words[1:]) || removeItemDestructive(words[1:])
-	case "remove-item":
-		return removeItemDestructive(words[1:])
-	case "rd", "rmdir", "del":
-		return cmdRecursiveSwitch(words[1:])
-	case "find":
-		return findDestructive(words[1:])
-	case "git":
-		return gitDestructive(words)
-	default:
-		return false
-	}
-}
-
-// findDestructive matches find's -delete action and an -exec/-ok action that
-// runs a destructive command.
-func findDestructive(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		flag := strings.ToLower(args[i])
-		if flag == "-delete" {
-			return true
-		}
-		switch flag {
-		case "-exec", "-execdir", "-ok", "-okdir":
-			var nested []string
-			j := i + 1
-			for ; j < len(args); j++ {
-				if args[j] == ";" || args[j] == "+" {
-					break
-				}
-				nested = append(nested, args[j])
-			}
-			if len(nested) > 0 && destructiveArgv(nested) {
-				return true
-			}
-			i = j
-		}
-	}
-	return false
-}
-
 // removeItemDestructive matches PowerShell Remove-Item (and its rm alias)
-// when the call recurses or forces deletion. Matching is case-insensitive.
+// when the call recurses. A bare -Force on one file is not destructive.
 func removeItemDestructive(args []string) bool {
 	for _, arg := range args {
 		flag := strings.ToLower(arg)
-		if flag == "-r" || strings.HasPrefix(flag, "-recurse") || strings.HasPrefix(flag, "-force") {
+		if flag == "-r" || strings.HasPrefix(flag, "-recurse") {
 			return true
 		}
 	}
@@ -1021,40 +910,6 @@ func cmdRecursiveSwitch(args []string) bool {
 		}
 		if strings.ContainsRune(body, 's') {
 			return true
-		}
-	}
-	return false
-}
-
-func rmRecursive(args []string) bool {
-	for _, arg := range args {
-		if arg == "--recursive" || arg == "-r" || arg == "-R" {
-			return true
-		}
-		if strings.HasPrefix(arg, "--") || !strings.HasPrefix(arg, "-") || arg == "-" {
-			continue
-		}
-		if strings.ContainsAny(arg, "rR") {
-			return true
-		}
-	}
-	return false
-}
-
-func gitDestructive(words []string) bool {
-	sub, rest := gitSubcommand(words)
-	switch sub {
-	case "push":
-		for _, token := range rest {
-			if token == "--force" || token == "-f" || strings.HasPrefix(token, "--force") || isShortFFlag(token) {
-				return true
-			}
-		}
-	case "reset":
-		for _, token := range rest {
-			if token == "--hard" {
-				return true
-			}
 		}
 	}
 	return false

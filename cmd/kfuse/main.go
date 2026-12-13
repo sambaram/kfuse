@@ -84,9 +84,9 @@ Optional config (~/.kfuse/config.yaml):
   on_limit: block                  # block, or ask for a $5 interactive top-up
   night_mode: false                # floor at $50, loop 2, guardrails, on_limit block
   guardrails: true                 # false lets completed tool calls through unchanged
-  deny_shell:                      # empty uses built-in destructive verbs
-    - rm -r
-    - git push --force
+  deny_shell:                      # empty uses context-aware destructive checks
+    - docker rm
+    - kubectl delete
   deny_paths:                      # empty uses workflow/.git/.kfuse.yaml defaults
     - .github/workflows/
     - .git/
@@ -110,8 +110,8 @@ directory or a parent, up to the git repository root):
   loop_threshold: 5
   guardrails: true
   deny_shell:
-    - rm -r
-    - git push --force
+    - docker rm
+    - kubectl delete
   deny_paths:
     - .github/workflows/
     - .kfuse.yaml

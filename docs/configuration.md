@@ -245,6 +245,37 @@ trip condition; `loop_threshold` still governs generic traffic and the
 
 Set either `loop_threshold` or `loop_window_sec` to `0` to disable detection.
 
+## Tool-call firewall
+
+When `guardrails: true`, kfuse inspects completed shell and file tool blocks
+before the agent can execute them. Shell commands are parsed with their quoting
+intact and split on `&&`, `||`, `;`, and `|`, so a safe command chained in front
+of a destructive one cannot bypass the check. A preceding `cd` in the same
+chain is applied when resolving later relative targets.
+
+Destructive shell checks are context-aware and use three tiers:
+
+1. **Hard block (`destructive_command`).** A recursive or forced `rm` whose
+   target resolves outside the current workspace (including `/`, `~`, `..`,
+   globs rooted at the workspace, and an unresolvable variable), a network fetch
+   piped into a shell or interpreter (`curl ... | sh`, `wget ... | bash`),
+   `mkfs`, `dd` writing to a block device, and fork bombs.
+2. **Safe allow.** `rm -rf` on conventional build and cache directories inside
+   the workspace: `dist`, `build`, `out`, `target`, `node_modules`, `.next`,
+   `.nuxt`, `tmp`, `temp`, `__pycache__`, `coverage`, `.pytest_cache`, and
+   similar. Normal non-recursive `rm` and `go clean`, `npm run build`, and
+   `git status` stay untouched.
+3. **Warn (`high_impact_command`).** `git push --force`/`-f`, `git reset
+   --hard`, `DROP TABLE`/`TRUNCATE TABLE` passed to a database client, and
+   `docker system prune`. These are allowed by default so normal builds keep
+   working. Add the phrase to `deny_shell` (for example `git push --force`) to
+   block it outright, or set `BlockHighImpact` when embedding `guard.Policy`.
+
+`deny_shell` phrases remain an explicit opt-in block and return
+`destructive_shell`. `deny_paths` wins over every tier, so `rm -rf .git` is
+reported as `protected_path`. The workspace root is the directory kfuse was
+started in; `guard.Policy.WorkspaceRoot` overrides it for embedders.
+
 ## Workspace `.env` canary
 
 At startup, kfuse scans `.env` and `.env.*` in the current working directory.

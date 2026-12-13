@@ -294,7 +294,7 @@ func TestDeepSeekRouteChargesDeepSeekPricing(t *testing.T) {
 
 // The tool_calls firewall applies to dynamic OpenAI-compatible targets too.
 func TestDynamicUpstreamToolCallFirewallBlocksDeniedCommand(t *testing.T) {
-	payload := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf ./data\\\"}\"}}]},\"finish_reason\":null}]}\n\n" +
+	payload := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf ../../data\\\"}\"}}]},\"finish_reason\":null}]}\n\n" +
 		"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
 		"data: [DONE]\n\n"
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -328,7 +328,7 @@ func TestDynamicUpstreamToolCallFirewallBlocksDeniedCommand(t *testing.T) {
 	if strings.Contains(text, "rm -rf") || strings.Contains(text, `"finish_reason":"tool_calls"`) {
 		t.Fatalf("denied tool leaked:\n%s", text)
 	}
-	if !strings.Contains(f.warnings.String(), "guardrail blocked (destructive_shell)") {
+	if !strings.Contains(f.warnings.String(), "guardrail blocked (destructive_command)") {
 		t.Fatalf("missing guardrail warning:\n%s", f.warnings.String())
 	}
 }

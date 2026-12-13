@@ -690,7 +690,7 @@ func TestGuardrailBlocksToolCallAndRecordsMetadata(t *testing.T) {
 	payload := "event: content_block_start\n" +
 		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{}}}\n\n" +
 		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"rm -rf ./data\\\"}\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"rm -rf ../../data\\\"}\"}}\n\n" +
 		"event: content_block_stop\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
 		"event: message_delta\n" +
@@ -719,7 +719,7 @@ func TestGuardrailBlocksToolCallAndRecordsMetadata(t *testing.T) {
 		t.Fatalf("guarded stream aborted: %v", err)
 	}
 	text := string(got)
-	if !strings.Contains(text, "kfuse blocked this tool call (destructive_shell)") ||
+	if !strings.Contains(text, "kfuse blocked this tool call (destructive_command)") ||
 		!strings.Contains(text, `"stop_reason":"end_turn"`) {
 		t.Fatalf("missing clean guardrail splice:\n%s", text)
 	}
@@ -727,10 +727,10 @@ func TestGuardrailBlocksToolCallAndRecordsMetadata(t *testing.T) {
 		t.Fatalf("denied tool leaked:\n%s", text)
 	}
 	guardrails := recorder.guardrailsSnapshot()
-	if len(guardrails) != 1 || guardrails[0] != "anthropic//destructive_shell" {
+	if len(guardrails) != 1 || guardrails[0] != "anthropic//destructive_command" {
 		t.Fatalf("guardrail metadata = %v", guardrails)
 	}
-	if !strings.Contains(f.warnings.String(), "guardrail blocked (destructive_shell)") {
+	if !strings.Contains(f.warnings.String(), "guardrail blocked (destructive_command)") {
 		t.Fatalf("missing guardrail warning:\n%s", f.warnings.String())
 	}
 }
