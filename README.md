@@ -38,9 +38,7 @@ kfuse -- claude
 kfuse receipt --share   # compact screenshot card
 ```
 
-<p align="center">
-  <img src="./assets/demo.gif" alt="kfuse catching spend and dangerous tool calls" width="900">
-</p>
+![kfuse catching spend and dangerous tool calls](./assets/demo.gif)
 
 ## What It Catches
 
