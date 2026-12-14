@@ -134,6 +134,25 @@ type Config struct {
 	Guardrails bool
 	DenyShell  []string
 	DenyPaths  []string
+	// AllowedDomains is the egress allowlist enforced by the built-in forward
+	// proxy injected into the child environment. Empty uses the safe default
+	// registry list.
+	AllowedDomains []string
+	// Sandbox is "auto", "off", "warn", or "enforce". Auto enforces on
+	// platforms with a kernel backend and disables itself elsewhere.
+	Sandbox string
+	// NoNet blocks every non-loopback destination for the child.
+	NoNet bool
+	// ScrubEnv removes credential-like variables from the child environment.
+	ScrubEnv bool
+	// EnvAllowlist names variables that survive scrubbing.
+	EnvAllowlist []string
+	// CustomSecrets are additional regular expressions redacted at the tool
+	// boundary in addition to harvested values.
+	CustomSecrets []string
+	// Audit runs the session in dry-run mode: violations are reported without
+	// blocking execution.
+	Audit bool
 	// WebhookURL is an optional Slack or Discord incoming webhook. Empty
 	// disables alerts. The URL is never logged.
 	WebhookURL string
@@ -179,8 +198,16 @@ func Default() Config {
 		Guardrails: true,
 		OnLimit:    OnLimitBlock,
 		NightMode:  false,
+		// Environment scrubbing is always on by default: it is cheap, local,
+		// and removes the most common credential-leak path.
+		Sandbox:  DefaultSandboxMode,
+		ScrubEnv: true,
 	}
 }
+
+// DefaultSandboxMode enforces the kernel sandbox where one exists and degrades
+// to a warning elsewhere.
+const DefaultSandboxMode = "auto"
 
 // ApplyNightMode returns cfg with the night-mode floor applied. A budget of
 // zero is left unchanged. A budget already at or above $50 is left unchanged.
@@ -318,9 +345,9 @@ func applyEnv(cfg Config, lookup func(string) (string, bool)) (Config, error) {
 		cfg.DailyBudgetUSD = value
 	}
 	if raw, ok := lookup(EnvMode); ok {
-		mode := strings.ToLower(strings.TrimSpace(raw))
-		if mode != "redact" && mode != "block" && mode != "shadow" {
-			return cfg, fmt.Errorf("%s must be redact, block, or shadow", EnvMode)
+		mode, err := normalizeMode(raw)
+		if err != nil {
+			return cfg, fmt.Errorf("%s %v", EnvMode, err)
 		}
 		cfg.Mode = mode
 	}
@@ -377,6 +404,9 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 	cfg.Allowlist = slices.Clone(base.Allowlist)
 	cfg.DenyShell = slices.Clone(base.DenyShell)
 	cfg.DenyPaths = slices.Clone(base.DenyPaths)
+	cfg.AllowedDomains = slices.Clone(base.AllowedDomains)
+	cfg.EnvAllowlist = slices.Clone(base.EnvAllowlist)
+	cfg.CustomSecrets = slices.Clone(base.CustomSecrets)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -563,15 +593,32 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 				}
 				cfg.Allowlist = append(cfg.Allowlist, item)
-			case "deny_shell", "deny_paths":
+			case "deny_shell", "deny_paths", "denied_paths":
 				if err := validateDenyEntry(item); err != nil {
 					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 				}
-				if listName == "deny_shell" {
+				switch listName {
+				case "deny_shell":
 					cfg.DenyShell = append(cfg.DenyShell, item)
-				} else {
+				default:
 					cfg.DenyPaths = append(cfg.DenyPaths, item)
 				}
+			case "allowed_domains":
+				normalized, err := normalizeDomainEntry(item)
+				if err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				cfg.AllowedDomains = append(cfg.AllowedDomains, normalized)
+			case "env_allowlist":
+				if err := validateEnvName(item); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				cfg.EnvAllowlist = append(cfg.EnvAllowlist, item)
+			case "custom_secrets":
+				if err := validateSecretPattern(item); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %s", path, lineNo, err.Error())
+				}
+				cfg.CustomSecrets = append(cfg.CustomSecrets, item)
 			default:
 				return cfg, fmt.Errorf("%s:%d: list item outside allowlist", path, lineNo)
 			}
@@ -599,9 +646,9 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 			}
 			cfg.BudgetUSD = v
 		case "mode":
-			mode := strings.ToLower(raw)
-			if mode != "redact" && mode != "block" && mode != "shadow" {
-				return cfg, fmt.Errorf("%s:%d: mode must be redact, block, or shadow", path, lineNo)
+			mode, err := normalizeMode(raw)
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: %v", path, lineNo, err)
 			}
 			cfg.Mode = mode
 		case "downgrade_at":
@@ -754,9 +801,12 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: night_mode must be true or false", path, lineNo)
 			}
 			cfg.NightMode = value
-		case "deny_shell", "deny_paths":
+		case "deny_shell", "deny_paths", "denied_paths":
 			if rawText == "" {
 				listName = strings.ToLower(key)
+				if listName == "denied_paths" {
+					listName = "deny_paths"
+				}
 				continue
 			}
 			if err := validateDenyEntry(raw); err != nil {
@@ -767,6 +817,55 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 			} else {
 				cfg.DenyPaths = append(cfg.DenyPaths, raw)
 			}
+		case "allowed_domains", "env_allowlist", "custom_secrets":
+			if rawText == "" {
+				listName = strings.ToLower(key)
+				continue
+			}
+			switch strings.ToLower(key) {
+			case "allowed_domains":
+				normalized, err := normalizeDomainEntry(raw)
+				if err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				cfg.AllowedDomains = append(cfg.AllowedDomains, normalized)
+			case "env_allowlist":
+				if err := validateEnvName(raw); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+				}
+				cfg.EnvAllowlist = append(cfg.EnvAllowlist, raw)
+			case "custom_secrets":
+				if err := validateSecretPattern(raw); err != nil {
+					return cfg, fmt.Errorf("%s:%d: %s", path, lineNo, err.Error())
+				}
+				cfg.CustomSecrets = append(cfg.CustomSecrets, raw)
+			}
+		case "sandbox":
+			sandboxMode := strings.ToLower(strings.TrimSpace(raw))
+			switch sandboxMode {
+			case "auto", "off", "warn", "enforce", "audit", "dry-run":
+			default:
+				return cfg, fmt.Errorf("%s:%d: sandbox must be auto, off, warn, or enforce", path, lineNo)
+			}
+			cfg.Sandbox = sandboxMode
+		case "no_net":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: no_net must be true or false", path, lineNo)
+			}
+			cfg.NoNet = value
+		case "scrub_env":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: scrub_env must be true or false", path, lineNo)
+			}
+			cfg.ScrubEnv = value
+		case "audit", "dry_run":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: audit must be true or false", path, lineNo)
+			}
+			cfg.Audit = value
 		case "allowlist":
 			if rawText == "" {
 				// A bare "allowlist:" opens a block list of "- entry" lines.
@@ -878,6 +977,68 @@ func validateUpstream(raw string) error {
 	}
 	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return fmt.Errorf("must be an origin URL without a path, query, fragment, or user info")
+	}
+	return nil
+}
+
+// normalizeMode maps operator-friendly aliases onto the scanner modes.
+func normalizeMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "enforce":
+		return "block", nil
+	case "audit", "dry-run":
+		return "shadow", nil
+	case "redact", "block", "shadow":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("mode must be redact, block, shadow, enforce, or audit")
+	}
+}
+
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// normalizeDomainEntry accepts "host", "host:port", or a full URL and returns a
+// lowercase host or wildcard entry.
+func normalizeDomainEntry(raw string) (string, error) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	value = strings.TrimPrefix(strings.TrimPrefix(value, "https://"), "http://")
+	value = strings.TrimSuffix(value, "/")
+	if value == "" {
+		return "", fmt.Errorf("allowed_domains entry must not be empty")
+	}
+	if len(value) > 253 {
+		return "", fmt.Errorf("allowed_domains entry is too long")
+	}
+	if strings.IndexFunc(value, func(r rune) bool {
+		return r == ' ' || r == '\t' || r < 0x20 || r == 0x7f || r == '/' || r == '@'
+	}) >= 0 {
+		return "", fmt.Errorf("allowed_domains entry must be a bare host or wildcard")
+	}
+	return value, nil
+}
+
+func validateDomainEntry(raw string) error {
+	_, err := normalizeDomainEntry(raw)
+	return err
+}
+
+func validateEnvName(raw string) error {
+	if !envNamePattern.MatchString(strings.TrimSpace(raw)) {
+		return fmt.Errorf("env_allowlist entries must be variable names")
+	}
+	return nil
+}
+
+// validateSecretPattern checks a custom_secrets expression without echoing it:
+// configuration errors are printed to stderr.
+func validateSecretPattern(raw string) error {
+	pattern := strings.TrimSpace(raw)
+	if pattern == "" {
+		return fmt.Errorf("custom_secrets entry must not be empty")
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("custom_secrets entry is not a valid regular expression")
 	}
 	return nil
 }

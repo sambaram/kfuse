@@ -15,6 +15,7 @@ import (
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cli"
 	"github.com/sambaram/kfuse/internal/config"
+	"github.com/sambaram/kfuse/internal/sandbox"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
 
@@ -153,6 +154,13 @@ Flags:
   --fallback-model M  cheaper model used after the downgrade threshold
   --receipt           force the end-of-session ASCII receipt
   --no-receipt        suppress the end-of-session ASCII receipt
+  --sandbox MODE      kernel sandbox: auto (default), off, warn, enforce
+  --no-net            block every non-loopback child destination
+  --dry-run           report violations without blocking; --audit is an alias
+  --net-allow LIST    comma-separated extra allowed domains
+  --env-allow LIST    comma-separated env vars that survive scrubbing
+  --no-env-scrub      keep credential env vars in the child (not recommended)
+  --redact-output     stream child stdout/stderr through the secret redactor
   --upstream URL      send /anthropic and /openai to this base URL
                       (otherwise kfuse inherits ANTHROPIC_BASE_URL,
                       OPENAI_BASE_URL, or ~/.claude/settings.json)
@@ -207,7 +215,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, topUsage)
 		return 2
 	}
-
+	// The Linux sandbox helper re-executes kfuse to install Landlock between
+	// fork and exec. It must be dispatched before any config or flag handling.
+	if args[0] == sandbox.DefaultHelperArg {
+		return sandbox.HelperMain(args[1:])
+	}
 	switch args[0] {
 	case "--":
 		// Zero-config shorthand: `kfuse -- <command>` is `kfuse run -- <command>`.
@@ -288,6 +300,15 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	fallbackModel := fs.String("fallback-model", cfg.FallbackModel, "fallback model after the downgrade threshold")
 	forceReceipt := fs.Bool("receipt", false, "force the end-of-session receipt")
 	noReceipt := fs.Bool("no-receipt", false, "suppress the end-of-session receipt")
+	sandboxMode := fs.String("sandbox", cfg.Sandbox, "kernel sandbox: auto, off, warn, or enforce")
+	noNet := fs.Bool("no-net", cfg.NoNet, "block every non-loopback child destination")
+	dryRun := fs.Bool("dry-run", false, "report violations without blocking")
+	auditFlag := fs.Bool("audit", false, "alias for --dry-run")
+	netAllow := fs.String("net-allow", "", "comma-separated extra allowed domains")
+	noEnvScrub := fs.Bool("no-env-scrub", false, "keep credential env vars in the child")
+	envAllow := fs.String("env-allow", "", "comma-separated env vars that survive scrubbing")
+	redactOutput := fs.Bool("redact-output", false, "stream child stdout/stderr through the secret redactor")
+
 	upstream := fs.String("upstream", "", "explicit base URL for the anthropic and openai routes")
 	offline := fs.Bool("offline", cfg.Offline, "skip the daily background pricing refresh")
 	if err := fs.Parse(args); err != nil {
@@ -330,6 +351,27 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		openAIUpstream = normalized
 		explicitUpstream = true
 	}
+	if *dryRun || *auditFlag || cfg.Audit {
+		mode = scanner.ModeShadow
+	}
+	resolvedSandbox := strings.ToLower(strings.TrimSpace(*sandboxMode))
+	if resolvedSandbox == "auto" || resolvedSandbox == "" {
+		if sandbox.Supported() {
+			resolvedSandbox = string(sandbox.ModeEnforce)
+		} else {
+			resolvedSandbox = string(sandbox.ModeOff)
+			fmt.Fprintln(stderr, "[KFUSE] kernel sandbox unavailable on this platform; environment scrubbing and the egress allowlist still apply")
+		}
+	}
+	if _, err := sandbox.ParseMode(resolvedSandbox); err != nil {
+		fmt.Fprintf(stderr, "kfuse: %v\n", err)
+		return 2
+	}
+	allowedDomains := append([]string(nil), cfg.AllowedDomains...)
+	allowedDomains = append(allowedDomains, splitList(*netAllow)...)
+	envAllowlist := append([]string(nil), cfg.EnvAllowlist...)
+	envAllowlist = append(envAllowlist, splitList(*envAllow)...)
+
 	command := fs.Args()
 	if len(command) == 0 {
 		fmt.Fprintln(stderr, "kfuse: no command supplied")
@@ -341,6 +383,14 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		BudgetUSD:           *budget,
 		DailyBudgetUSD:      *dailyBudget,
 		Mode:                mode,
+		SandboxMode:         resolvedSandbox,
+		ScrubEnv:            cfg.ScrubEnv && !*noEnvScrub,
+		EnvAllowlist:        envAllowlist,
+		AllowedDomains:      allowedDomains,
+		NoNet:               *noNet,
+		Audit:               *dryRun || *auditFlag || cfg.Audit,
+		RedactOutput:        *redactOutput,
+		CustomSecrets:       cfg.CustomSecrets,
 		Command:             command,
 		Receipt:             (cfg.Receipt || *forceReceipt) && !*noReceipt,
 		Stdin:               os.Stdin,
@@ -383,6 +433,22 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return summary.ExitCode
+}
+
+// splitList splits a comma-separated flag value, trimming whitespace and
+// dropping empty entries.
+func splitList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // budgetPricingOverrides converts config rates into the budget package's

@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +26,12 @@ import (
 	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/extensions"
+	"github.com/sambaram/kfuse/internal/netguard"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/receipt"
+	"github.com/sambaram/kfuse/internal/sandbox"
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/pkg/redactor"
 )
 
 // Options configures one kfuse session.
@@ -95,6 +99,28 @@ type Options struct {
 	Guardrails bool
 	DenyShell  []string
 	DenyPaths  []string
+	// SandboxMode is "off", "warn", or "enforce" ("" behaves as off). The CLI
+	// resolves "auto" before constructing the runner.
+	SandboxMode string
+	// SandboxWorkspace is the only writable root. Empty uses the process
+	// working directory.
+	SandboxWorkspace string
+	// ScrubEnv removes credential environment variables from the child.
+	ScrubEnv bool
+	// EnvAllowlist names variables that survive scrubbing.
+	EnvAllowlist []string
+	// AllowedDomains is the egress allowlist for the child's forward proxy.
+	// Empty uses the safe registry defaults.
+	AllowedDomains []string
+	// NoNet blocks every non-loopback destination.
+	NoNet bool
+	// Audit turns the network and sandbox guards into dry-run reporters.
+	Audit bool
+	// RedactOutput streams the child's stdout/stderr through the secret
+	// redactor so harvested credentials never reach a terminal or log file.
+	RedactOutput bool
+	// CustomSecrets are extra regular expressions for output redaction.
+	CustomSecrets []string
 	// ExplicitUpstream means --upstream was passed. Inheritance from
 	// ANTHROPIC_BASE_URL, OPENAI_BASE_URL, and Claude settings is skipped.
 	ExplicitUpstream bool
@@ -127,6 +153,7 @@ type Summary struct {
 	ShadowWouldTrip  int64
 	ShadowSavedUSD   float64
 	Requests         int64
+	EgressBlocked    int64
 	LogPath          string
 	LogErr           string
 	StatePath        string
@@ -281,15 +308,90 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 			opts.DowngradeAt*100, opts.FallbackModel)
 	}
 
-	child := exec.Command(opts.Command[0], opts.Command[1:]...)
-	child.Env = envWithOverrides(opts.Env,
+	workspace := opts.SandboxWorkspace
+	if workspace == "" {
+		workspace, _ = os.Getwd()
+	}
+	egress, egressErr := netguard.Start(netguard.Policy{
+		Allow: opts.AllowedDomains,
+		NoNet: opts.NoNet,
+		Audit: opts.Audit,
+		OnViolation: func(v netguard.Violation) {
+			alert := sandbox.Tripwire(v.Host, v.Reason, "")
+			if opts.Audit {
+				alert = sandbox.AuditNotice(v.Host, v.Reason, "")
+			}
+			fmt.Fprint(sess.ui, alert)
+			if sess.live != nil {
+				fmt.Fprintf(sess.live, "[KFUSE] egress blocked host=%s reason=%q\n", v.Host, v.Reason)
+			}
+		},
+	})
+	if egressErr != nil {
+		fmt.Fprintf(sess.ui, "[KFUSE] egress proxy unavailable: %v\n", egressErr)
+	} else {
+		defer func() { _ = egress.Close() }()
+	}
+	childEnv := envWithOverrides(opts.Env,
 		[2]string{"ANTHROPIC_BASE_URL", anthropicBase},
 		[2]string{"OPENAI_BASE_URL", openAIBase},
 	)
-	child.Stdin = opts.Stdin
-	child.Stdout = opts.Stdout
-	child.Stderr = opts.Stderr
+	if egress != nil {
+		childEnv = mergeEnv(childEnv, egress.Env())
+		if opts.NoNet {
+			fmt.Fprintf(sess.ui, "[KFUSE] network lockdown: only loopback and the kfuse proxy are reachable (%s)\n", egress.URL())
+		} else {
+			fmt.Fprintf(sess.ui, "[KFUSE] egress allowlist active via %s\n", egress.URL())
+		}
+	}
 
+	sandboxMode := opts.SandboxMode
+	if sandboxMode == "" {
+		sandboxMode = "off"
+	}
+	if opts.Audit && sandboxMode == "enforce" {
+		sandboxMode = "warn"
+	}
+	parsedMode, modeErr := sandbox.ParseMode(sandboxMode)
+	if modeErr != nil {
+		parsedMode = sandbox.ModeOff
+	}
+	allowPort := 0
+	if egress != nil {
+		allowPort = listenerPort(egress.Addr())
+	}
+	sandboxCfg := sandbox.Config{
+		Workspace:    workspace,
+		Mode:         parsedMode,
+		NoNet:        opts.NoNet,
+		AllowTCPPort: allowPort,
+		DenyPaths:    opts.DenyPaths,
+		ScrubEnv:     opts.ScrubEnv,
+		EnvAllowlist: opts.EnvAllowlist,
+	}
+	prepared := sandboxCfg.Prepare(opts.Command, childEnv)
+	defer prepared.Cleaner()
+	for _, note := range prepared.Notes {
+		fmt.Fprintln(sess.ui, note)
+	}
+
+	child := exec.Command(prepared.Argv[0], prepared.Argv[1:]...)
+	child.Env = prepared.Env
+
+	stdoutWriter, stderrWriter := opts.Stdout, opts.Stderr
+	var outputSinks []*redactor.StreamWriter
+	if opts.RedactOutput {
+		secrets := redactor.Harvest(workspace, opts.Env)
+		outputRedactor := redactor.New(redactor.Options{Secrets: secrets, Patterns: opts.CustomSecrets})
+		stdoutSink := redactor.NewStreamWriter(opts.Stdout, outputRedactor)
+		stderrSink := redactor.NewStreamWriter(opts.Stderr, outputRedactor)
+		stdoutWriter, stderrWriter = stdoutSink, stderrSink
+		outputSinks = append(outputSinks, stdoutSink, stderrSink)
+		fmt.Fprintf(sess.ui, "[KFUSE] output redaction armed with %d harvested secret(s)\n", len(secrets))
+	}
+	child.Stdin = opts.Stdin
+	child.Stdout = stdoutWriter
+	child.Stderr = stderrWriter
 	if err := ctx.Err(); err != nil {
 		_ = shutdownServer(server, listener, serveErr)
 		return Summary{}, err
@@ -314,6 +416,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	waitErr := child.Wait()
 	close(waitDone)
 	stopSignals()
+	for _, sink := range outputSinks {
+		_ = sink.Close()
+	}
 
 	exitCode := 0
 	var runErr error
@@ -351,6 +456,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		ShadowWouldTrip:  stats.ShadowWouldTrip,
 		ShadowSavedUSD:   stats.ShadowSavedUSD,
 		Requests:         stats.Requests,
+		EgressBlocked:    egressBlocked(egress),
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
 		StatePath:        sess.statePath,
@@ -401,6 +507,9 @@ func printSummary(w io.Writer, summary Summary) {
 	if summary.ShadowWouldBlock > 0 || summary.ShadowWouldTrip > 0 || summary.ShadowSavedUSD > 0 {
 		fmt.Fprintf(w, "[KFUSE] SHADOW DRY-RUN: would block %d secret leak(s), would trip %d time(s), estimated savings $%.6f\n",
 			summary.ShadowWouldBlock, summary.ShadowWouldTrip, summary.ShadowSavedUSD)
+	}
+	if summary.EgressBlocked > 0 {
+		fmt.Fprintf(w, "[KFUSE] egress violations : %d destination(s) flagged\n", summary.EgressBlocked)
 	}
 	switch {
 	case summary.LogPath != "" && summary.LogErr == "":
@@ -622,6 +731,52 @@ func envKey(key string) string {
 		return strings.ToUpper(key)
 	}
 	return key
+}
+
+// mergeEnv overlays additions on base, replacing entries with the same key so a
+// variable appears exactly once in the child environment.
+func mergeEnv(base, additions []string) []string {
+	drop := make(map[string]struct{}, len(additions))
+	for _, entry := range additions {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		drop[envKey(key)] = struct{}{}
+	}
+	out := make([]string, 0, len(base)+len(additions))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		if _, replaced := drop[envKey(key)]; replaced {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, additions...)
+}
+
+// listenerPort extracts the numeric port from a host:port address.
+func listenerPort(addr string) int {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return value
+}
+
+func egressBlocked(proxy *netguard.Proxy) int64 {
+	if proxy == nil {
+		return 0
+	}
+	return proxy.Blocked()
 }
 
 type lockedWriter struct {

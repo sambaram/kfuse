@@ -26,17 +26,18 @@ const (
 	ModeShadow Mode = "shadow"
 )
 
-// ParseMode validates a CLI/config mode.
+// ParseMode validates a CLI/config mode. "enforce" and "audit" are accepted as
+// operator-friendly aliases for block and shadow.
 func ParseMode(s string) (Mode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case string(ModeRedact):
 		return ModeRedact, nil
-	case string(ModeBlock):
+	case string(ModeBlock), "enforce":
 		return ModeBlock, nil
-	case string(ModeShadow):
+	case string(ModeShadow), "audit", "dry-run":
 		return ModeShadow, nil
 	default:
-		return "", fmt.Errorf("mode must be redact, block, or shadow")
+		return "", fmt.Errorf("mode must be redact, block, shadow, enforce, or audit")
 	}
 }
 

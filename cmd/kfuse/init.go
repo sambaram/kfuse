@@ -437,6 +437,28 @@ guardrails: true
 # deny_paths:
 #   - secrets/
 
+# Kernel sandbox. auto enforces Landlock on Linux and a Seatbelt profile on
+# macOS, and degrades to a warning where no backend exists. off disables OS
+# sandboxing; warn reports what would be blocked without blocking.
+sandbox: auto
+# Strip credential-like variables (*_KEY, *_SECRET, *_TOKEN, *_PASSWORD,
+# AWS_*, GCP_*, AZURE_*, DATABASE_URL) from the child process environment.
+scrub_env: true
+# env_allowlist:
+#   - DEPLOY_TOKEN
+# Egress allowlist enforced by the child's forward proxy. Empty uses the safe
+# registry defaults (localhost, github.com, proxy.golang.org, npm, PyPI,
+# api.anthropic.com, api.openai.com).
+# allowed_domains:
+#   - registry.example.com
+# Block every non-loopback destination for the child.
+no_net: false
+# Extra secret patterns redacted at the tool boundary (regular expressions).
+# custom_secrets:
+#   - "corp-[0-9a-f]{32}"
+# audit: true reports violations without blocking (same as --dry-run).
+audit: false
+
 # Auto-downgrade is off by default. Set downgrade_at to a ratio from 0 to 1
 # and provide fallback_model to enable it.
 downgrade_at: 0

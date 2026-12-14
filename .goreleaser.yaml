@@ -15,11 +15,9 @@ builds:
     goarch:
       - amd64
       - arm64
-    # Release darwin/amd64, darwin/arm64, linux/amd64, and Windows
-    # amd64/arm64. Windows ARM64 can run the native Go binary without emulation.
-    ignore:
-      - goos: linux
-        goarch: arm64
+    # Release linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, and the
+    # Windows binaries. No target is excluded: the Landlock and Seatbelt
+    # backends are pure Go, so every architecture builds with CGO_ENABLED=0.
     flags:
       - -trimpath
     ldflags:
