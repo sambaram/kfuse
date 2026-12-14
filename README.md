@@ -1,20 +1,106 @@
 # kfuse
 
-**Never wake up to a $200 Claude Code bill or a nuked repo.**
+**Never wake up to a $200 Claude Code bill, a nuked repo, or a leaked `.env`.**
 
-kfuse is one local Go binary that puts hard limits and a pre-execution tool
-firewall between your coding agent and its provider. It stops runaway spend,
-breaks retry loops, catches secrets, and replaces dangerous streamed tool calls
-before the agent can execute them.
+![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-2ea44f)
+[![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
+[![Go Report Card](https://goreportcard.com/badge/github.com/sambaram/kfuse)](https://goreportcard.com/report/github.com/sambaram/kfuse)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+
+kfuse is one local Go binary that sits between your coding agent and its provider: it caps spend, breaks retry loops, and rejects dangerous tool calls before they execute. Since v0.3.4 it also isolates the agent's child process with Linux Landlock, macOS Seatbelt, an outbound allowlist, and streaming secret redaction, so on Linux and macOS an agent that ignores the proxy still cannot read `.env` or reach `evil.com`.
 
 ```bash
-brew install sambaram/tap/kfuse
+brew install sambaram/tap/kfuse   # or: curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/install.sh | sh
 kfuse -- claude
 ```
 
-No account, daemon, telemetry, or config is required. The zero-config run starts
-with a **$10 session cap**. Add a project policy when you want the guardrail
-committed beside the code:
+![kfuse catching spend, dangerous tool calls, and secret leaks](assets/demo.gif)
+
+No account, daemon, telemetry, or config file is required. A zero-config run starts with a **$10 session cap**; `kfuse init` writes the policy you can commit beside your code.
+
+## Defense in depth (v0.3.4)
+
+The proxy is the smart layer. The kernel is the layer that does not negotiate.
+
+| Layer | What it stops | Where it is enforced |
+| --- | --- | --- |
+| **Hard USD caps** | Session and daily overspend, even mid-stream | Pre-flight reservation from input-token estimates, then actual provider usage; `HTTP 429` at the boundary |
+| **Retry-loop breaker** | Infinite retries and repeated failing tool calls | Fingerprints in a 60s window; a repeated failing call trips at 2, six edits to one file trip, transient `408/429/5xx` are backoff-only |
+| **Pre-execution tool firewall** | `rm -rf`, `git push --force`, writes to `deny_paths` | SSE tool blocks are held (≤256 KiB), policy-checked, and denied blocks become a plain assistant turn (`end_turn` on Anthropic, `finish_reason: stop` on OpenAI) |
+| **OS kernel sandbox** | Reading `.env`, `~/.ssh`, `~/.aws`, or writing outside the repo | Linux Landlock LSM (5.13+), macOS Seatbelt via `sandbox-exec`; writes limited to the workspace, `/tmp`, and `/dev`; system paths read-only |
+| **Env scrubbing** | Credentials inherited by child processes | `*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `AWS_*`, `GCP_*`, `AZURE_*`, `DATABASE_URL` are removed before `exec` |
+| **Network allowlist** | Exfiltration to arbitrary hosts and cloud metadata | Loopback forward proxy (`netguard`); `169.254.169.254` and unlisted domains get `403` plus a tripwire |
+| **Streaming redactor** | Secrets printed by tools or split across packets | Aho-Corasick + Shannon entropy, 128-byte rolling overlap, deterministic `[REDACTED_N]`, binary pass-through |
+
+```bash
+# Kernel sandbox + allowlist (Linux Landlock, macOS Seatbelt)
+kfuse --sandbox enforce -- claude
+
+# Kernel network lockdown: only loopback and the kfuse proxy are reachable
+kfuse --no-net -- claude
+
+# Dry run: report every violation, block nothing
+kfuse --dry-run -- claude
+```
+
+`--sandbox auto` (default) enforces where a kernel backend exists and says so plainly where one does not. `KFUSE_SANDBOX_REQUIRED=1` turns a missing backend into a hard failure instead of a warning.
+
+## Threat model
+
+kfuse is **two layers**, and they fail independently:
+
+1. **HTTP-stream pre-execution guard** (`internal/guard`, `internal/proxy`). The provider's response is inspected before your client receives a completed tool block. A denied `rm -rf`, a write to `.github/workflows/`, or a `Read` of `.env` never reaches the client's executor, including under `--dangerously-skip-permissions` or headless runs that skip confirmation. Text streaming stays zero-latency: `text_delta` events are forwarded as soon as an SSE line completes; only active tool blocks are held.
+2. **OS and network containment** (`internal/sandbox`, `internal/netguard`, `pkg/redactor`). The child process runs under Landlock or Seatbelt with a workspace-only writable root (plus `/tmp` and `/dev`), denied paths withheld, credential env vars scrubbed, and HTTP(S) pointed at a loopback allowlist proxy. A statically linked binary that ignores `HTTP_PROXY` is still confined by the kernel when `--no-net` is paired with Landlock ABI ≥ 4.
+
+Policy travels with the repo. The audit log records stable rule IDs such as `destructive_shell`, `protected_path`, and `retry_loop`; it never records the raw command, path, prompt, request body, or matched secret. Shadow and audit modes evaluate the same policy while forwarding the original stream.
+
+Limits, stated honestly:
+
+- The agent must use the proxy endpoints kfuse provides. The egress proxy is advisory for clients that ignore `HTTP_PROXY` unless `--no-net` is on.
+- Windows has no kernel backend yet: env scrubbing and the allowlist still apply, and the CLI prints that the kernel sandbox is unavailable.
+- Kernels older than 5.13 warn and continue; `KFUSE_SANDBOX_REQUIRED=1` fails closed. Landlock excludes denied paths by enumerating workspace entries; above 50,000 entries it falls back to a whole-workspace grant with a warning.
+- If your agent authenticates only via environment variables (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`), add those names to `env_allowlist`. kfuse forwards the agent's `Authorization` header but does not mint credentials.
+
+Platform details, guarantees, and caveats live in **[docs/sandboxing.md](docs/sandboxing.md)**.
+
+## What the pre-execution firewall blocks
+
+- **Destructive shell.** Context-aware `rm -r` / `rm -rf`, PowerShell `Remove-Item -Recurse`, and CMD `rd`/`rmdir`/`del /s` are blocked outside the workspace; known build and cache directories stay usable. Wrapped commands (`bash -lc`, `sh -c`, `powershell -Command`, `cmd /c`) are re-tokenized. Malformed quoting, substitutions, newlines, `eval`, and `--encodedcommand` fail closed.
+- **Protected paths.** `deny_paths` applies to `Read`, `Edit`, `Write`, `MultiEdit`, `Grep`, `Glob`, `LS`, and equivalents. A literal path, a glob such as `.e?v`, an inline `python3 -c`, or a redirect aimed at a protected file is refused before the client can run it.
+- **Credential searches.** A broad search whose query hunts for keys, `.env`, or file names like `id_rsa` is blocked outright; anything a permitted search returns is scrubbed on the way back out by the request scanner (`[REDACTED_BY_KFUSE]`).
+- **Retry loops.** Smart mode normalizes error text, ignores volatile timestamps/UUIDs/attempt counters, and tracks consecutive failures per tool. Varied arguments that fail with the same normalized error share a signature. Transient upstream failures get jittered backoff (250 ms → 2 s) instead of a hard stop.
+
+## Install
+
+| Method | Command | Notes |
+| --- | --- | --- |
+| Homebrew | `brew install sambaram/tap/kfuse` | macOS and Linux |
+| Script | one-line install (see below) | Verifies SHA-256, no sudo required |
+| Go | `go install github.com/sambaram/kfuse/cmd/kfuse@latest` | Go 1.26+ |
+| Source | `go build -trimpath -o kfuse ./cmd/kfuse` | `CGO_ENABLED=0`; linux/darwin amd64+arm64 |
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/install.sh | sh
+brew install sambaram/tap/kfuse
+go install github.com/sambaram/kfuse/cmd/kfuse@latest
+
+kfuse init
+kfuse -- claude
+kfuse --no-net -- claude
+kfuse receipt --share
+```
+
+## Quickstart
+
+```bash
+kfuse init                 # commented ~/.kfuse/config.yaml; --local for a repo file
+kfuse -- claude            # budget + loop breaker + tool firewall + egress allowlist
+kfuse --no-net -- claude   # also deny every non-loopback destination
+kfuse --dry-run -- claude  # log would-be blocks, change nothing
+kfuse receipt --share      # spend, avoided spend, blocked threats, install card
+```
+
+Commit a project policy when you want the guardrail reviewed with the code:
 
 ```yaml
 # .kfuse.yaml
@@ -29,226 +115,139 @@ deny_paths:
   - .github/workflows/
   - .git/
   - .kfuse.yaml
+allowed_domains:
+  - registry.npmjs.org
+sandbox: auto
+no_net: false
+scrub_env: true
 ```
 
-Then run normally:
-
-```bash
-kfuse -- claude
-kfuse receipt --share   # compact screenshot card
-```
-
-![kfuse catching spend and dangerous tool calls](./assets/demo.gif)
-
-## What It Catches
-
-- **Hard USD caps.** Session and daily budgets are enforced from provider usage,
-  including streamed usage events. The tracker charges first and stops on the
-  boundary rather than trusting an agent to notice a warning.
-- **Retry loops.** Repeated failing commands, tool calls, edits, and equivalent
-  payloads trip a local breaker before another paid request goes upstream.
-- **Dangerous tool calls.** In enforce mode, kfuse holds each completed
-  Anthropic `tool_use` or OpenAI `tool_calls` block for a policy check. Allowed
-  blocks are forwarded byte-for-byte. Denied blocks become a normal assistant
-  text turn with `end_turn`, so the agent stops cleanly instead of retrying.
-  `deny_paths` covers `Read`, `Edit`, `Write`, `MultiEdit`, `Grep`, `Glob`,
-  `LS`, and equivalent tools: a direct path, glob, or pattern aimed at a
-  protected file is blocked before the client can run it. Broad searches whose
-  query hunts for credentials are blocked too, and anything a permitted search
-  does return is scrubbed by the redaction pass.
-- **Secret egress.** Requests can have detected credentials redacted or blocked
-  before they leave your machine. Every string value in the outbound body is
-  inspected, so secrets returned by `Read`, `Grep`, or `Bash` are replaced with
-  `[REDACTED_BY_KFUSE]` when the tool result is sent to the provider.
-- **Accurate pricing for every model.** The complete OpenRouter catalog is
-  embedded in the binary and cached at `~/.kfuse/pricing.json`, then refreshed
-  at most once a day with no user data. Exact `usage.cost` wins, normalized
-  provider/variant IDs match the catalog, brand-new versions inherit their
-  longest family rate, and unknown or self-hosted models use a conservative
-  fallback instead of `$0.00`.
-
-The tool-call firewall keeps ordinary text streaming zero-latency: `text_delta`
-events bypass policy decoding and are forwarded as soon as an SSE line is
-complete. Only active tool blocks are held, up to 256 KiB.
-
-## Threat Model
-
-kfuse is an **HTTP-stream pre-execution guard**, not an OS syscall sandbox.
-
-- The guard sees the assistant response before the coding client receives the
-  completed tool block. A denied `rm -rf` or a write to `.github/workflows/`
-  never reaches the client's executor, including when the agent runs with
-  `--dangerously-skip-permissions` or in a headless mode that skips confirmation.
-- Repo-local policy travels with the repository. A cloud gateway cannot apply
-  this `.kfuse.yaml`, and it sees prompts that kfuse can keep local.
-- Tool arguments are inspected in memory. The audit log records only stable rule
-  IDs such as `destructive_shell` and `protected_path`; it never records the raw
-  command, target path, prompt, request body, or matched secret.
-- Shadow mode evaluates and logs the same policy decisions while forwarding the
-  original stream unchanged.
-
-This boundary has limits. The agent must use the proxy endpoints kfuse provides.
-A tool that is already running can make its own network connection, modify local
-state, or bypass the client protocol entirely. kfuse does not constrain kernel
-syscalls, containers, SSH sessions, or arbitrary child processes. For hostile
-code, use an OS sandbox or disposable VM in addition to kfuse.
-
-The built-in shell parser fails closed for malformed quoting, command
-substitution, newlines, `eval`, and denied commands hidden behind
-`bash -lc`/`sh -c`, PowerShell `-Command`, or `cmd /c` wrappers. Reads and
-searches of a denied path are refused whether they arrive as `cat .env`,
-`grep ... .env`, `find ... -delete`, an input/output redirect, or a
-`Read`/`Grep`/`Glob`/`LS` tool call. Shell tokenization and path policy are
-defense in depth for model-generated tool calls, not a complete shell parser.
 
 ## Configuration
 
-kfuse reads the nearest `.kfuse.yaml` from the current directory up to the git
-repository root. Values there override `~/.kfuse/config.yaml`; explicit CLI
-flags still win.
+kfuse reads the nearest `.kfuse.yaml` from the current directory up to the git repository root. Project values override `~/.kfuse/config.yaml`; explicit CLI flags still win.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `budget` | `2.00` (`10.00` with no config) | Hard session cap in USD |
+| `daily_budget` | `0` | Hard local-day cap across processes; `0` disables |
+| `loop_threshold` | `3` | Repeated fingerprints in the window before a hard stop; `0` disables |
+| `guardrails` | `true` | Pre-execution tool firewall; `false` forwards completed tool calls unchanged |
+| `deny_shell` | built-ins | Extra destructive phrases; empty keeps context-aware checks |
+| `deny_paths` | `.github/workflows/`, `.git/`, `.kfuse.yaml` | Paths the tool firewall refuses |
+| `allowed_domains` | safe registry list | Egress allowlist for the child proxy; empty uses the defaults |
+| `sandbox` | `auto` | `auto`, `off`, `warn`, or `enforce` (Landlock / Seatbelt) |
+| `no_net` | `false` | Deny every non-loopback destination |
+| `scrub_env` | `true` | Strip credential env vars before `exec` |
+| `env_allowlist` | empty | Variable names that survive scrubbing |
+| `custom_secrets` | empty | Extra regexes for output redaction |
+| `mode` | `redact` | `redact`, `block`, `shadow` (aliases: `enforce` → block, `audit` → shadow) |
+| `night_mode` | `false` | Floor budget at $50, `loop_threshold: 2`, guardrails on, `on_limit: block` |
+| `on_limit` | `block` | `block`, or `ask` for a $5 interactive top-up |
+| `upstreams` | empty | `/<alias>/...` OpenAI-compatible routes, e.g. `my-vllm: http://127.0.0.1:8000` |
+| `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget` |
+
+Also supported: `loop_window_sec`, `loop_mode` (`smart`, `content-free`, `exact`), `port`, `receipt`, `auto_update_pricing`, `offline`, `downgrade_at`/`fallback_model`, `fallback_input_per_1m`/`fallback_output_per_1m`, `model_pricing`, `custom_upstreams`, `anthropic_upstream` and friends, and `audit`.
 
 ```yaml
-budget: 10.00                  # hard session cap
-daily_budget: 25.00            # hard local-day cap; 0 disables
-loop_threshold: 5              # repeated failing calls before a hard stop
-guardrails: true               # no policy rewriting when false
-auto_update_pricing: true      # daily full-catalog refresh; false disables network
-offline: false                 # true skips the refresh, keeps embedded + local
-webhook_url: ""                # Slack or Discord webhook; empty disables
-on_limit: block                # block, or ask for a $5 interactive top-up
-night_mode: false              # floor budget at $50, loop_threshold 2, guardrails
-                               # on, and force on_limit: block
-upstreams:                     # /<alias>/... OpenAI-compatible routes
+budget: 10.00
+daily_budget: 25.00
+loop_threshold: 5
+guardrails: true
+mode: redact
+sandbox: auto
+no_net: false
+scrub_env: true
+env_allowlist:
+  - ANTHROPIC_AUTH_TOKEN
+allowed_domains:
+  - registry.npmjs.org
+custom_secrets:
+  - "corp-[0-9a-f]{32}"
+on_limit: block
+night_mode: false
+upstreams:
   my-vllm: http://127.0.0.1:8000
-fallback_input_per_1m: 1.00    # unknown-model rate; set with output
-fallback_output_per_1m: 3.00
-deny_shell:
-  - docker rm
-deny_paths:
-  - secrets/
+webhook_url: ""
 ```
 
-An empty `deny_shell` uses the built-in context-aware destructive checks,
-including recursive `rm`, PowerShell `Remove-Item -Recurse`, and CMD
-`rd`/`rmdir`/`del /s`; known build/cache directories are allowed while targets
-outside the workspace are blocked. An empty
-`deny_paths` protects `.github/workflows/`, `.git/`, and `.kfuse.yaml`.
+An empty `deny_shell` keeps the built-in context-aware checks; an empty `deny_paths` protects workflow files, `.git/`, and `.kfuse.yaml` in the proxy layer. The kernel sandbox additionally withholds `.env`, `.env*`, `*.pem`, `*id_rsa*`, `.ssh/`, `.aws/`, and `.kube/` by default, and never grants `$HOME`.
 
-`webhook_url` posts a background alert (5s timeout) for `destructive_shell`,
-`protected_path`, `retry_loop`, `budget`, and `daily_budget`. The body works
-for Slack (`text`) and Discord (`content`) and includes only the project name,
-hostname, rule ID, and USD spent/cap.
+`on_limit: ask` pauses an interactive session at the cap: `Hit session cap ($X/$Y). Press [Enter] to add $5.00 and continue, or 'q' to stop:`. `night_mode` forces `on_limit: block` so an unattended run never waits on a prompt.
 
-`on_limit: ask` applies to an interactive `kfuse -- <command>` session. At the
-session cap, kfuse pauses and prompts on stderr:
-`Hit session cap ($X/$Y). Press [Enter] to add $5.00 and continue, or 'q' to stop:`
+## Sandbox and egress details
 
-`night_mode: true` raises a positive session budget to at least $50.00, sets
-`loop_threshold` to 2, forces `guardrails: true`, and forces `on_limit: block`.
-Night mode therefore overrides an `on_limit: ask` from any config file, so an
-unattended run (night shift, CI, tmux, or scripted session) hard stops at the
-cap instead of waiting on a prompt nobody will answer. An explicit `--budget`
-flag still wins.
+- **Linux:** Landlock ruleset installed by a re-exec helper between fork and exec. Writes are limited to the workspace, `/tmp`, and `/dev`; `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/opt`, and `/proc` stay read-only. Denied paths are excluded per entry, symlinks are skipped, and an ancestor of the workspace (`/tmp`) is never granted over it. With `--no-net` and ABI ≥ 4, TCP egress is confined to the kfuse proxy port and bind is denied.
+- **macOS:** a generated Seatbelt profile is preflighted with `sandbox-exec`, then applied to the child with `deny default`, workspace-only writes, and explicit denies after the allows.
+- **Egress:** the child gets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and lowercase equivalents pointing at `127.0.0.1`. Defaults allow loopback, GitHub, the Go module proxy, npm, PyPI, Anthropic, and OpenAI; anything else receives `403` with a three-line tripwire. Cloud metadata (`169.254.169.254`) is never allowlisted.
+- **Redaction paths:** outbound request bodies go through the JSON-aware scanner (`[REDACTED_BY_KFUSE]`, including base64 payloads). `--redact-output` additionally streams the child's stdout/stderr through `pkg/redactor`, which emits deterministic `[REDACTED_N]` tokens, keeps JSON/SSE valid, and passes binary streams through untouched. The clean-path benchmark runs at ~226 MB/s on a 4 MiB payload; secrets-hit workloads hold ~149 MB/s.
 
-`kfuse doctor` checks that config files parse, whether port 8787 is free, and
-prints `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` with copy-paste setup for
-Claude Code, Cursor, and Cline. It also lists every local route, including
-`/deepseek`, `/upstream/{host}`, and configured aliases.
 
-```bash
-kfuse doctor
-kfuse init --list-presets
-kfuse init --preset nextjs
-kfuse init --preset python-ml
-kfuse init --preset strict-prod
-kfuse init --local
-```
-
-Presets are compiled into the binary from `presets/`. `kfuse receipt --share`
-prints session and total spend, estimated savings, threats blocked, secrets
-redacted, and an install footer. Cumulative counters live in `~/.kfuse/stats.json`.
-
-`kfuse init --local` writes a commented `.kfuse.yaml` without replacing an existing file.
-
-## Other Ways To Run
-
-Install with Go 1.22 or newer:
-
-```bash
-go install github.com/sambaram/kfuse/cmd/kfuse@latest
-```
-
-For IDE clients, run the fixed-port proxy:
+## IDE clients
 
 ```bash
 kfuse serve --port 8787
 ```
 
-Point an Anthropic-compatible client at `http://127.0.0.1:8787/anthropic` or an
-OpenAI-compatible client at `http://127.0.0.1:8787/openai/v1`. Cline, Cursor,
-Gemini, DeepSeek, OpenRouter, Grok, and custom upstream routes are also
-supported.
+| Client | Base URL |
+| --- | --- |
+| Anthropic-compatible (Claude Code, Cline, Cursor) | `http://127.0.0.1:8787/anthropic` |
+| OpenAI-compatible | `http://127.0.0.1:8787/openai/v1` |
+| Built-in routes | `/gemini`, `/deepseek`, `/openrouter`, `/grok` |
+| Dynamic host | `/upstream/{host}/...` |
+| Configured alias | `/<alias>/...` |
 
-## Any OpenAI-Compatible Provider
+`kfuse doctor` checks config parsing, port availability, and prints copy-paste setup for Claude Code, Cursor, and Cline. `kfuse audit --since YYYY-MM-DD --summary` exports the sanitized JSONL trail; `kfuse watch` tails live alerts.
 
-`kfuse serve` runs any OpenAI-compatible API through the same budget, retry-loop,
-secret-scanning, and tool-call pipeline. No plugin or extra binary is required.
+## Any OpenAI-compatible provider
 
 ```bash
-# DeepSeek has a built-in route
 export OPENAI_BASE_URL=http://127.0.0.1:8787/deepseek/v1
-
-# Any other host: /upstream/{host}/{path...}
-# localhost and 127.0.0.1 use http://, every other host uses https://
 export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/api.groq.com/v1
-export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/api.together.xyz/v1
 export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/localhost:11434/v1   # Ollama
 export OPENAI_BASE_URL=http://127.0.0.1:8787/upstream/127.0.0.1:8000/v1    # vLLM
 ```
 
-`Authorization` headers, query strings, and the response stream are forwarded
-unchanged, and every request is still scanned, loop-checked, and priced.
+`Authorization` headers, query strings, and the response stream are forwarded unchanged; every request is still scanned, loop-checked, and priced. Dynamic targets are limited to public hosts plus loopback: private, link-local, multicast, reserved, and metadata addresses are rejected before dialing and re-checked at dial time.
 
-Dynamic targets are limited to public hosts plus `localhost` and `127.0.0.1`.
-Private, link-local, multicast, reserved, and cloud-metadata addresses are
-rejected with HTTP 403 before any connection is attempted, and resolved IPs are
-re-checked at dial time.
-
-Prefer a stable alias? Register it once in `.kfuse.yaml` or
-`~/.kfuse/config.yaml`:
-
-```yaml
-upstreams:
-  my-vllm: http://127.0.0.1:8000
-  groq: https://api.groq.com
-```
-
-Then use `http://127.0.0.1:8787/my-vllm/v1` and
-`http://127.0.0.1:8787/groq/v1`. An alias may not shadow a built-in route.
-
-Unknown model IDs are never billed at `$0.00`: kfuse applies a conservative
-fallback rate and logs one warning per model. Self-hosted models can declare
-their own rate:
+Unknown model IDs are never billed at `$0.00`. The complete OpenRouter catalog is embedded, cached at `~/.kfuse/pricing.json`, and refreshed at most daily with no user data. Exact `usage.cost` wins, variants inherit their longest family rate, and unknown or self-hosted models use a conservative fallback you can override:
 
 ```yaml
 fallback_input_per_1m: 1.00
 fallback_output_per_1m: 3.00
 ```
 
+## Presets and receipts
+
+```bash
+kfuse init --list-presets
+kfuse init --preset nextjs
+kfuse init --preset python-ml
+kfuse init --preset strict-prod
+kfuse init --local
+kfuse receipt --share
+```
+
+Presets are compiled into the binary from `presets/`. The receipt prints session and total spend, estimated savings, threats blocked, secrets redacted, and an install footer; cumulative counters live in `~/.kfuse/stats.json`. Exit codes and `SIGINT`/`SIGTERM` are forwarded so `kfuse` stays transparent in CI and interactive shells.
+
 ## Teams & Enterprise
 
-The CLI is local-first, MIT licensed, and complete on its own. For centralized
-team policy, org-wide budgets, audit export, and Slack alerts, visit
-[kfuse.dev/teams](https://kfuse.dev/teams) or email
-[founder@kfuse.dev](mailto:founder@kfuse.dev).
+The CLI is local-first, MIT licensed, and complete on its own. For centralized team policy, org-wide budgets, audit export, and Slack alerts, visit [kfuse.dev/teams](https://kfuse.dev/teams) or email [founder@kfuse.dev](mailto:founder@kfuse.dev).
 
 ## Development
 
 ```bash
+go vet ./...
 go test -race ./...
-go build ./...
+go build -trimpath ./cmd/kfuse
+
+# real-kernel sandbox proof (WSL or a Linux host)
+sh scripts/verify-linux.sh ./bin/kfuse-linux
 ```
+
+Release builds are `CGO_ENABLED=0` for linux/amd64, linux/arm64, darwin/amd64, and darwin/arm64. Architecture details: [docs/architecture.md](docs/architecture.md); sandbox guarantees and caveats: [docs/sandboxing.md](docs/sandboxing.md).
 
 ## License
 
 MIT
+
