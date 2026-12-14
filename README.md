@@ -1,26 +1,26 @@
 # kfuse
 
-**Never wake up to a $200 Claude Code bill, a nuked repo, or a leaked `.env`.**
+A local Go binary that caps agent spend, stops retry loops, and rejects tool calls before they run.
 
 ![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-2ea44f)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sambaram/kfuse)](https://goreportcard.com/report/github.com/sambaram/kfuse)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-kfuse is one local Go binary that sits between your coding agent and its provider: it caps spend, breaks retry loops, and rejects dangerous tool calls before they execute. Since v0.3.4 it also isolates the agent's child process with Linux Landlock, macOS Seatbelt, an outbound allowlist, and streaming secret redaction, so on Linux and macOS an agent that ignores the proxy still cannot read `.env` or reach `evil.com`.
+![kfuse catching spend, dangerous tool calls, and secret leaks](assets/demo.gif)
 
 ```bash
-brew install sambaram/tap/kfuse   # or: curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/install.sh | sh
+brew install sambaram/tap/kfuse
 kfuse -- claude
 ```
 
-![kfuse catching spend, dangerous tool calls, and secret leaks](assets/demo.gif)
+kfuse sits between your coding agent and its provider. It caps spend, breaks retry loops, and rejects dangerous tool calls before they execute. Since v0.3.4 it also isolates the agent's child process with Linux Landlock, macOS Seatbelt, an outbound allowlist, and streaming secret redaction. On Linux and macOS, an agent that ignores the proxy still cannot read `.env` or reach `evil.com`.
 
-No account, daemon, telemetry, or config file is required. A zero-config run starts with a **$10 session cap**; `kfuse init` writes the policy you can commit beside your code.
+No account, daemon, telemetry, or config file is required. A zero-config run starts with a $10 session cap. `kfuse init` writes the policy you can commit beside your code.
 
 ## Defense in depth (v0.3.4)
 
-The proxy is the smart layer. The kernel is the layer that does not negotiate.
+The proxy checks the provider stream. The kernel confines the child process.
 
 | Layer | What it stops | Where it is enforced |
 | --- | --- | --- |
@@ -47,14 +47,36 @@ kfuse --dry-run -- claude
 
 ## Threat model
 
+```text
+coding agent (child process)
+        |
+        | Linux Landlock, or macOS Seatbelt
+        | writes limited to the workspace, /tmp, and /dev
+        | credential env vars removed before exec
+        |
+        v
+   127.0.0.1
+        |
+        +-- provider API, kfuse reverse proxy
+        |     1. Budget cap
+        |     2. Loop breaker
+        |     3. Pre-exec SSE tool firewall
+        |     4. Streaming secret redactor
+        |
+        +-- child HTTP(S), netguard forward proxy
+              5. Outbound domain allowlist
+```
+
+Stages 1 to 4 inspect the provider stream. Stage 5 is the child's loopback forward proxy. They fail separately.
+
 kfuse is **two layers**, and they fail independently:
 
-1. **HTTP-stream pre-execution guard** (`internal/guard`, `internal/proxy`). The provider's response is inspected before your client receives a completed tool block. A denied `rm -rf`, a write to `.github/workflows/`, or a `Read` of `.env` never reaches the client's executor, including under `--dangerously-skip-permissions` or headless runs that skip confirmation. Text streaming stays zero-latency: `text_delta` events are forwarded as soon as an SSE line completes; only active tool blocks are held.
+1. **HTTP-stream pre-execution guard** (`internal/guard`, `internal/proxy`). The provider's response is inspected before your client receives a completed tool block. A denied `rm -rf`, a write to `.github/workflows/`, or a `Read` of `.env` never reaches the client's executor, including under `--dangerously-skip-permissions` or headless runs that skip confirmation. `text_delta` events are forwarded as soon as an SSE line completes. Only active tool blocks are held.
 2. **OS and network containment** (`internal/sandbox`, `internal/netguard`, `pkg/redactor`). The child process runs under Landlock or Seatbelt with a workspace-only writable root (plus `/tmp` and `/dev`), denied paths withheld, credential env vars scrubbed, and HTTP(S) pointed at a loopback allowlist proxy. A statically linked binary that ignores `HTTP_PROXY` is still confined by the kernel when `--no-net` is paired with Landlock ABI ≥ 4.
 
 Policy travels with the repo. The audit log records stable rule IDs such as `destructive_shell`, `protected_path`, and `retry_loop`; it never records the raw command, path, prompt, request body, or matched secret. Shadow and audit modes evaluate the same policy while forwarding the original stream.
 
-Limits, stated honestly:
+Limits:
 
 - The agent must use the proxy endpoints kfuse provides. The egress proxy is advisory for clients that ignore `HTTP_PROXY` unless `--no-net` is on.
 - Windows has no kernel backend yet: env scrubbing and the allowlist still apply, and the CLI prints that the kernel sandbox is unavailable.
@@ -181,8 +203,24 @@ An empty `deny_shell` keeps the built-in context-aware checks; an empty `deny_pa
 - **Linux:** Landlock ruleset installed by a re-exec helper between fork and exec. Writes are limited to the workspace, `/tmp`, and `/dev`; `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/opt`, and `/proc` stay read-only. Denied paths are excluded per entry, symlinks are skipped, and an ancestor of the workspace (`/tmp`) is never granted over it. With `--no-net` and ABI ≥ 4, TCP egress is confined to the kfuse proxy port and bind is denied.
 - **macOS:** a generated Seatbelt profile is preflighted with `sandbox-exec`, then applied to the child with `deny default`, workspace-only writes, and explicit denies after the allows.
 - **Egress:** the child gets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and lowercase equivalents pointing at `127.0.0.1`. Defaults allow loopback, GitHub, the Go module proxy, npm, PyPI, Anthropic, and OpenAI; anything else receives `403` with a three-line tripwire. Cloud metadata (`169.254.169.254`) is never allowlisted.
-- **Redaction paths:** outbound request bodies go through the JSON-aware scanner (`[REDACTED_BY_KFUSE]`, including base64 payloads). `--redact-output` additionally streams the child's stdout/stderr through `pkg/redactor`, which emits deterministic `[REDACTED_N]` tokens, keeps JSON/SSE valid, and passes binary streams through untouched. The clean-path benchmark runs at ~226 MB/s on a 4 MiB payload; secrets-hit workloads hold ~149 MB/s.
+- **Redaction paths:** outbound request bodies go through the JSON-aware scanner (`[REDACTED_BY_KFUSE]`, including base64 payloads). `--redact-output` additionally streams the child's stdout/stderr through `pkg/redactor`, which emits deterministic `[REDACTED_N]` tokens, keeps JSON/SSE valid, and passes binary streams through untouched. Throughput for that stream is in [Benchmarks and overhead](#benchmarks--overhead).
 
+
+## Benchmarks & Overhead
+
+Numbers below are from one Windows host (13th Gen Intel Core i5-13420H, 12 logical CPUs, Go 1.27.4, `windows/amd64`). Redactor runs are the median of 5, with the range in parentheses. `go test` reported no benchmark failures. There is no CPU profile. The hit-path bench allocates about 59,000 times per pass, against 135 on the clean path, so the slower hit rate is allocation work inside the timed `io.Copy`.
+
+| Path | Result |
+| --- | --- |
+| SSE `text_delta` forwarding | Not timed. The assembler releases a text line when the SSE line completes. It holds only an open tool block, up to 256 KiB. |
+| Clean-path streaming redactor | 284 MB/s (264 to 311). `BenchmarkStreamRedactor`, 4 MiB payload, 32 harvested secrets, one core. |
+| Secret-hit streaming redactor | 148 MB/s (142 to 152). `BenchmarkStreamRedactorWithHits`, one known secret on every line of the same 4 MiB shape. |
+| Process start | `kfuse version`, `CGO_ENABLED=0` `-trimpath` build. Median 27 ms over 5 runs (17 to 93 ms). |
+| Idle `kfuse serve --offline` | One sample, taken after the listening line and before any request. Working set 11.8 MB. Private bytes 48 MB. Wall time to the listening line was 423 ms, including process start. |
+
+```bash
+go test -bench 'BenchmarkStreamRedactor' -benchmem -count=5 -benchtime=1s ./pkg/redactor/
+```
 
 ## IDE clients
 
