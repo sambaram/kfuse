@@ -28,6 +28,9 @@ func TestInitCreatesConfigWithDefaults(t *testing.T) {
 	if !cfg.AutoUpdatePricing {
 		t.Fatal("created config must enable auto_update_pricing")
 	}
+	if cfg.WarnAt != 0.5 {
+		t.Fatalf("warn_at must default to 0.5: %+v", cfg)
+	}
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("auto-downgrade must default to disabled: %+v", cfg)
 	}
@@ -249,7 +252,8 @@ func TestInitLocalCreatesProjectTemplateOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init --local did not create %s: %v", localPath, err)
 	}
-	if !strings.Contains(string(data), "# budget:") || !strings.Contains(string(data), "# loop_threshold:") {
+	if !strings.Contains(string(data), "# budget:") || !strings.Contains(string(data), "# loop_threshold:") ||
+		!strings.Contains(string(data), "warn_at: 0.5") {
 		t.Fatalf("local template is missing example keys:\n%s", data)
 	}
 	if _, err := os.Stat(configPath); !os.IsNotExist(err) {

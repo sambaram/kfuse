@@ -41,6 +41,7 @@ type ServeOptions struct {
 	DenyShell          []string
 	DenyPaths          []string
 	WebhookURL         string
+	WarnAt             float64
 	DowngradeAt        float64
 	FallbackModel      string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
@@ -165,6 +166,7 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		DenyShell:            opts.DenyShell,
 		DenyPaths:            opts.DenyPaths,
 		WebhookURL:           opts.WebhookURL,
+		WarnAt:               opts.WarnAt,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
 		FallbackInputPer1M:   opts.FallbackInputPer1M,

@@ -627,20 +627,21 @@ func TestSessionSoftWarningFiresOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// gpt-4o input is $2.50/MTok: 200k = $0.50, 140k = $0.35.
-	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 200_000})
+	// gpt-4o input is $2.50/MTok: 100k = $0.25, 100k = $0.50 (default 50% warn).
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 100_000})
 	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
-		t.Fatalf("warned below 80%%: %+v", warnings)
+		t.Fatalf("warned below 50%%: %+v", warnings)
 	}
-	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 140_000})
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 100_000})
 
 	warnings := tracker.TakeSoftWarnings()
 	if len(warnings) != 1 {
 		t.Fatalf("warnings = %+v", warnings)
 	}
 	warning := warnings[0]
-	if warning.Kind != "session" || math.Abs(warning.SpentUSD-0.85) > epsilon ||
-		warning.LimitUSD != 1.0 || math.Abs(warning.RemainingUSD-0.15) > epsilon {
+	if warning.Kind != "session" || math.Abs(warning.SpentUSD-0.50) > epsilon ||
+		warning.LimitUSD != 1.0 || math.Abs(warning.RemainingUSD-0.50) > epsilon ||
+		math.Abs(warning.Ratio-0.5) > epsilon {
 		t.Fatalf("warning = %+v", warning)
 	}
 	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 20_000})
@@ -1283,18 +1284,19 @@ func TestTopUpRaisesSessionWarningThreshold(t *testing.T) {
 	}
 	tracker.SetTopUpMeter(&fakeTopUpMeter{sessionUSD: 1})
 
-	// Effective limit is $2.00, so 80% is $1.60. $0.85 must not warn.
+	// Effective limit is $2.00, so 50% is $1.00. $0.85 must not warn.
 	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 340_000})
 	if warnings := tracker.TakeSoftWarnings(); len(warnings) != 0 {
 		t.Fatalf("warned below the raised threshold: %+v", warnings)
 	}
-	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 300_000})
+	tracker.Charge(ProviderOpenAI, "gpt-4o", Usage{Input: 60_000})
 	warnings := tracker.TakeSoftWarnings()
 	if len(warnings) != 1 || warnings[0].Kind != "session" {
 		t.Fatalf("warnings = %+v", warnings)
 	}
 	if math.Abs(warnings[0].LimitUSD-2.0) > epsilon ||
-		math.Abs(warnings[0].RemainingUSD-0.40) > epsilon {
+		math.Abs(warnings[0].SpentUSD-1.0) > epsilon ||
+		math.Abs(warnings[0].RemainingUSD-1.0) > epsilon {
 		t.Fatalf("warning = %+v", warnings[0])
 	}
 }

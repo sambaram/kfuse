@@ -144,8 +144,9 @@ kfuse reads the nearest `.kfuse.yaml` from the current directory up to the git r
 | `mode` | `redact` | `redact`, `block`, `shadow` (aliases: `enforce` → block, `audit` → shadow) |
 | `night_mode` | `false` | Floor budget at $50, `loop_threshold: 2`, guardrails on, `on_limit: block` |
 | `on_limit` | `block` | `block`, or `ask` for a $5 interactive top-up |
+| `warn_at` | `0.5` | One-time stderr warning when session spend crosses this fraction of `budget`; `0` disables |
 | `upstreams` | empty | `/<alias>/...` OpenAI-compatible routes, e.g. `my-vllm: http://127.0.0.1:8000` |
-| `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget` |
+| `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget`, `budget_warning` |
 
 Also supported: `loop_window_sec`, `loop_mode` (`smart`, `content-free`, `exact`), `port`, `receipt`, `auto_update_pricing`, `offline`, `downgrade_at`/`fallback_model`, `fallback_input_per_1m`/`fallback_output_per_1m`, `model_pricing`, `custom_upstreams`, `anthropic_upstream` and friends, and `audit`.
 

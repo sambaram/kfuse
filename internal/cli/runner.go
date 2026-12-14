@@ -55,6 +55,7 @@ type Options struct {
 	Upstreams map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
+	WarnAt float64
 	// DowngradeAt and FallbackModel enable automatic model downgrading.
 	DowngradeAt   float64
 	FallbackModel string
@@ -230,6 +231,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		CustomUpstreams:      opts.CustomUpstreams,
 		Upstreams:            opts.Upstreams,
 		Allowlist:            opts.Allowlist,
+		WarnAt:               opts.WarnAt,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
 		FallbackInputPer1M:   opts.FallbackInputPer1M,

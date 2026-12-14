@@ -42,6 +42,7 @@ type sessionConfig struct {
 	// Upstreams maps OpenAI-compatible aliases to origins served at /<alias>.
 	Upstreams     map[string]string
 	Allowlist     []string
+	WarnAt        float64
 	DowngradeAt   float64
 	FallbackModel string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
@@ -217,6 +218,7 @@ func newSession(cfg sessionConfig) (*session, error) {
 		return nil, err
 	}
 	sess.tracker = tracker
+	tracker.SetSessionWarnAt(cfg.WarnAt)
 	// Unknown-model pricing notices are one-time and go to the terminal. Live
 	// proxy alerts stay on the session log so a full-screen agent keeps stderr.
 	tracker.SetWarn(sess.ui)
@@ -751,6 +753,14 @@ func (s *session) RecordGuardrail(provider, model, ruleID string, shadow bool) {
 		Model:       model,
 		ActionTaken: ruleID,
 	})
+}
+
+// RecordBudgetWarning notifies webhook listeners of a one-time soft threshold.
+func (s *session) RecordBudgetWarning(warning budget.SoftWarning) {
+	if warning.Kind != "session" {
+		return
+	}
+	s.notify("budget_warning", warning.SpentUSD, warning.LimitUSD)
 }
 
 // RecordBudgetTrip persists the hard-stop counter and audit event.

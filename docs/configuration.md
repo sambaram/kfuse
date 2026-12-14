@@ -22,6 +22,7 @@ built-in default is `2.00` (`kfuse init` writes `5.00` into its template).
 
 ```yaml
 budget: 5.00
+warn_at: 0.5              # one-time stderr warning at this fraction of budget; 0 disables
 daily_budget: 10.00       # 0 disables the persistent daily cap
 mode: redact              # redact, block, or shadow
 port: 8787

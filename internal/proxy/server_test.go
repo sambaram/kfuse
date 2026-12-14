@@ -42,6 +42,12 @@ func (b *lockedBuffer) String() string {
 	return b.b.String()
 }
 
+func (b *lockedBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.b.Reset()
+}
+
 type fixture struct {
 	front    *httptest.Server
 	upstream *httptest.Server
@@ -1447,6 +1453,8 @@ func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Find
 	r.blocked = blocked
 }
 
+func (r *captureRecorder) RecordBudgetWarning(warning budget.SoftWarning) {}
+
 func (r *captureRecorder) RecordBudgetTrip(snapshot budget.Snapshot) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2252,6 +2260,7 @@ func TestBudgetWarningAndRemainingHeadersOnNonStreamingResponse(t *testing.T) {
 		_, _ = io.WriteString(w, `{}`)
 	})
 	f := newFixture(t, scanner.ModeRedact, 1.0, upstream)
+	wantWarn := "[kfuse] Warning: session spend reached $0.85 (50% of $1.00 budget cap).\n"
 
 	resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json",
 		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
@@ -2266,9 +2275,8 @@ func TestBudgetWarningAndRemainingHeadersOnNonStreamingResponse(t *testing.T) {
 	if got := resp.Header.Get(dailyRemainingHeader); got != "" {
 		t.Fatalf("daily remaining header without a daily cap = %q", got)
 	}
-	if warnings := f.warnings.String(); strings.Count(warnings, "budget warning") != 1 ||
-		!strings.Contains(warnings, "session") || !strings.Contains(warnings, "80%") {
-		t.Fatalf("warning log = %q", warnings)
+	if warnings := f.warnings.String(); warnings != wantWarn {
+		t.Fatalf("warning log = %q, want %q", warnings, wantWarn)
 	}
 
 	// A later response without usage keeps the updated header and does not
@@ -2282,7 +2290,7 @@ func TestBudgetWarningAndRemainingHeadersOnNonStreamingResponse(t *testing.T) {
 	if got := resp.Header.Get(budgetRemainingHeader); got != "0.150000" {
 		t.Fatalf("later budget remaining = %q", got)
 	}
-	if warnings := f.warnings.String(); strings.Count(warnings, "budget warning") != 1 {
+	if warnings := f.warnings.String(); wantWarn != warnings {
 		t.Fatalf("warning repeated: %q", warnings)
 	}
 }
@@ -2313,9 +2321,91 @@ func TestBudgetPreStreamHeadersOnSSEResponse(t *testing.T) {
 	if snapshot := f.tracker.Snapshot(); math.Abs(snapshot.SpentUSD-0.85) > 1e-9 {
 		t.Fatalf("stream spend = %f", snapshot.SpentUSD)
 	}
-	if warnings := f.warnings.String(); !strings.Contains(warnings, "budget warning") ||
-		!strings.Contains(warnings, "session") {
+	if warnings := f.warnings.String(); !strings.Contains(warnings, "[kfuse] Warning: session spend reached $0.85 (50% of $1.00 budget cap).") {
 		t.Fatalf("warning log = %q", warnings)
+	}
+}
+
+func TestSessionBudgetSoftWarningStreaming(t *testing.T) {
+	var hits atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		tokens := 400_000
+		if hits.Add(1) > 1 {
+			tokens = 20_000
+		}
+		_, _ = fmt.Fprintf(w, "data: {\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":0}}\n\n", tokens)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	})
+	tracker, err := budget.NewTracker(2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newTrackerFixture(t, scanner.ModeRedact, tracker, upstream, nil, nil)
+
+	post := func(label string) (*http.Response, []byte, string) {
+		t.Helper()
+		resp, err := f.client().Post(f.front.URL+"/openai/v1/chat/completions", "application/json",
+			strings.NewReader(fmt.Sprintf(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":%q}]}`, label)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, body, f.warnings.String()
+	}
+
+	resp, body, warnings := post("first")
+	want := "[kfuse] Warning: session spend reached $1.00 (50% of $2.00 budget cap).\n"
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if strings.Contains(string(body), "[kfuse] Warning:") {
+		t.Fatalf("warning leaked into response body: %s", body)
+	}
+	if warnings != want {
+		t.Fatalf("warning log = %q, want %q", warnings, want)
+	}
+
+	resp, body, warnings = post("second")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second status = %d", resp.StatusCode)
+	}
+	if strings.Contains(string(body), "[kfuse] Warning:") {
+		t.Fatalf("warning leaked into second body: %s", body)
+	}
+	if warnings != want {
+		t.Fatalf("warning repeated: %q", warnings)
+	}
+
+	hits.Store(0)
+	trackerDisabled, err := budget.NewTracker(2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trackerDisabled.SetSessionWarnAt(0)
+	fDisabled := newTrackerFixture(t, scanner.ModeRedact, trackerDisabled, upstream, nil, nil)
+	resp, err = fDisabled.client().Post(fDisabled.front.URL+"/openai/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"disabled"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disabled warn status = %d", resp.StatusCode)
+	}
+	if strings.Contains(fDisabled.warnings.String(), "[kfuse] Warning:") {
+		t.Fatalf("warning with warn_at 0: %q", fDisabled.warnings.String())
+	}
+	if strings.Contains(string(body), "[kfuse] Warning:") {
+		t.Fatalf("warning in body with warn_at 0: %s", body)
 	}
 }
 

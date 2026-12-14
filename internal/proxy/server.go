@@ -80,6 +80,7 @@ type Recorder interface {
 	RecordShadowTrip(provider, model, reason string, snapshot budget.Snapshot)
 	RecordModelDowngrade(provider, original, fallback string, remainingUSD float64)
 	RecordGuardrail(provider, model, ruleID string, shadow bool)
+	RecordBudgetWarning(warning budget.SoftWarning)
 }
 
 // Config configures the loopback proxy.
@@ -791,14 +792,23 @@ func (s *Server) rejectBudget(w http.ResponseWriter, r *http.Request, route Rout
 	writeBudgetHardStop(w, route.Provider)
 }
 
-// reportSoftWarnings drains one-time 80% threshold warnings and writes only
-// numeric budget state to the live alert log.
+// reportSoftWarnings drains one-time budget threshold warnings. Session warnings
+// go to stderr only; daily warnings keep the legacy alert line.
 func (s *Server) reportSoftWarnings() {
 	for _, warning := range s.tracker.TakeSoftWarnings() {
-		fmt.Fprintf(s.stderr,
-			"[KFUSE] budget warning: %s spend crossed %.0f%% (spent $%.6f of $%.2f, remaining $%.6f)\n",
-			warning.Kind, budget.SoftWarningRatio*100,
-			warning.SpentUSD, warning.LimitUSD, warning.RemainingUSD)
+		if warning.Kind == "session" {
+			fmt.Fprintf(s.stderr,
+				"[kfuse] Warning: session spend reached $%.2f (%.0f%% of $%.2f budget cap).\n",
+				warning.SpentUSD, warning.Ratio*100, warning.LimitUSD)
+		} else {
+			fmt.Fprintf(s.stderr,
+				"[KFUSE] budget warning: %s spend crossed %.0f%% (spent $%.6f of $%.2f, remaining $%.6f)\n",
+				warning.Kind, budget.SoftWarningRatio*100,
+				warning.SpentUSD, warning.LimitUSD, warning.RemainingUSD)
+		}
+		if warning.Kind == "session" && s.recorder != nil {
+			s.recorder.RecordBudgetWarning(warning)
+		}
 	}
 }
 

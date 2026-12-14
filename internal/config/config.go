@@ -109,6 +109,9 @@ type Config struct {
 	// that suppress false-positive credential matches. The scanner always
 	// applies its built-in documentation-example allowlist in addition.
 	Allowlist []string
+	// WarnAt is the fraction of the session budget that triggers a one-time
+	// stderr soft warning. Zero disables session warnings.
+	WarnAt float64
 	// DowngradeAt is the fraction of the session or daily budget at which
 	// outbound model IDs switch to FallbackModel. Zero disables downgrades.
 	DowngradeAt float64
@@ -188,6 +191,7 @@ func Default() Config {
 		LoopThreshold:      DefaultLoopThreshold,
 		LoopWindowSec:      DefaultLoopWindowSec,
 		LoopMode:           "smart",
+		WarnAt:             0.5,
 		DowngradeAt:        0,
 		FallbackModel:      "",
 		AutoUpdatePricing:  true,
@@ -651,6 +655,12 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: %v", path, lineNo, err)
 			}
 			cfg.Mode = mode
+		case "warn_at":
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+				return cfg, fmt.Errorf("%s:%d: warn_at must be a ratio between 0 and 1", path, lineNo)
+			}
+			cfg.WarnAt = v
 		case "downgrade_at":
 			v, err := strconv.ParseFloat(raw, 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {

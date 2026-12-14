@@ -38,6 +38,9 @@ func TestDefaultConfig(t *testing.T) {
 	if !cfg.AutoUpdatePricing {
 		t.Fatal("auto_update_pricing must default to true")
 	}
+	if cfg.WarnAt != 0.5 {
+		t.Fatalf("default warn_at = %v, want 0.5", cfg.WarnAt)
+	}
 	if cfg.DowngradeAt != 0 || cfg.FallbackModel != "" {
 		t.Fatalf("default downgrade config = %+v", cfg)
 	}
@@ -134,6 +137,9 @@ func TestShadowAndDowngradeConfig(t *testing.T) {
 	}
 
 	for _, content := range []string{
+		"warn_at: -0.1\n",
+		"warn_at: 1.1\n",
+		"warn_at: NaN\n",
 		"downgrade_at: -0.1\n",
 		"downgrade_at: 1.1\n",
 		"downgrade_at: NaN\n",

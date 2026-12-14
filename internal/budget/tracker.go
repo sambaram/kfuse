@@ -79,6 +79,7 @@ type SoftWarning struct {
 	SpentUSD     float64
 	LimitUSD     float64
 	RemainingUSD float64
+	Ratio        float64
 }
 
 // RemainingUSD returns the non-negative USD left under a limit.
@@ -159,6 +160,7 @@ type Tracker struct {
 	warn         io.Writer
 	warnedModels map[string]struct{}
 
+	sessionWarnAt float64
 	sessionWarned bool
 	dailyWarned   bool
 	softWarnings  []SoftWarning
@@ -192,8 +194,22 @@ func NewTrackerWithDaily(limitUSD float64, meter DailyMeter, dailyLimitUSD float
 		limitUSD:      limitUSD,
 		dailyMeter:    meter,
 		dailyLimitUSD: dailyLimitUSD,
+		sessionWarnAt: 0.5,
 		warnedModels:  make(map[string]struct{}),
 	}, nil
+}
+
+// SetSessionWarnAt sets the session spend fraction that emits a one-time soft
+// warning. Zero disables session warnings. Non-finite or negative values are
+// treated as disabled.
+func (t *Tracker) SetSessionWarnAt(ratio float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio > 1 {
+		t.sessionWarnAt = 0
+		return
+	}
+	t.sessionWarnAt = ratio
 }
 
 // SetWarn installs a writer for one-time pricing notices, such as an unknown
@@ -1107,6 +1123,7 @@ func (t *Tracker) recordDailyWarningLocked(spent, limit float64) {
 		SpentUSD:     spent,
 		LimitUSD:     limit,
 		RemainingUSD: RemainingUSD(limit, spent),
+		Ratio:        SoftWarningRatio,
 	})
 }
 
@@ -1114,8 +1131,17 @@ func (t *Tracker) recordSessionWarningLocked(limit float64) {
 	if limit <= 0 {
 		return
 	}
-	if t.spentUSD+1e-12 < limit*SoftWarningRatio {
+	warnAt := t.sessionWarnAt
+	if warnAt <= 0 {
+		return
+	}
+	spent := t.spentUSD
+	threshold := limit * warnAt
+	if spent+1e-12 < threshold {
 		t.sessionWarned = false
+		return
+	}
+	if spent+1e-12 >= limit {
 		return
 	}
 	if t.sessionWarned {
@@ -1124,9 +1150,10 @@ func (t *Tracker) recordSessionWarningLocked(limit float64) {
 	t.sessionWarned = true
 	t.softWarnings = append(t.softWarnings, SoftWarning{
 		Kind:         "session",
-		SpentUSD:     t.spentUSD,
+		SpentUSD:     spent,
 		LimitUSD:     limit,
-		RemainingUSD: RemainingUSD(limit, t.spentUSD),
+		RemainingUSD: RemainingUSD(limit, spent),
+		Ratio:        warnAt,
 	})
 }
 

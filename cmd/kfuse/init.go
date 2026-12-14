@@ -74,6 +74,8 @@ const localConfigTemplate = `# kfuse project overrides
 #   - .github/workflows/
 #   - .git/
 #   - .kfuse.yaml
+# One-time stderr warning at this fraction of budget. 0 disables.
+warn_at: 0.5
 # downgrade_at: 0
 # fallback_model: ""
 # webhook_url: ""
@@ -398,6 +400,7 @@ func writeDefaultConfig(path string) (bool, error) {
 	content := fmt.Sprintf(`# kfuse configuration
 # Created by "kfuse init". Command-line flags override these values.
 budget: %s
+warn_at: 0.5 # one-time stderr warning at this fraction of budget; 0 disables
 daily_budget: 0.00
 mode: redact
 # mode: shadow runs every guard passively without blocking or rewriting.
