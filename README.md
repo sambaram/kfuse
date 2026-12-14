@@ -167,8 +167,12 @@ kfuse reads the nearest `.kfuse.yaml` from the current directory up to the git r
 | `night_mode` | `false` | Floor budget at $50, `loop_threshold: 2`, guardrails on, `on_limit: block` |
 | `on_limit` | `block` | `block`, or `ask` for a $5 interactive top-up |
 | `warn_at` | `0.5` | One-time stderr warning when session spend crosses this fraction of `budget`; `0` disables |
+| `max_hourly_rate` | `0` | Hard USD/hour ceiling from recent spend; `0` disables |
+| `burn_rate_multiplier` | `0` | Trips when projected USD/hour exceeds this multiple of steady spend; `0` disables |
+| `burn_rate_window_sec` | `300` | Seconds of spend history for burn-rate projection |
+| `incident_buffer_size` | `15` | Per-session incident ring capacity; `0` disables flush |
 | `upstreams` | empty | `/<alias>/...` OpenAI-compatible routes, e.g. `my-vllm: http://127.0.0.1:8000` |
-| `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget`, `budget_warning` |
+| `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget`, `burn_rate`, `budget_warning` |
 
 Also supported: `loop_window_sec`, `loop_mode` (`smart`, `content-free`, `exact`), `port`, `receipt`, `auto_update_pricing`, `offline`, `downgrade_at`/`fallback_model`, `fallback_input_per_1m`/`fallback_output_per_1m`, `model_pricing`, `custom_upstreams`, `anthropic_upstream` and friends, and `audit`.
 

@@ -28,6 +28,7 @@ type Data struct {
 	ShadowWouldTrip   int
 	Models            map[string]float64
 	Tools             map[string]int
+	IncidentLogPath   string
 }
 
 // Render prints a screenshot-friendly ASCII receipt with no ANSI escapes.
@@ -65,6 +66,10 @@ func Render(w io.Writer, data Data) {
 		for _, entry := range tools {
 			fmt.Fprintln(w, row(fmt.Sprintf("  %-32s %d loop(s)", truncate(entry.name, 32), entry.count)))
 		}
+		fmt.Fprintln(w, border)
+	}
+	if path := strings.TrimSpace(data.IncidentLogPath); path != "" {
+		fmt.Fprintln(w, row(pair("Incident log", truncate(path, 40))))
 		fmt.Fprintln(w, border)
 	}
 }

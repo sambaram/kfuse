@@ -41,8 +41,13 @@ type ServeOptions struct {
 	DenyShell          []string
 	DenyPaths          []string
 	WebhookURL         string
-	WarnAt             float64
-	DowngradeAt        float64
+	WarnAt               float64
+	MaxHourlyRate        float64
+	BurnRateMultiplier   float64
+	BurnRateWindowSec    int
+	IncidentBufferSize   int
+	CustomSecrets        []string
+	DowngradeAt          float64
 	FallbackModel      string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
 	// USD/MTok rate used for models missing from every pricing source.
@@ -167,6 +172,11 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		DenyPaths:            opts.DenyPaths,
 		WebhookURL:           opts.WebhookURL,
 		WarnAt:               opts.WarnAt,
+		MaxHourlyRate:        opts.MaxHourlyRate,
+		BurnRateMultiplier:   opts.BurnRateMultiplier,
+		BurnRateWindowSec:    opts.BurnRateWindowSec,
+		IncidentBufferSize:   opts.IncidentBufferSize,
+		CustomSecrets:        opts.CustomSecrets,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
 		FallbackInputPer1M:   opts.FallbackInputPer1M,

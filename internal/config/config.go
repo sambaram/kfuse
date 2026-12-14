@@ -41,6 +41,10 @@ const (
 	DefaultLoopThreshold = 3
 	// DefaultLoopWindowSec is the sliding window used by the loop breaker.
 	DefaultLoopWindowSec = 60
+	// DefaultBurnRateWindowSec is the burn-rate sliding window when unset.
+	DefaultBurnRateWindowSec = 300
+	// DefaultIncidentBufferSize is the per-session incident ring capacity.
+	DefaultIncidentBufferSize = 15
 	// DefaultReceipt prints the compact end-of-session receipt.
 	DefaultReceipt = true
 	// ProjectFileName is the per-project override file discovered by Load.
@@ -112,6 +116,15 @@ type Config struct {
 	// WarnAt is the fraction of the session budget that triggers a one-time
 	// stderr soft warning. Zero disables session warnings.
 	WarnAt float64
+	// MaxHourlyRate is a hard USD/hour ceiling from recent spend. Zero disables.
+	MaxHourlyRate float64
+	// BurnRateMultiplier trips when projected USD/hour exceeds this multiple of
+	// the median implied rate of the last completed charges. Zero disables.
+	BurnRateMultiplier float64
+	// BurnRateWindowSec is the sliding window for burn sampling. Defaults to 300.
+	BurnRateWindowSec int
+	// IncidentBufferSize is the fixed per-session incident ring. Zero disables.
+	IncidentBufferSize int
 	// DowngradeAt is the fraction of the session or daily budget at which
 	// outbound model IDs switch to FallbackModel. Zero disables downgrades.
 	DowngradeAt float64
@@ -192,6 +205,8 @@ func Default() Config {
 		LoopWindowSec:      DefaultLoopWindowSec,
 		LoopMode:           "smart",
 		WarnAt:             0.5,
+		BurnRateWindowSec:  DefaultBurnRateWindowSec,
+		IncidentBufferSize: DefaultIncidentBufferSize,
 		DowngradeAt:        0,
 		FallbackModel:      "",
 		AutoUpdatePricing:  true,
@@ -324,7 +339,25 @@ func loadFrom(start string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	cfg, err = ValidateBurnFuse(cfg)
+	if err != nil {
+		return cfg, err
+	}
 	return ApplyNightMode(cfg), nil
+}
+
+// ValidateBurnFuse rejects an invalid burn fuse window when a fuse is enabled.
+func ValidateBurnFuse(cfg Config) (Config, error) {
+	if cfg.MaxHourlyRate <= 0 && cfg.BurnRateMultiplier <= 0 {
+		if cfg.BurnRateWindowSec == 0 {
+			cfg.BurnRateWindowSec = DefaultBurnRateWindowSec
+		}
+		return cfg, nil
+	}
+	if cfg.BurnRateWindowSec < 1 {
+		return cfg, fmt.Errorf("burn_rate_window_sec must be at least 1 when max_hourly_rate or burn_rate_multiplier is positive")
+	}
+	return cfg, nil
 }
 
 // ApplyEnv overlays validated KFUSE_* and upstream gateway values on cfg.
@@ -661,6 +694,30 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: warn_at must be a ratio between 0 and 1", path, lineNo)
 			}
 			cfg.WarnAt = v
+		case "max_hourly_rate":
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: max_hourly_rate must be a non-negative number (0 disables)", path, lineNo)
+			}
+			cfg.MaxHourlyRate = v
+		case "burn_rate_multiplier":
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: burn_rate_multiplier must be a non-negative number (0 disables)", path, lineNo)
+			}
+			cfg.BurnRateMultiplier = v
+		case "burn_rate_window_sec":
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: burn_rate_window_sec must be a non-negative integer", path, lineNo)
+			}
+			cfg.BurnRateWindowSec = v
+		case "incident_buffer_size":
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				return cfg, fmt.Errorf("%s:%d: incident_buffer_size must be a non-negative integer (0 disables)", path, lineNo)
+			}
+			cfg.IncidentBufferSize = v
 		case "downgrade_at":
 			v, err := strconv.ParseFloat(raw, 64)
 			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {

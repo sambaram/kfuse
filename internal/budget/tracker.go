@@ -57,8 +57,8 @@ type Snapshot struct {
 	DailySpentUSD float64
 	// DailyError is non-empty when persistent daily state could not be read.
 	DailyError string
-	// TripReason is "session_budget", "daily_budget", or "state_error" once
-	// the breaker trips.
+	// TripReason is "session_budget", "daily_budget", "burn_rate", or
+	// "state_error" once the breaker trips.
 	TripReason   string
 	LastProvider Provider
 	LastModel    string
@@ -170,6 +170,15 @@ type Tracker struct {
 	sessionExtension  func(spentUSD, limitUSD float64) float64
 	extensionDeclined bool
 	askMu             sync.Mutex
+
+	maxHourlyRate        float64
+	burnRateMultiplier   float64
+	burnWindowSec        int
+	burnBuckets          []burnBucket
+	completedChargeRates []float64
+	completedChargeCount int
+	burnTestNow            int64
+	lastChargeUnix         int64
 }
 
 // NewTracker creates a tracker with a positive USD session limit.
@@ -954,6 +963,17 @@ func (t *Tracker) PreflightPrice(provider Provider, model string, inputTokens in
 	}
 
 	t.mu.Lock()
+	if t.burnFuseEnabledLocked() && t.burnWouldTripLocked(cost, t.nowUnixLocked()) {
+		t.mu.Unlock()
+		t.trip("burn_rate")
+		if t.shadowMode() {
+			return 0, true
+		}
+		return 0, false
+	}
+	t.mu.Unlock()
+
+	t.mu.Lock()
 	if t.tripped {
 		shadow := t.shadow
 		t.mu.Unlock()
@@ -1265,6 +1285,9 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 	}
 
 	t.spentUSD += cost
+	nowSec := t.nowUnixLocked()
+	t.addBurnChargeLocked(cost, nowSec)
+	burnTrip := t.burnWouldTripLocked(0, nowSec)
 	if countAsSaved {
 		t.shadowSavedUSD += cost
 	}
@@ -1298,6 +1321,8 @@ func (t *Tracker) chargeCost(provider Provider, model string, cost float64) bool
 		}
 	} else if sessionOver {
 		reason = "session_budget"
+	} else if burnTrip {
+		reason = "burn_rate"
 	}
 	ask := reason == "session_budget" && !t.shadow && t.sessionExtension != nil
 	spentNow := t.spentUSD

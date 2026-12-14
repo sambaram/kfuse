@@ -390,7 +390,6 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		NoNet:               *noNet,
 		Audit:               *dryRun || *auditFlag || cfg.Audit,
 		RedactOutput:        *redactOutput,
-		CustomSecrets:       cfg.CustomSecrets,
 		Command:             command,
 		Receipt:             (cfg.Receipt || *forceReceipt) && !*noReceipt,
 		Stdin:               os.Stdin,
@@ -408,6 +407,11 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		Upstreams:           cfg.Upstreams,
 		Allowlist:           cfg.Allowlist,
 		WarnAt:              cfg.WarnAt,
+		MaxHourlyRate:       cfg.MaxHourlyRate,
+		BurnRateMultiplier:  cfg.BurnRateMultiplier,
+		BurnRateWindowSec:   cfg.BurnRateWindowSec,
+		IncidentBufferSize:  cfg.IncidentBufferSize,
+		CustomSecrets:       cfg.CustomSecrets,
 		DowngradeAt:         *downgradeAt,
 		FallbackModel:       *fallbackModel,
 		FallbackInputPer1M:  cfg.FallbackInputPer1M,
@@ -568,6 +572,11 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		Upstreams:           cfg.Upstreams,
 		Allowlist:           cfg.Allowlist,
 		WarnAt:              cfg.WarnAt,
+		MaxHourlyRate:       cfg.MaxHourlyRate,
+		BurnRateMultiplier:  cfg.BurnRateMultiplier,
+		BurnRateWindowSec:   cfg.BurnRateWindowSec,
+		IncidentBufferSize:  cfg.IncidentBufferSize,
+		CustomSecrets:       cfg.CustomSecrets,
 		DowngradeAt:         *downgradeAt,
 		FallbackModel:       *fallbackModel,
 		FallbackInputPer1M:  cfg.FallbackInputPer1M,
@@ -589,3 +598,4 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	return 0
 }
+

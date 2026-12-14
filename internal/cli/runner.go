@@ -55,9 +55,14 @@ type Options struct {
 	Upstreams map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
 	Allowlist []string
-	WarnAt float64
+	WarnAt               float64
+	MaxHourlyRate        float64
+	BurnRateMultiplier   float64
+	BurnRateWindowSec    int
+	IncidentBufferSize   int
+	IncidentDir          string
 	// DowngradeAt and FallbackModel enable automatic model downgrading.
-	DowngradeAt   float64
+	DowngradeAt          float64
 	FallbackModel string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
 	// USD/MTok rate used for models missing from every pricing source.
@@ -232,6 +237,12 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		Upstreams:            opts.Upstreams,
 		Allowlist:            opts.Allowlist,
 		WarnAt:               opts.WarnAt,
+		MaxHourlyRate:        opts.MaxHourlyRate,
+		BurnRateMultiplier:   opts.BurnRateMultiplier,
+		BurnRateWindowSec:    opts.BurnRateWindowSec,
+		IncidentBufferSize:   opts.IncidentBufferSize,
+		IncidentDir:          opts.IncidentDir,
+		CustomSecrets:        opts.CustomSecrets,
 		DowngradeAt:          opts.DowngradeAt,
 		FallbackModel:        opts.FallbackModel,
 		FallbackInputPer1M:   opts.FallbackInputPer1M,

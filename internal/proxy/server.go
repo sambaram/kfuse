@@ -73,7 +73,8 @@ var errIdentityRequestLimit = errors.New("request exceeds inspection limit")
 // session implements it; a nil recorder disables persistence.
 type Recorder interface {
 	RecordSecrets(provider string, findings []scanner.Finding, blocked bool)
-	RecordBudgetTrip(snapshot budget.Snapshot)
+	RecordBudgetTrip(snapshot budget.Snapshot) string
+	RecordPricingDecision(provider, model, tool, summary string, estimatedUSD float64, outcome string)
 	RecordLoopTrip(provider, model, tool string, count int, estimatedCostUSD float64)
 	RecordPreflightReject(provider, model string, estimatedCostUSD float64)
 	RecordShadowSecrets(provider string, findings []scanner.Finding)
@@ -656,6 +657,7 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 		model = modelHintFromPath(route, upstreamPath)
 	}
 	inputTokens := estimateInputTokens(bodyToForward)
+	estUSD := s.tracker.EstimatePreflightUSD(route.PriceProvider(), model, inputTokens)
 	reservation, allowed := s.tracker.PreflightPrice(route.PriceProvider(), model, inputTokens)
 	if !allowed {
 		if s.shadow {
@@ -671,6 +673,9 @@ func (s *Server) filterRequest(w http.ResponseWriter, r *http.Request, route Rou
 			writeBudgetHardStop(w, route.Provider)
 			return 0, false
 		}
+	}
+	if s.recorder != nil {
+		s.recorder.RecordPricingDecision(route.Name, model, "", "preflight", estUSD, "allow")
 	}
 	if model != "" {
 		*r = *r.WithContext(context.WithValue(r.Context(), requestModelKey{}, model))

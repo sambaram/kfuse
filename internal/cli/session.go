@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/alert"
@@ -24,6 +25,7 @@ import (
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
 	"github.com/sambaram/kfuse/internal/stats"
+	"github.com/sambaram/kfuse/pkg/redactor"
 )
 
 // sessionConfig is the shared configuration for a proxied kfuse session.
@@ -42,8 +44,15 @@ type sessionConfig struct {
 	// Upstreams maps OpenAI-compatible aliases to origins served at /<alias>.
 	Upstreams     map[string]string
 	Allowlist     []string
-	WarnAt        float64
-	DowngradeAt   float64
+	WarnAt               float64
+	MaxHourlyRate        float64
+	BurnRateMultiplier   float64
+	BurnRateWindowSec    int
+	IncidentBufferSize   int
+	IncidentDir          string
+	CustomSecrets        []string
+	RedactHarvestDir     string
+	DowngradeAt          float64
 	FallbackModel string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
 	// USD/MTok rate used for models missing from every pricing source.
@@ -134,6 +143,11 @@ type session struct {
 	closeOnce     sync.Once
 	warnStateOnce sync.Once
 	warnAuditOnce sync.Once
+
+	incidents        *incidentRing
+	incidentRedactor *redactor.Redactor
+	incidentDir      string
+	incidentPath     atomic.Value
 }
 
 func newSession(cfg sessionConfig) (*session, error) {
@@ -219,9 +233,23 @@ func newSession(cfg sessionConfig) (*session, error) {
 	}
 	sess.tracker = tracker
 	tracker.SetSessionWarnAt(cfg.WarnAt)
+	if err := tracker.SetBurnFuse(cfg.MaxHourlyRate, cfg.BurnRateMultiplier, cfg.BurnRateWindowSec); err != nil {
+		sess.closeLocalLogs()
+		return nil, err
+	}
 	// Unknown-model pricing notices are one-time and go to the terminal. Live
 	// proxy alerts stay on the session log so a full-screen agent keeps stderr.
 	tracker.SetWarn(sess.ui)
+	sess.incidentDir = cfg.IncidentDir
+	sess.incidents = newIncidentRing(cfg.IncidentBufferSize)
+	if cfg.IncidentBufferSize > 0 {
+		harvestDir := cfg.RedactHarvestDir
+		if harvestDir == "" {
+			harvestDir, _ = os.Getwd()
+		}
+		secrets := redactor.Harvest(harvestDir, nil)
+		sess.incidentRedactor = redactor.New(redactor.Options{Secrets: secrets, Patterns: cfg.CustomSecrets})
+	}
 	if sess.ledger != nil {
 		// Let a running session observe `kfuse topup` without a restart while
 		// keeping the hot path entirely in memory.
@@ -753,6 +781,10 @@ func (s *session) RecordGuardrail(provider, model, ruleID string, shadow bool) {
 		Model:       model,
 		ActionTaken: ruleID,
 	})
+	s.RecordPricingDecision(provider, model, ruleID, "", 0, "deny")
+	if incidentFlushRule(ruleID) {
+		s.flushIncidents(ruleID)
+	}
 }
 
 // RecordBudgetWarning notifies webhook listeners of a one-time soft threshold.
@@ -763,8 +795,24 @@ func (s *session) RecordBudgetWarning(warning budget.SoftWarning) {
 	s.notify("budget_warning", warning.SpentUSD, warning.LimitUSD)
 }
 
+// RecordPricingDecision records a priced request or denial in the incident ring.
+func (s *session) RecordPricingDecision(provider, model, tool, summary string, estimatedUSD float64, outcome string) {
+	_ = provider
+	if s == nil || s.incidents == nil {
+		return
+	}
+	s.incidents.push(s.incidentRedactor, IncidentNote{
+		Time:         time.Now().UTC(),
+		Model:        model,
+		Tool:         tool,
+		Summary:      summary,
+		EstimatedUSD: estimatedUSD,
+		Outcome:      outcome,
+	})
+}
+
 // RecordBudgetTrip persists the hard-stop counter and audit event.
-func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
+func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) string {
 	if s.ledger != nil {
 		s.ledger.RecordBudgetTrip()
 		if err := s.ledger.Flush(); err != nil {
@@ -775,11 +823,21 @@ func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
 			s.warnState(err)
 		}
 	}
-	switch snapshot.TripReason {
+	ruleID := snapshot.TripReason
+	if ruleID == "" {
+		ruleID = "session_budget"
+	}
+	switch ruleID {
 	case "daily_budget":
 		s.notify("daily_budget", snapshot.DailySpentUSD, snapshot.DailyLimitUSD)
 		s.addStats(stats.Delta{BlockedRuns: 1})
-	case "", "session_budget":
+	case "burn_rate":
+		s.notify("burn_rate", snapshot.SpentUSD, snapshot.LimitUSD)
+		s.addStats(stats.Delta{BlockedRuns: 1})
+	case "session_budget":
+		s.notify("budget", snapshot.SpentUSD, snapshot.LimitUSD)
+		s.addStats(stats.Delta{BlockedRuns: 1})
+	default:
 		s.notify("budget", snapshot.SpentUSD, snapshot.LimitUSD)
 		s.addStats(stats.Delta{BlockedRuns: 1})
 	}
@@ -790,6 +848,7 @@ func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) {
 		EstimatedCostUSD: snapshot.SpentUSD,
 		ActionTaken:      "hard_stop",
 	})
+	return s.flushIncidents(ruleID)
 }
 
 // RecordLoopTrip persists the loop counter and a conservative estimate of the
@@ -824,11 +883,13 @@ func (s *session) RecordLoopTrip(provider, model, tool string, count int, estima
 		EstimatedCostUSD: saved,
 		ActionTaken:      "hard_stop",
 	})
+	s.flushIncidents("retry_loop")
 }
 
 // RecordPreflightReject persists the conservative input-cost estimate that a
 // pre-flight hard stop prevented from reaching upstream.
 func (s *session) RecordPreflightReject(provider, model string, estimatedCostUSD float64) {
+	s.RecordPricingDecision(provider, model, "", "preflight", estimatedCostUSD, "deny")
 	if estimatedCostUSD <= 0 {
 		return
 	}
@@ -853,6 +914,7 @@ func (s *session) receiptData() receipt.Data {
 		SessionLimitUSD: snapshot.LimitUSD,
 		DailySpendUSD:   snapshot.DailySpentUSD,
 		DailyLimitUSD:   snapshot.DailyLimitUSD,
+		IncidentLogPath: s.lastIncidentPath(),
 	}
 	if s.ledger != nil {
 		ledger := s.ledger.Snapshot()

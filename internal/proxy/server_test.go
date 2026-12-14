@@ -1455,10 +1455,14 @@ func (r *captureRecorder) RecordSecrets(provider string, findings []scanner.Find
 
 func (r *captureRecorder) RecordBudgetWarning(warning budget.SoftWarning) {}
 
-func (r *captureRecorder) RecordBudgetTrip(snapshot budget.Snapshot) {
+func (r *captureRecorder) RecordBudgetTrip(snapshot budget.Snapshot) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.trips = append(r.trips, snapshot)
+	return ""
+}
+
+func (r *captureRecorder) RecordPricingDecision(provider, model, tool, summary string, estimatedUSD float64, outcome string) {
 }
 
 func (r *captureRecorder) RecordLoopTrip(provider, model, tool string, count int, estimatedCostUSD float64) {

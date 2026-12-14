@@ -76,6 +76,10 @@ const localConfigTemplate = `# kfuse project overrides
 #   - .kfuse.yaml
 # One-time stderr warning at this fraction of budget. 0 disables.
 warn_at: 0.5
+# max_hourly_rate: 0
+# burn_rate_multiplier: 0
+# burn_rate_window_sec: 300
+# incident_buffer_size: 15
 # downgrade_at: 0
 # fallback_model: ""
 # webhook_url: ""
@@ -401,6 +405,10 @@ func writeDefaultConfig(path string) (bool, error) {
 # Created by "kfuse init". Command-line flags override these values.
 budget: %s
 warn_at: 0.5 # one-time stderr warning at this fraction of budget; 0 disables
+# max_hourly_rate: 0
+# burn_rate_multiplier: 0
+# burn_rate_window_sec: 300
+# incident_buffer_size: 15
 daily_budget: 0.00
 mode: redact
 # mode: shadow runs every guard passively without blocking or rewriting.
@@ -636,3 +644,4 @@ func printSetupSnippets(w io.Writer, port int, goos string) {
 	fmt.Fprintf(w, "  Custom     : %s/custom/<name>  (configure custom_upstreams)\n", base)
 	fmt.Fprintf(w, "  Alias      : %s/<alias>  (configure upstreams)\n", base)
 }
+
