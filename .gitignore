@@ -20,3 +20,5 @@ coverage.out
 Thumbs.db
 .idea/
 .vscode/
+
+.reference/
