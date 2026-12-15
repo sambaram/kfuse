@@ -1,6 +1,6 @@
 # kfuse
 
-A local Go binary that caps agent spend, stops retry loops, and rejects tool calls before they run.
+Local spend, loop, secret, and egress controls for AI coding agents.
 
 ![Release v0.3.6](https://img.shields.io/badge/release-v0.3.6-2ea44f)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
@@ -11,103 +11,86 @@ Never wake up to a $200 Claude Code bill.
 
 ![kfuse catching spend, dangerous tool calls, and secret leaks](assets/demo.gif)
 
-```bash
-brew install sambaram/tap/kfuse
-kfuse -- claude
-```
+## Quickstart
 
-No account, daemon, telemetry, or config file is required. A zero-config run uses a $10.00 session cap and a $15.00 daily cap in `redact` mode.
-
-## What it stops
-
-- **Runaway spend and retry loops.** Session and daily caps apply mid-stream. Repeated payloads and repeated edits to one file trip the loop breaker.
-- **Destructive tool calls before they run.** Shell and path checks hold the provider stream. A denied block never reaches the client executor.
-- **Credential and network leaks.** Credential env vars are scrubbed, secrets are redacted on the stream, and child HTTP(S) goes through an outbound allowlist.
-
-## Install & Quickstart
-
-| Method | Command |
+| Install | Command |
 | --- | --- |
 | Homebrew | `brew install sambaram/tap/kfuse` |
 | Script | `curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/install.sh \| sh` |
 | Go | `go install github.com/sambaram/kfuse/cmd/kfuse@latest` |
 | Source | `go build -trimpath -o kfuse ./cmd/kfuse` |
 
-Homebrew is macOS and Linux. The script verifies SHA-256 and does not need sudo. `go install` needs Go 1.26+. Source builds are `CGO_ENABLED=0` for linux/darwin amd64 and arm64.
+The install script targets macOS and Linux and verifies the archive's SHA-256. `go install` and source builds require Go 1.26.0 or newer (`go.mod`).
 
 ```bash
-kfuse init
-kfuse --no-net -- claude
-kfuse --dry-run -- claude
-kfuse receipt --share
+kfuse -- claude
 ```
 
-## Minimal policy
+No config file is required: this uses a $10.00 session cap, a $15.00 daily cap, and `redact` mode.
+
+## What it stops
+
+- **Spend and loops.** Hard session and persistent daily USD caps return HTTP 429 before upstream; repeated request or tool fingerprints trip the loop breaker.
+- **Pre-exec SSE tools.** Completed tool blocks are held up to 256 KiB, then released or replaced with a text denial before the client receives an executable call.
+- **Secrets and egress.** Credential env vars are scrubbed, outbound secrets are redacted by default, and child HTTP(S) is sent through a loopback allowlist proxy.
+
+## Minimal `.kfuse.yaml`
 
 ```yaml
-# .kfuse.yaml
-budget: 5.00
+budget: 2.00 # built-in when a config file exists
 daily_budget: 15.00
+mode: redact
 loop_threshold: 3
 guardrails: true
-deny_paths:
-  - .github/workflows/
 sandbox: auto
 no_net: false
 ```
 
-The nearest `.kfuse.yaml` overrides `~/.kfuse/config.yaml`. CLI flags still win. Full key table: [docs/configuration.md](docs/configuration.md).
+The nearest `.kfuse.yaml` overlays `~/.kfuse/config.yaml`; CLI flags still win. See [configuration](docs/configuration.md) for every key and the full precedence order.
 
 ## How it works
 
 ```text
-coding agent (child process)
-        |
-        | Linux Landlock, or macOS Seatbelt
-        | writes limited to the workspace, /tmp, and /dev
-        | credential env vars removed before exec
-        |
-        v
-   127.0.0.1
-        |
-        +-- provider API, kfuse reverse proxy
-        |     1. Budget cap
-        |     2. Loop breaker
-        |     3. Pre-exec SSE tool firewall
-        |     4. Streaming secret redactor
-        |
-        +-- child HTTP(S), netguard forward proxy
-              5. Outbound domain allowlist
+agent child
+  |-- scrubbed env + kernel sandbox (where supported)
+  |-- provider API --> loopback reverse proxy --> providers
+  |                      budget / loops / secrets / SSE tools
+  `-- HTTP(S) ------> loopback forward proxy --> allowlist
 ```
 
-Two layers, and they fail separately.
+1. **HTTP stream guard.** The loopback reverse proxy enforces spend and loops before egress, scans and redacts secrets, accounts usage, and holds open SSE tool blocks (up to 256 KiB) until released or denied.
+2. **Process and network containment.** Credential-like env vars are scrubbed before exec; enforcing `sandbox` uses Landlock on Linux or Seatbelt on macOS; proxy variables route child HTTP(S) through the loopback allowlist.
 
-1. **HTTP-stream guard.** The provider response is inspected before the client receives a completed tool block. `text_delta` lines forward as soon as the SSE line completes. Only an open tool block is held, up to 256 KiB.
-2. **OS and network containment.** Landlock or Seatbelt limits writes to the workspace, `/tmp`, and `/dev`. Credential env vars are scrubbed. Child HTTP(S) points at a loopback allowlist.
+## Limits
 
-Limits:
+- **Proxy coverage.** The HTTP guard sees only traffic sent to kfuse's proxy endpoints. The egress allowlist is advisory when a client ignores the injected proxy environment variables; `--no-net` adds kernel enforcement where available.
+- **Windows:** no kernel sandbox. `auto` warns, scrubs the environment, and keeps the egress allowlist; `--sandbox enforce` and `--no-net` refuse to start.
+- **Linux kernel fallback:** kernels older than 5.13 warn and continue unless `KFUSE_SANDBOX_REQUIRED=1`. After 50,000 workspace entries, Landlock grants the whole workspace and stops excluding denied paths individually.
+- **Environment-only auth:** `ANTHROPIC_AUTH_TOKEN` and `OPENAI_API_KEY` must be named in `env_allowlist` when the child needs them. kfuse forwards `Authorization` and does not mint credentials.
+- Outbound `CONNECT` allowlisting validates the tunnel destination host without TLS termination; HTTP/2 connection coalescing across shared SAN certificates on the same IP is not inspected per request.
 
-- The agent must use the proxy endpoints kfuse injects. The egress proxy is advisory for clients that ignore `HTTP_PROXY` unless `--no-net` is on with a kernel backend.
-- Windows has no kernel sandbox. Auto mode scrubs the environment and prints that the kernel sandbox is unavailable. `--sandbox enforce` and `--no-net` refuse to start.
-- Kernels older than 5.13 warn and continue unless `KFUSE_SANDBOX_REQUIRED=1`. Landlock falls back to a whole-workspace grant above 50,000 entries.
-- Token-only auth (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`) must be named in `env_allowlist`. kfuse forwards `Authorization` and does not mint credentials.
-
-Details: [docs/sandboxing.md](docs/sandboxing.md).
-
-## IDE & OpenAI-compatible clients
+## IDE / OpenAI-compatible mode
 
 ```bash
 kfuse serve --port 8787
 ```
 
-Point the client at `http://127.0.0.1:8787/anthropic` or `http://127.0.0.1:8787/openai/v1`. Routes, aliases, and dynamic hosts: [docs/clients.md](docs/clients.md).
+`kfuse serve` binds `127.0.0.1`. Flags: `--port` (`8787`), `--budget` (no config: $10.00; built-in: $2.00), `--daily-budget` (`15.00`; `0` disables), `--mode redact|block|shadow` (`redact`), `--shadow` (force `shadow`), `--downgrade-at` (`0` disables), `--fallback-model` (`""`), `--upstream` (explicit upstream origin for `/anthropic` and `/openai`), `--offline` (default `false`).
 
-## Docs & License
+Base URLs:
 
-- [Architecture](docs/architecture.md)
-- [Sandboxing](docs/sandboxing.md)
-- [Configuration](docs/configuration.md)
-- [Benchmarks](docs/benchmarks.md)
-- [Clients](docs/clients.md)
-- [MIT](LICENSE)
-- [Teams](https://kfuse.dev/teams) ([founder@kfuse.dev](mailto:founder@kfuse.dev))
+```text
+http://127.0.0.1:8787/anthropic
+http://127.0.0.1:8787/openai/v1
+http://127.0.0.1:8787/gemini
+http://127.0.0.1:8787/openrouter
+http://127.0.0.1:8787/grok/v1
+http://127.0.0.1:8787/deepseek/v1
+http://127.0.0.1:8787/upstream/{host}/v1
+http://127.0.0.1:8787/custom/{name}/...
+http://127.0.0.1:8787/{alias}/v1
+```
+
+## Docs
+
+[Configuration](docs/configuration.md) · [Clients](docs/clients.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Sandboxing](docs/sandboxing.md) · [Benchmarks](docs/benchmarks.md) · [MIT License](LICENSE) · [founder@kfuse.dev](mailto:founder@kfuse.dev)
