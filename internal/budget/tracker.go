@@ -589,7 +589,11 @@ func lookupPricing(prices map[string]ModelPrice, keys ...string) (ModelPrice, bo
 	if len(prices) == 0 {
 		return ModelPrice{}, false
 	}
-	seen := make(map[string]struct{}, len(keys)*2)
+	seenCap := len(keys)
+	if len(keys) <= math.MaxInt/2 {
+		seenCap = len(keys) * 2
+	}
+	seen := make(map[string]struct{}, seenCap)
 	for _, key := range keys {
 		for _, candidate := range pricingKeyVariants(key) {
 			if candidate == "" {
