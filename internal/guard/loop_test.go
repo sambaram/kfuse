@@ -562,14 +562,14 @@ func TestSmartModeFileEditCountsArePerFilePath(t *testing.T) {
 	}
 }
 
-func TestSuccessfulCommandResetsFileEditCounter(t *testing.T) {
+func TestSuccessfulCommandDoesNotResetFileEditCounter(t *testing.T) {
 	clock := startClock()
 	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
 	edit := func(version int) []byte {
 		args := fmt.Sprintf(`{"file_path":"internal/api/handler.go","content":"v%d"}`, version)
 		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
 	}
-	success := toolCallBody("claude-sonnet-5", "Bash", `{"command":"go test ./..."}`, "ok", false)
+	success := toolCallBody("claude-sonnet-5", "Bash", `{"command":"echo ok"}`, "ok", false)
 
 	for i := 0; i < FileEditTripCount-1; i++ {
 		detector.Observe(edit(i))
@@ -577,13 +577,8 @@ func TestSuccessfulCommandResetsFileEditCounter(t *testing.T) {
 	if _, tripped := detector.Observe(success); tripped {
 		t.Fatal("a successful command tripped the breaker")
 	}
-	for i := 0; i < FileEditTripCount-1; i++ {
-		if _, tripped := detector.Observe(edit(100 + i)); tripped {
-			t.Fatal("file-edit counter was not reset by the successful command")
-		}
-	}
-	if _, tripped := detector.Observe(edit(200)); !tripped {
-		t.Fatal("six edits after the reset should trip")
+	if _, tripped := detector.Observe(edit(100)); !tripped {
+		t.Fatal("a successful command cleared the file-edit counter")
 	}
 }
 
@@ -616,13 +611,29 @@ func TestFileEditCounterExpiresWithWindow(t *testing.T) {
 		detector.Observe(edit(i))
 	}
 	clock.Advance(DefaultWindow + time.Second)
+	if _, tripped := detector.Observe(edit(100)); !tripped {
+		t.Fatal("the short payload window expired a file-edit streak")
+	}
+}
+
+func TestFileEditCounterExpiresAfterFifteenMinutes(t *testing.T) {
+	clock := startClock()
+	detector := New(Config{Threshold: 10, Window: DefaultWindow, Mode: ModeSmart, Now: clock.Now})
+	edit := func(version int) []byte {
+		args := fmt.Sprintf(`{"file_path":"main.go","content":"v%d"}`, version)
+		return toolCallBody("claude-sonnet-5", "write_file", args, "ok", false)
+	}
+	for i := 0; i < FileEditTripCount-1; i++ {
+		detector.Observe(edit(i))
+	}
+	clock.Advance(FileEditWindow + time.Second)
 	for i := 0; i < FileEditTripCount-1; i++ {
 		if _, tripped := detector.Observe(edit(100 + i)); tripped {
-			t.Fatal("expired file edits still counted")
+			t.Fatal("file edits older than 15 minutes still counted")
 		}
 	}
 	if _, tripped := detector.Observe(edit(200)); !tripped {
-		t.Fatal("six edits inside a fresh window should trip")
+		t.Fatal("eight edits inside a fresh 15 minute window should trip")
 	}
 }
 

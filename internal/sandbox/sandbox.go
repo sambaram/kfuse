@@ -68,6 +68,29 @@ func NewConfig(workspace, mode string) (Config, error) {
 	return Config{Workspace: workspace, Mode: parsed, ScrubEnv: true}, nil
 }
 
+// ResolveLaunch picks the sandbox mode for one child. Auto enforces where a
+// kernel backend exists. On a platform without one, auto warns and continues,
+// while --no-net or an explicit enforce request refuses to start.
+func ResolveLaunch(requested string, supported, noNet bool) (mode string, note string, err error) {
+	req := strings.ToLower(strings.TrimSpace(requested))
+	if req == "" {
+		req = "auto"
+	}
+	if req == "auto" {
+		if supported {
+			return string(ModeEnforce), "", nil
+		}
+		if noNet {
+			return "", "", fmt.Errorf("refusing to start: --no-net needs a kernel sandbox and this platform has none")
+		}
+		return string(ModeOff), "[KFUSE] kernel sandbox unavailable on this platform; environment scrubbing and the egress allowlist still apply", nil
+	}
+	if !supported && req == string(ModeEnforce) {
+		return "", "", fmt.Errorf("refusing to start: --sandbox enforce has no kernel backend on this platform")
+	}
+	return req, "", nil
+}
+
 // ParseMode validates a sandbox mode.
 func ParseMode(raw string) (Mode, error) {
 	switch Mode(strings.ToLower(strings.TrimSpace(raw))) {

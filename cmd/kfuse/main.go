@@ -72,7 +72,7 @@ Endpoints for serve (default port 8787):
 
 Optional config (~/.kfuse/config.yaml):
   budget: 2.00
-  daily_budget: 0.00               # 0 disables the persistent daily cap
+  daily_budget: 15.00              # explicit 0 disables the persistent daily cap
   mode: redact
   downgrade_at: 0.00               # 0-1 ratio; 0 disables auto-downgrade
   fallback_model: ""               # cheaper model used after the threshold
@@ -145,7 +145,7 @@ Flags:
   --budget USD        hard session spend limit (config default: 2.00;
                       $10.00 when no config file exists)
   --daily-budget USD  hard local-day spend limit across kfuse processes
-                      (0 disables; config default: 0)
+                      (0 disables; config default: 15.00)
   --mode redact       replace secrets and allow the request (default)
   --mode block        refuse requests containing secrets with HTTP 403
   --mode shadow       passive dry-run; never blocks or rewrites requests
@@ -190,7 +190,7 @@ Flags:
   --budget USD        hard session spend limit (config default: 2.00;
                       $10.00 when no config file exists)
   --daily-budget USD  hard local-day spend limit across kfuse processes
-                      (0 disables; config default: 0)
+                      (0 disables; config default: 15.00)
   --mode redact       replace secrets and allow the request (default)
   --mode block        refuse requests containing secrets with HTTP 403
   --mode shadow       passive dry-run; never blocks or rewrites requests
@@ -354,14 +354,13 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	if *dryRun || *auditFlag || cfg.Audit {
 		mode = scanner.ModeShadow
 	}
-	resolvedSandbox := strings.ToLower(strings.TrimSpace(*sandboxMode))
-	if resolvedSandbox == "auto" || resolvedSandbox == "" {
-		if sandbox.Supported() {
-			resolvedSandbox = string(sandbox.ModeEnforce)
-		} else {
-			resolvedSandbox = string(sandbox.ModeOff)
-			fmt.Fprintln(stderr, "[KFUSE] kernel sandbox unavailable on this platform; environment scrubbing and the egress allowlist still apply")
-		}
+	resolvedSandbox, sandboxNote, sandboxErr := sandbox.ResolveLaunch(*sandboxMode, sandbox.Supported(), *noNet)
+	if sandboxErr != nil {
+		fmt.Fprintf(stderr, "kfuse: %v\n", sandboxErr)
+		return 2
+	}
+	if sandboxNote != "" {
+		fmt.Fprintln(stderr, sandboxNote)
 	}
 	if _, err := sandbox.ParseMode(resolvedSandbox); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
@@ -598,4 +597,3 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	return 0
 }
-
