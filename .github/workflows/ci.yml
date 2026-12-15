@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test and verify installer
@@ -36,6 +40,12 @@ jobs:
             GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 \
               go build -trimpath -o /dev/null ./cmd/kfuse
           done
+
+      - name: Build Linux binary for verification
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/kfuse-linux ./cmd/kfuse
+
+      - name: Verify Linux binary
+        run: sh scripts/verify-linux.sh ./bin/kfuse-linux
 
       - name: Verify install script
         run: make install-script

@@ -1,0 +1,65 @@
+name: repo-hygiene
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Docs links and secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check relative markdown links
+        run: |
+          python3 <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(".").resolve()
+          md_files = [root / "README.md", *sorted((root / "docs").glob("**/*.md"))]
+          link_re = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
+          failures = []
+
+          for md_path in md_files:
+              if not md_path.is_file():
+                  continue
+              base = md_path.parent
+              text = md_path.read_text(encoding="utf-8")
+              for match in link_re.finditer(text):
+                  href = match.group(2).strip()
+                  if href.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if href.startswith("#"):
+                      continue
+                  path_part = href.split("#", 1)[0]
+                  if not path_part:
+                      continue
+                  target = (base / path_part).resolve()
+                  if not target.exists():
+                      failures.append(f"{md_path.relative_to(root)}: missing target for {href!r} ({target})")
+
+          if failures:
+              print("Broken relative markdown links:", file=sys.stderr)
+              for line in failures:
+                  print(line, file=sys.stderr)
+              sys.exit(1)
+          print("All checked markdown links resolve on disk.")
+          PY
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
