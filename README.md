@@ -2,7 +2,7 @@
 
 A local Go binary that caps agent spend, stops retry loops, and rejects tool calls before they run.
 
-![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-2ea44f)
+![Release v0.3.5](https://img.shields.io/badge/release-v0.3.5-2ea44f)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sambaram/kfuse)](https://goreportcard.com/report/github.com/sambaram/kfuse)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
