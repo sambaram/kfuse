@@ -1,0 +1,40 @@
+name: bench
+
+on:
+  pull_request:
+    paths:
+      - pkg/redactor/**
+      - internal/proxy/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  redactor:
+    name: Stream redactor benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: true
+
+      - name: Benchmark stream redactor
+        run: |
+          go test -run=^$ -bench=BenchmarkStreamRedactor -benchmem -count=3 ./pkg/redactor/ | tee bench.txt
+          {
+            echo '### Stream redactor benchmarks'
+            echo
+            echo '```'
+            cat bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
