@@ -39,6 +39,16 @@ matching is treated as a fast pre-filter, never as the security boundary.
   provider but does not mint credentials, so scrubbing them unconditionally
   would break a purely env-based login.
 
+## Platform notes
+
+- **Linux.** Landlock ruleset installed by a re-exec helper between fork and exec. Writes are limited to the workspace, `/tmp`, and `/dev`. `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/opt`, and `/proc` stay read-only. Denied paths are excluded per entry, symlinks are skipped, and an ancestor of the workspace is never granted over it. With `--no-net` and ABI ≥ 4, TCP egress is confined to the kfuse proxy port and bind is denied.
+- **macOS.** A generated Seatbelt profile is preflighted with `sandbox-exec`, then applied to the child with `deny default`. Writes are limited to the workspace, `/tmp`, `/private/tmp`, and a few `/dev` nodes. Explicit denies come after the allows.
+- **Windows.** No kernel backend. `--sandbox auto` scrubs the environment, keeps the allowlist, and prints that the kernel sandbox is unavailable. `--sandbox enforce` and `--no-net` refuse to start. The child is placed in a job with kill-on-close when the OS allows it.
+- **Egress.** The child gets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and lowercase equivalents pointing at `127.0.0.1`. Defaults allow loopback, GitHub, the Go module proxy, npm, PyPI, Anthropic, and OpenAI. Anything else receives `403` with a three-line tripwire. Cloud metadata (`169.254.169.254`) is never allowlisted.
+- **Redaction.** Outbound request bodies go through the JSON-aware scanner (`[REDACTED_BY_KFUSE]`, including base64 payloads). `--redact-output` streams the child's stdout and stderr through `pkg/redactor`, which emits deterministic `[REDACTED_N]` tokens, keeps JSON and SSE valid, and passes binary streams through untouched. Throughput is in [benchmarks.md](benchmarks.md).
+
+`--sandbox auto` enforces where a kernel backend exists. `KFUSE_SANDBOX_REQUIRED=1` turns a missing Linux backend into a hard failure instead of a warning.
+
 ## Verification
 
 ```sh

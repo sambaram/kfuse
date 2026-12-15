@@ -23,7 +23,7 @@ built-in default is `2.00` (`kfuse init` writes `5.00` into its template).
 ```yaml
 budget: 5.00
 warn_at: 0.5              # one-time stderr warning at this fraction of budget; 0 disables
-daily_budget: 10.00       # 0 disables the persistent daily cap
+daily_budget: 15.00       # explicit 0 disables the persistent daily cap
 mode: redact              # redact, block, or shadow
 port: 8787
 
@@ -80,6 +80,61 @@ line number.
 `kfuse init --local` writes a commented template with mode `0600`. It skips the
 global config and workspace guard files, and never overwrites an existing
 `.kfuse.yaml`.
+
+## Keys
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `budget` | `2.00` (`10.00` with no config) | Hard session cap in USD. `kfuse init` writes `5.00` into its template. |
+| `daily_budget` | `15.00` | Hard local-day cap across processes; explicit `0` disables |
+| `loop_threshold` | `3` | Repeated fingerprints in the window before a hard stop; `0` disables |
+| `guardrails` | `true` | Pre-execution tool firewall; `false` forwards completed tool calls unchanged |
+| `deny_shell` | built-ins | Extra destructive phrases; empty keeps context-aware checks |
+| `deny_paths` | `.github/workflows/`, `.git/`, `.kfuse.yaml` | Paths the tool firewall refuses |
+| `allowed_domains` | safe registry list | Egress allowlist for the child proxy; empty uses the defaults |
+| `sandbox` | `auto` | `auto`, `off`, `warn`, or `enforce` (Landlock / Seatbelt) |
+| `no_net` | `false` | Deny every non-loopback destination |
+| `scrub_env` | `true` | Strip credential env vars before `exec` |
+| `env_allowlist` | empty | Variable names that survive scrubbing |
+| `custom_secrets` | empty | Extra regexes for output redaction |
+| `mode` | `redact` | `redact`, `block`, `shadow` (aliases: `enforce` → block, `audit` → shadow) |
+| `night_mode` | `false` | Floor session budget at $50, `loop_threshold: 2`, guardrails on, `on_limit: block`. A disabled daily cap is set to `15.00`. |
+| `on_limit` | `block` | `block`, or `ask` for a $5 interactive top-up |
+| `warn_at` | `0.5` | One-time stderr warning when session spend crosses this fraction of `budget`; `0` disables |
+| `max_hourly_rate` | `0` | Hard USD/hour ceiling from recent spend; `0` disables |
+| `burn_rate_multiplier` | `0` | Trips when projected USD/hour exceeds this multiple of steady spend; `0` disables |
+| `burn_rate_window_sec` | `300` | Seconds of spend history for burn-rate projection |
+| `incident_buffer_size` | `15` | Per-session incident ring capacity; `0` disables flush |
+| `upstreams` | empty | `/<alias>/...` OpenAI-compatible routes, e.g. `my-vllm: http://127.0.0.1:8000` |
+| `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget`, `burn_rate`, `budget_warning` |
+
+Also supported: `loop_window_sec` (default `60`), `loop_mode` (`smart`, `content-free`, `exact`), `port` (default `8787`), `receipt`, `auto_update_pricing`, `offline`, `downgrade_at`/`fallback_model`, `fallback_input_per_1m`/`fallback_output_per_1m`, `model_pricing`, `custom_upstreams`, `anthropic_upstream` and friends, and `audit`.
+
+An empty `deny_shell` keeps the built-in context-aware checks. An empty `deny_paths` protects workflow files, `.git/`, and `.kfuse.yaml` in the proxy layer. The kernel sandbox additionally withholds `.env`, `.env*`, `*.pem`, `*id_rsa*`, `.ssh/`, `.aws/`, and `.kube/` by default, and never grants `$HOME`.
+
+`on_limit: ask` pauses an interactive session at the cap: `Hit session cap ($X/$Y). Press [Enter] to add $5.00 and continue, or 'q' to stop:`. `night_mode` forces `on_limit: block` so an unattended run never waits on a prompt.
+
+```yaml
+budget: 10.00
+daily_budget: 25.00
+loop_threshold: 5
+guardrails: true
+mode: redact
+sandbox: auto
+no_net: false
+scrub_env: true
+env_allowlist:
+  - ANTHROPIC_AUTH_TOKEN
+allowed_domains:
+  - registry.npmjs.org
+custom_secrets:
+  - "corp-[0-9a-f]{32}"
+on_limit: block
+night_mode: false
+upstreams:
+  my-vllm: http://127.0.0.1:8000
+webhook_url: ""
+```
 
 ## Environment variables
 
@@ -302,6 +357,27 @@ Destructive shell checks are context-aware and use three tiers:
 `destructive_shell`. `deny_paths` wins over every tier, so `rm -rf .git` is
 reported as `protected_path`. The workspace root is the directory kfuse was
 started in; `guard.Policy.WorkspaceRoot` overrides it for embedders.
+
+The same checks cover the forms a client actually sends:
+
+- Wrapped commands (`bash -lc`, `sh -c`, `powershell -Command`, `cmd /c`) are re-tokenized. Malformed quoting, substitutions, newlines, `eval`, and `--encodedcommand` fail closed.
+- `deny_paths` applies to `Read`, `Edit`, `Write`, `MultiEdit`, `Grep`, `Glob`, `LS`, and equivalents. A literal path, a glob such as `.e?v`, an inline `python3 -c`, or a redirect aimed at a protected file is refused before the client can run it.
+- A broad search whose query hunts for keys, `.env`, or file names like `id_rsa` is blocked. Anything a permitted search returns is scrubbed on the way back out (`[REDACTED_BY_KFUSE]`).
+- Smart mode tracks consecutive failures per tool. Varied arguments that fail with the same normalized error share a signature. Transient upstream failures get jittered backoff from 250 ms to 2 s instead of a hard stop. Eight edits to one file inside 15 minutes trip. A successful shell command does not clear that counter.
+
+SSE tool blocks are held up to 256 KiB, then denied blocks become a plain assistant turn (`end_turn` on Anthropic, `finish_reason: stop` on OpenAI).
+
+### Presets
+
+```bash
+kfuse init --list-presets
+kfuse init --preset nextjs
+kfuse init --preset python-ml
+kfuse init --preset strict-prod
+kfuse init --local
+```
+
+Presets are compiled into the binary from `presets/`. `kfuse receipt --share` prints session and total spend, estimated savings, threats blocked, secrets redacted, and an install footer. Cumulative counters live in `~/.kfuse/stats.json`. Exit codes and `SIGINT`/`SIGTERM` are forwarded.
 
 ## Workspace `.env` canary
 

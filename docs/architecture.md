@@ -262,3 +262,16 @@ disabled in config or with `offline: true` / `--offline`.
 - Authentication headers and Gemini's `?key=` are excluded from scanning.
 - Content lengths are recalculated after every rewrite.
 - Control-plane failures fail open to local enforcement.
+
+## Development
+
+```bash
+go vet ./...
+go test -race ./...
+go build -trimpath ./cmd/kfuse
+
+# real-kernel sandbox proof (WSL or a Linux host)
+sh scripts/verify-linux.sh ./bin/kfuse-linux
+```
+
+Release builds are `CGO_ENABLED=0` for linux/amd64, linux/arm64, darwin/amd64, and darwin/arm64.
