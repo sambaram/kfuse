@@ -14,12 +14,12 @@ import (
 
 // IncidentNote is one sanitized decision in the per-session incident ring.
 type IncidentNote struct {
-	Time          time.Time `json:"time"`
-	Model         string    `json:"model,omitempty"`
-	Tool          string    `json:"tool,omitempty"`
-	Summary       string    `json:"summary,omitempty"`
-	EstimatedUSD  float64   `json:"estimated_usd,omitempty"`
-	Outcome       string    `json:"outcome"`
+	Time         time.Time `json:"time"`
+	Model        string    `json:"model,omitempty"`
+	Tool         string    `json:"tool,omitempty"`
+	Summary      string    `json:"summary,omitempty"`
+	EstimatedUSD float64   `json:"estimated_usd,omitempty"`
+	Outcome      string    `json:"outcome"`
 }
 
 type incidentRing struct {
@@ -45,7 +45,8 @@ func (r *incidentRing) push(red *redactor.Redactor, note IncidentNote) {
 	note.Model = red.RedactString(note.Model)
 	note.Tool = red.RedactString(note.Tool)
 	note.Summary = red.RedactString(note.Summary)
-	if note.Summary == "" && note.Model == "" && note.Tool == "" {
+	note.Outcome = red.RedactString(note.Outcome)
+	if note.Summary == "" && note.Model == "" && note.Tool == "" && note.Outcome == "" {
 		return
 	}
 	r.mu.Lock()

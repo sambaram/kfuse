@@ -33,7 +33,7 @@ func TestIncidentFlushRedactsSecret(t *testing.T) {
 		Time:    time.Now().UTC(),
 		Tool:    "bash",
 		Summary: "run with " + secret,
-		Outcome: "deny",
+		Outcome: "deny " + secret,
 	})
 	s := &session{incidents: ring, incidentRedactor: red, incidentDir: dir, live: os.Stderr}
 	s.flushIncidents("burn_rate")

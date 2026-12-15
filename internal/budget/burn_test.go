@@ -1,4 +1,4 @@
-﻿package budget
+package budget
 
 import (
 	"testing"
@@ -63,6 +63,34 @@ func TestBurnFuseDisabledNeverTrips(t *testing.T) {
 		if tracker.ChargeUSD(ProviderOpenAI, "m", 10) {
 			t.Fatal("disabled fuse tripped")
 		}
+	}
+}
+
+func TestBurnFuseRejectsZeroWindowWhenEnabled(t *testing.T) {
+	tracker, err := NewTracker(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.SetBurnFuse(1, 0, 0); err == nil {
+		t.Fatal("enabled fuse accepted a zero window")
+	}
+	if err := tracker.SetBurnFuse(0, 2, 0); err == nil {
+		t.Fatal("enabled multiplier accepted a zero window")
+	}
+	if err := tracker.SetBurnFuse(0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBurnBucketNegativeClockDoesNotPanic(t *testing.T) {
+	tracker := testBurnTracker(t, 10, 0)
+	tracker.SetBurnClockForTest(-3)
+	if tracker.ChargeUSD(ProviderOpenAI, "m", 0.0001) {
+		t.Fatal("tiny charge at a negative clock tripped")
+	}
+	tracker.SetBurnClockForTest(-3)
+	if !tracker.ChargeUSD(ProviderOpenAI, "m", 1) {
+		t.Fatal("large charge at a negative clock did not trip")
 	}
 }
 

@@ -47,6 +47,13 @@ fallback_model: ""
 # Unknown-model fallback rates (USD per 1M tokens). Set both together.
 # fallback_input_per_1m: 1.00
 # fallback_output_per_1m: 3.00
+
+# Burn-rate fuse. 0 disables the matching check. The window must be at least
+# 1 second when either check is enabled.
+# max_hourly_rate: 0
+# burn_rate_multiplier: 0
+# burn_rate_window_sec: 300
+# incident_buffer_size: 15
 ```
 
 ## Project overrides
@@ -117,7 +124,7 @@ stdio unchanged, and restores the terminal on exit.
 ```bash
 kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] \
   [--mode redact|block|shadow] [--shadow] \
-  [--downgrade-at RATIO] [--fallback-model MODEL]
+  [--downgrade-at RATIO] [--fallback-model MODEL] [--offline]
 ```
 
 Use this for Cline, Cursor, Roo Code, or another local client:
@@ -142,7 +149,7 @@ kfuse watch
 kfuse receipt
 kfuse receipt --share
 kfuse share
-kfuse audit --format json|csv --since YYYY-MM-DD
+kfuse audit --format json|csv --since YYYY-MM-DD [--summary] [--out FILE]
 kfuse topup 2.00
 ```
 
@@ -175,6 +182,20 @@ Hypothetical events are recorded as `shadow_would_trip` and
 - Provider-reported USD cost wins over token estimates.
 - HTTP 429 is returned before upstream contact when a request would exceed the
   cap.
+- `max_hourly_rate` (default `0`) is a hard USD/hour ceiling from spend inside
+  `burn_rate_window_sec` (default `300`). `0` disables it. A single charge can
+  trip it. There is no warmup.
+- `burn_rate_multiplier` (default `0`) trips when the projected USD/hour exceeds
+  that multiple of the median implied rate of recent completed charges. It stays
+  idle until five charges have been recorded. `0` disables it.
+- A zero window is rejected when either burn check is enabled. With both checks
+  disabled, `burn_rate_window_sec: 0` is stored as `300`.
+- `incident_buffer_size` (default `15`) is the per-session ring of pricing
+  decisions. `0` disables the ring. On `session_budget`, `daily_budget`,
+  `burn_rate`, `retry_loop`, `destructive_shell`, or `protected_path`, kfuse
+  writes `~/.kfuse/incidents/incident-<timestamp>-<rule>.json` after redacting
+  model, tool, summary, and outcome. The directory is created mode `0700` and
+  the file mode `0600`.
 
 Proxied responses include:
 
@@ -502,3 +523,4 @@ your organization.
 | `~/.kfuse/pricing.json` | Validated provider catalog |
 | `~/.kfuse/rules/*.yaml` | Custom secret rules |
 | `~/.kfuse/cloud.json` | Optional control-plane credentials from `kfuse login` (mode `0600`) |
+| `~/.kfuse/incidents/` | Last-15 incident dumps (directory `0700`, files `0600`) |

@@ -68,7 +68,13 @@ func (t *Tracker) addToBurnBucketLocked(usd float64, nowSec int64) {
 		return
 	}
 	window := int64(len(t.burnBuckets))
-	idx := int(nowSec % window)
+	// Go's remainder keeps the dividend's sign. A pre-epoch clock must not
+	// become a negative slice index.
+	idx64 := nowSec % window
+	if idx64 < 0 {
+		idx64 += window
+	}
+	idx := int(idx64)
 	if t.burnBuckets[idx].unixSec != nowSec {
 		t.burnBuckets[idx] = burnBucket{unixSec: nowSec, usd: usd}
 		return
