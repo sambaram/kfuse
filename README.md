@@ -152,7 +152,7 @@ kfuse reads the nearest `.kfuse.yaml` from the current directory up to the git r
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `budget` | `2.00` (`10.00` with no config) | Hard session cap in USD |
-| `daily_budget` | `0` | Hard local-day cap across processes; `0` disables |
+| `daily_budget` | `15.00` | Hard local-day cap across processes; explicit `0` disables |
 | `loop_threshold` | `3` | Repeated fingerprints in the window before a hard stop; `0` disables |
 | `guardrails` | `true` | Pre-execution tool firewall; `false` forwards completed tool calls unchanged |
 | `deny_shell` | built-ins | Extra destructive phrases; empty keeps context-aware checks |

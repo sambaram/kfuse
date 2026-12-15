@@ -26,8 +26,9 @@ const (
 	// ZeroConfigBudgetUSD is the session budget applied when no configuration
 	// file exists at all, so `kfuse -- <command>` is useful before `kfuse init`.
 	ZeroConfigBudgetUSD = 10.00
-	// DefaultDailyBudgetUSD disables the persistent daily cap by default.
-	DefaultDailyBudgetUSD = 0.00
+	// DefaultDailyBudgetUSD is the persistent local-day cap used when a config
+	// file does not set daily_budget. Explicit 0 still disables the cap.
+	DefaultDailyBudgetUSD = 15.00
 	DefaultMode           = "redact"
 	DefaultPort           = 8787
 	DefaultAnthropic      = "https://api.anthropic.com"
@@ -228,18 +229,22 @@ func Default() Config {
 // to a warning elsewhere.
 const DefaultSandboxMode = "auto"
 
-// ApplyNightMode returns cfg with the night-mode floor applied. A budget of
-// zero is left unchanged. A budget already at or above $50 is left unchanged.
-// Night mode also clears the interactive top-up prompt: on_limit is forced to
+// ApplyNightMode returns cfg with the night-mode floor applied. A session
+// budget of zero is left unchanged. A session budget already at or above $50
+// is left unchanged. A disabled daily cap is raised to DefaultDailyBudgetUSD
+// so an unattended night cannot restart into a fresh unlimited day. Night
+// mode also clears the interactive top-up prompt: on_limit is forced to
 // "block" even when a config file asked for "ask", because an unattended run
-// (night shift, CI, tmux/scripted session) must stop at the cap instead of
-// waiting on a TTY prompt that nobody will answer.
+// must stop at the cap instead of waiting on a TTY prompt that nobody will answer.
 func ApplyNightMode(cfg Config) Config {
 	if !cfg.NightMode {
 		return cfg
 	}
 	if cfg.BudgetUSD > 0 && cfg.BudgetUSD < NightModeMinBudgetUSD {
 		cfg.BudgetUSD = NightModeMinBudgetUSD
+	}
+	if cfg.DailyBudgetUSD <= 0 {
+		cfg.DailyBudgetUSD = DefaultDailyBudgetUSD
 	}
 	cfg.LoopThreshold = NightModeLoopThreshold
 	cfg.Guardrails = true

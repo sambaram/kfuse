@@ -199,9 +199,8 @@ text (stripping paths, line/column numbers, memory addresses, timestamps, and
 durations), hashes it in memory, and combines it with the command fingerprint.
 Two consecutive identical failures trip; a changed error hash resets the
 command's counter. File edit/write tools keep the exact primary hash and add a
-secondary `tool name + file path` signature that trips after more than five
-edits to the same file inside the window without a successful command in
-between.
+secondary `tool name + file path` signature that trips after eight edits to
+the same file inside 15 minutes. A successful command does not clear it.
 
 `429`, `5xx`, and network-timeout responses are completed as transient: their
 observations are removed from the counters and the next identical retry gets

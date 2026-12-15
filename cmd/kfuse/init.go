@@ -18,7 +18,7 @@ const initUsage = `Usage:
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local]
              [--preset NAME] [--list-presets]
 
-Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 0, mode: redact,
+Creates ~/.kfuse/config.yaml (budget: 5.00, daily_budget: 15.00, mode: redact,
 port: 8787, auto_update_pricing: true, loop_threshold: 3, loop_window_sec: 60,
 guardrails enabled, model auto-downgrade disabled)
 if it does not already exist, then prints setup snippets for
@@ -409,7 +409,7 @@ warn_at: 0.5 # one-time stderr warning at this fraction of budget; 0 disables
 # burn_rate_multiplier: 0
 # burn_rate_window_sec: 300
 # incident_buffer_size: 15
-daily_budget: 0.00
+daily_budget: 15.00
 mode: redact
 # mode: shadow runs every guard passively without blocking or rewriting.
 port: %d
@@ -644,4 +644,3 @@ func printSetupSnippets(w io.Writer, port int, goos string) {
 	fmt.Fprintf(w, "  Custom     : %s/custom/<name>  (configure custom_upstreams)\n", base)
 	fmt.Fprintf(w, "  Alias      : %s/<alias>  (configure upstreams)\n", base)
 }
-

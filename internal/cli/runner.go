@@ -54,15 +54,15 @@ type Options struct {
 	// Upstreams maps OpenAI-compatible aliases to origins served at /<alias>.
 	Upstreams map[string]string
 	// Allowlist holds user-supplied credential allowlist entries.
-	Allowlist []string
-	WarnAt               float64
-	MaxHourlyRate        float64
-	BurnRateMultiplier   float64
-	BurnRateWindowSec    int
-	IncidentBufferSize   int
-	IncidentDir          string
+	Allowlist          []string
+	WarnAt             float64
+	MaxHourlyRate      float64
+	BurnRateMultiplier float64
+	BurnRateWindowSec  int
+	IncidentBufferSize int
+	IncidentDir        string
 	// DowngradeAt and FallbackModel enable automatic model downgrading.
-	DowngradeAt          float64
+	DowngradeAt   float64
 	FallbackModel string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
 	// USD/MTok rate used for models missing from every pricing source.
@@ -413,6 +413,15 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		_ = shutdownServer(server, listener, serveErr)
 		return Summary{}, fmt.Errorf("start %s: %w", opts.Command[0], err)
 	}
+	releaseJob := func() {}
+	if child.Process != nil {
+		var jobErr error
+		releaseJob, jobErr = sandbox.BindJob(child.Process.Pid)
+		if jobErr != nil {
+			fmt.Fprintf(sess.ui, "[KFUSE] job object not applied: %v\n", jobErr)
+		}
+	}
+	defer releaseJob()
 
 	stopSignals := watchSignals(child)
 	waitDone := make(chan struct{})

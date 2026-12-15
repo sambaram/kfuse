@@ -252,8 +252,9 @@ mode also hashes the tool result's error text after removing volatile details
 such as file paths, line/column numbers, memory addresses, timestamps, and
 durations. Two consecutive identical failures of the same command trip
 immediately; if the normalized error changes, that command's counter resets so
-progress is visible. Editing the same file more than five times inside the
-window without a successful command in between also trips.
+progress is visible. Editing the same file eight times inside 15 minutes also trips. A successful
+shell command does not clear that counter. The 60 second window still applies
+to identical payloads.
 
 HTTP `429`, `5xx`, and network timeout failures are transient. They are removed
 from the loop counters, and an identical retry receives bounded exponential

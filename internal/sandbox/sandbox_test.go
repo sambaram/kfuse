@@ -133,6 +133,23 @@ func TestSeatbeltProfileShape(t *testing.T) {
 	}
 }
 
+func TestResolveLaunchFailsClosedWithoutKernel(t *testing.T) {
+	mode, note, err := ResolveLaunch("auto", false, false)
+	if err != nil || mode != string(ModeOff) || note == "" {
+		t.Fatalf("auto without a kernel = %q %q %v", mode, note, err)
+	}
+	if _, _, err := ResolveLaunch("auto", false, true); err == nil {
+		t.Fatal("--no-net on a platform without a kernel sandbox was allowed")
+	}
+	if _, _, err := ResolveLaunch("enforce", false, false); err == nil {
+		t.Fatal("--sandbox enforce on a platform without a kernel sandbox was allowed")
+	}
+	mode, note, err = ResolveLaunch("auto", true, true)
+	if err != nil || mode != string(ModeEnforce) || note != "" {
+		t.Fatalf("auto with a kernel = %q %q %v", mode, note, err)
+	}
+}
+
 func TestPrepareWrapsOnlyWhenEnforcing(t *testing.T) {
 	cfg := Config{Workspace: t.TempDir(), Mode: ModeWarn, ScrubEnv: true}
 	prepared := cfg.Prepare([]string{"true"}, []string{"API_KEY=secret"})

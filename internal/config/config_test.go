@@ -20,8 +20,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.GeminiUpstream != DefaultGemini || cfg.OpenRouterUpstream != DefaultOpenRouter {
 		t.Fatalf("default multi-provider upstreams = %+v", cfg)
 	}
-	if cfg.DailyBudgetUSD != 0 {
-		t.Fatalf("default daily budget = %v, want 0 (disabled)", cfg.DailyBudgetUSD)
+	if cfg.DailyBudgetUSD != DefaultDailyBudgetUSD {
+		t.Fatalf("default daily budget = %v, want %v", cfg.DailyBudgetUSD, DefaultDailyBudgetUSD)
 	}
 	if len(cfg.CustomUpstreams) != 0 {
 		t.Fatalf("default custom upstreams = %v", cfg.CustomUpstreams)
@@ -1024,6 +1024,13 @@ func TestNightModeOverrides(t *testing.T) {
 			got := ApplyNightMode(test.in)
 			if got.BudgetUSD != test.budget || got.LoopThreshold != test.loop || got.Guardrails != test.guard {
 				t.Fatalf("night mode = budget %v loop %d guardrails %v", got.BudgetUSD, got.LoopThreshold, got.Guardrails)
+			}
+			wantDaily := test.in.DailyBudgetUSD
+			if test.in.NightMode && wantDaily <= 0 {
+				wantDaily = DefaultDailyBudgetUSD
+			}
+			if got.DailyBudgetUSD != wantDaily {
+				t.Fatalf("night mode daily = %v, want %v", got.DailyBudgetUSD, wantDaily)
 			}
 			if got.OnLimit != test.onLimit {
 				t.Fatalf("night mode on_limit = %q, want %q", got.OnLimit, test.onLimit)

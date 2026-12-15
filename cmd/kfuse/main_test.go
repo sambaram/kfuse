@@ -173,7 +173,7 @@ func TestCLIFlagsOverrideProjectConfig(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("run = %d, stderr: %s", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "budget $9.00 | mode redact") {
+	if !strings.Contains(stderr.String(), "budget $9.00 | daily $15.00 | mode redact") {
 		t.Fatalf("CLI flags did not win over .kfuse.yaml:\n%s", stderr.String())
 	}
 }
@@ -216,7 +216,7 @@ func TestDashDashRunsWithZeroConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read live log: %v", err)
 	}
-	if !strings.Contains(string(logText), "budget $10.00 | mode redact") {
+	if !strings.Contains(string(logText), "budget $10.00 | mode redact") || !strings.Contains(string(logText), "daily budget $15.00") {
 		t.Fatalf("zero-config defaults missing from the session log:\n%s", logText)
 	}
 }

@@ -23,10 +23,13 @@ const (
 	DefaultThreshold = 3
 	// DefaultWindow is the sliding window over which repeats are counted.
 	DefaultWindow = 60 * time.Second
-	// FileEditTripCount is the number of edits to the same file inside the
-	// window that trips the breaker in smart mode. The threshold is inclusive,
-	// so six edits trip after "more than five" repeated modifications.
-	FileEditTripCount = 6
+	// FileEditTripCount is the number of edits to the same file inside
+	// FileEditWindow that trips the breaker in smart mode.
+	FileEditTripCount = 8
+	// FileEditWindow is the per-path sliding window for repeated edits. It is
+	// independent of the short window used for identical payloads. A
+	// successful shell command does not clear it.
+	FileEditWindow = 15 * time.Minute
 	// maxObservations bounds memory even when a broken agent sends requests
 	// continuously inside the configured window.
 	maxObservations = 4096
@@ -166,7 +169,7 @@ type Detector struct {
 	head           int
 	size           int
 	counts         map[[32]byte]int
-	fileCounts     map[[32]byte]int
+	fileTimes      map[[32]byte][]time.Time
 	failures       map[[32]byte]failureState
 	errorSigs      map[[32]byte]failureState
 	transient      map[[32]byte]transientState
@@ -226,7 +229,7 @@ func New(cfg Config) *Detector {
 		now:            cfg.Now,
 		events:         make([]observation, capacity),
 		counts:         make(map[[32]byte]int),
-		fileCounts:     make(map[[32]byte]int),
+		fileTimes:      make(map[[32]byte][]time.Time),
 		failures:       make(map[[32]byte]failureState),
 		errorSigs:      make(map[[32]byte]failureState),
 		transient:      make(map[[32]byte]transientState),
@@ -310,9 +313,6 @@ func (d *Detector) ObserveRequest(body []byte) Decision {
 		return Decision{Signal: Signal{Model: fp.model, Tool: fp.tool}, Token: token}
 	}
 
-	if fp.commandSucceeded {
-		d.clearFileCountsLocked()
-	}
 	if fp.succeeded && fp.hasKey {
 		delete(d.failures, fp.key)
 		delete(d.transient, fp.key)
@@ -337,8 +337,7 @@ func (d *Detector) ObserveRequest(body []byte) Decision {
 
 	fileCount := 0
 	if fp.hasSecondary {
-		d.fileCounts[secondary]++
-		fileCount = d.fileCounts[secondary]
+		fileCount = d.noteFileEditLocked(secondary, now)
 	}
 	// Smart deterministic tool failures use the consecutive-error rule below
 	// rather than the fixed threshold. Generic traffic, content-free, and
@@ -488,10 +487,7 @@ func (d *Detector) removeObservationLocked(id uint64) {
 			delete(d.counts, obs.hash)
 		}
 		if obs.hasSecondary {
-			d.fileCounts[obs.secondary]--
-			if d.fileCounts[obs.secondary] <= 0 {
-				delete(d.fileCounts, obs.secondary)
-			}
+			d.dropFileEditLocked(obs.secondary, obs.at)
 		}
 		obs.counted = false
 		obs.hasSecondary = false
@@ -578,26 +574,41 @@ func (d *Detector) expireOldest() {
 		if d.counts[old.hash] <= 0 {
 			delete(d.counts, old.hash)
 		}
-		if old.hasSecondary {
-			d.fileCounts[old.secondary]--
-			if d.fileCounts[old.secondary] <= 0 {
-				delete(d.fileCounts, old.secondary)
-			}
-		}
 	}
 }
 
-// clearFileCountsLocked resets the repeated-file-edit counter after a command
-// succeeds. Active observations lose their secondary tag so they cannot
-// decrement a fresh count when they later expire.
-func (d *Detector) clearFileCountsLocked() {
-	if len(d.fileCounts) == 0 {
-		return
+// noteFileEditLocked records one edit and returns how many edits to that
+// path remain inside FileEditWindow. The short payload window does not
+// expire these timestamps, and a later successful command does not either.
+func (d *Detector) noteFileEditLocked(key [32]byte, now time.Time) int {
+	prev := d.fileTimes[key]
+	fresh := make([]time.Time, 0, len(prev)+1)
+	for _, at := range prev {
+		if now.Sub(at) <= FileEditWindow {
+			fresh = append(fresh, at)
+		}
 	}
-	d.fileCounts = make(map[[32]byte]int)
-	for i := range d.events {
-		d.events[i].secondary = [32]byte{}
-		d.events[i].hasSecondary = false
+	fresh = append(fresh, now)
+	if len(fresh) > 64 {
+		fresh = fresh[len(fresh)-64:]
+	}
+	d.fileTimes[key] = fresh
+	return len(fresh)
+}
+
+// dropFileEditLocked removes one rolled-back edit so a locally rejected
+// call does not count toward the file window.
+func (d *Detector) dropFileEditLocked(key [32]byte, at time.Time) {
+	times := d.fileTimes[key]
+	for i := len(times) - 1; i >= 0; i-- {
+		if !times[i].Equal(at) {
+			continue
+		}
+		d.fileTimes[key] = append(times[:i], times[i+1:]...)
+		if len(d.fileTimes[key]) == 0 {
+			delete(d.fileTimes, key)
+		}
+		return
 	}
 }
 
@@ -642,8 +653,6 @@ type loopFingerprint struct {
 	// hasSecondary marks repeated-file-edit tracking in smart mode.
 	secondary    string
 	hasSecondary bool
-	// commandSucceeded resets repeated-file-edit state.
-	commandSucceeded bool
 	// succeeded resets the consecutive deterministic-failure streak for the
 	// same tool/command fingerprint.
 	succeeded bool
@@ -725,7 +734,6 @@ func applyFingerprint(fp *loopFingerprint, outcome toolOutcome, mode Mode) {
 	if base != "" {
 		fp.key = sha256.Sum256([]byte("cmd\x00" + outcome.name + "\x00" + base))
 		fp.hasKey = true
-		fp.commandSucceeded = !outcome.err
 		fp.succeeded = !outcome.err
 		if mode == ModeContentFree {
 			fp.content = "tool\x00" + outcome.name + "\x00content-free\x00" +
