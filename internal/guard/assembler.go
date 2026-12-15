@@ -542,7 +542,15 @@ func openAIDenial(rule string, kept []openAIToolCall) []byte {
 	if err != nil {
 		body = []byte(`{"choices":[{"index":0,"delta":{"content":"kfuse blocked this tool call."},"finish_reason":"stop"}]}`)
 	}
-	out := make([]byte, 0, len(body)+8)
+
+	const sseOverhead = 8 // len("data: ") + len("\n\n")
+	maxInt := int(^uint(0) >> 1)
+	capHint := 0
+	if len(body) <= maxInt-sseOverhead {
+		capHint = len(body) + sseOverhead
+	}
+
+	out := make([]byte, 0, capHint)
 	out = append(out, "data: "...)
 	out = append(out, body...)
 	out = append(out, "\n\n"...)
