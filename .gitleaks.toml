@@ -1,0 +1,11 @@
+﻿title = "kfuse gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Intentional synthetic secret fixtures for redactor, guard, proxy, and demo agent"
+paths = [
+  '''_test\.go$''',
+  '''^scripts/demo-agent/main\.go$''',
+]
