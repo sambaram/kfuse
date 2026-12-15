@@ -1,4 +1,4 @@
-﻿title = "kfuse gitleaks configuration"
+title = "kfuse gitleaks configuration"
 
 [extend]
 useDefault = true
