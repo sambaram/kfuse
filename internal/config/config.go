@@ -219,9 +219,31 @@ func Default() Config {
 		OnLimit:    OnLimitBlock,
 		NightMode:  false,
 		// Environment scrubbing is always on by default: it is cheap, local,
-		// and removes the most common credential-leak path.
-		Sandbox:  DefaultSandboxMode,
-		ScrubEnv: true,
+		// and removes the most common credential-leak path. Standard provider
+		// API keys stay allowed so wrapped CLIs can authenticate to kfuse's
+		// loopback proxy; users can remove one with a "!NAME" env_allowlist
+		// entry or disable scrubbing entirely.
+		Sandbox:      DefaultSandboxMode,
+		ScrubEnv:     true,
+		EnvAllowlist: defaultEnvAllowlist(),
+	}
+}
+
+// defaultEnvAllowlist names the credential variables wrapped child CLIs need
+// to authenticate against kfuse's loopback proxy. The proxy forwards the
+// client's auth header upstream, so scrubbing these values causes 401s for
+// environment-based logins. Other credential-like variables are still
+// scrubbed unless the user allowlists them.
+func defaultEnvAllowlist() []string {
+	return []string{
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_AUTH_TOKEN",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"DEEPSEEK_API_KEY",
+		"OPENROUTER_API_KEY",
+		"XAI_API_KEY",
+		"GROK_API_KEY",
 	}
 }
 
@@ -652,10 +674,11 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				}
 				cfg.AllowedDomains = append(cfg.AllowedDomains, normalized)
 			case "env_allowlist":
-				if err := validateEnvName(item); err != nil {
+				var err error
+				cfg, err = applyEnvAllowlistEntry(cfg, item)
+				if err != nil {
 					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 				}
-				cfg.EnvAllowlist = append(cfg.EnvAllowlist, item)
 			case "custom_secrets":
 				if err := validateSecretPattern(item); err != nil {
 					return cfg, fmt.Errorf("%s:%d: %s", path, lineNo, err.Error())
@@ -902,10 +925,11 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 				}
 				cfg.AllowedDomains = append(cfg.AllowedDomains, normalized)
 			case "env_allowlist":
-				if err := validateEnvName(raw); err != nil {
+				var err error
+				cfg, err = applyEnvAllowlistEntry(cfg, raw)
+				if err != nil {
 					return cfg, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 				}
-				cfg.EnvAllowlist = append(cfg.EnvAllowlist, raw)
 			case "custom_secrets":
 				if err := validateSecretPattern(raw); err != nil {
 					return cfg, fmt.Errorf("%s:%d: %s", path, lineNo, err.Error())
@@ -1100,6 +1124,27 @@ func validateEnvName(raw string) error {
 		return fmt.Errorf("env_allowlist entries must be variable names")
 	}
 	return nil
+}
+
+// applyEnvAllowlistEntry adds NAME to the allowlist, or removes it when
+// written as "!NAME" so a user can explicitly scrub a default provider key.
+func applyEnvAllowlistEntry(cfg Config, raw string) (Config, error) {
+	entry := strings.TrimSpace(raw)
+	if strings.HasPrefix(entry, "!") {
+		name := strings.TrimSpace(strings.TrimPrefix(entry, "!"))
+		if err := validateEnvName(name); err != nil {
+			return cfg, fmt.Errorf("invalid env_allowlist removal %q: %w", raw, err)
+		}
+		cfg.EnvAllowlist = slices.DeleteFunc(cfg.EnvAllowlist, func(existing string) bool {
+			return strings.EqualFold(strings.TrimSpace(existing), name)
+		})
+		return cfg, nil
+	}
+	if err := validateEnvName(entry); err != nil {
+		return cfg, err
+	}
+	cfg.EnvAllowlist = append(cfg.EnvAllowlist, entry)
+	return cfg, nil
 }
 
 // validateSecretPattern checks a custom_secrets expression without echoing it:

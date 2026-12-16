@@ -1,6 +1,6 @@
 GO ?= go
 GOFLAGS_BUILD ?= -trimpath -buildvcs=false
-LDFLAGS ?= -s -w -buildid=
+LDFLAGS ?= -s -w -buildid= -X main.version=0.3.7
 BIN_DIR := bin
 EXE :=
 ifeq ($(OS),Windows_NT)

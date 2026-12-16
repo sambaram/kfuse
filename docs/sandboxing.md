@@ -10,7 +10,7 @@ arbitrary code is safe.
 | --- | --- | --- | --- |
 | Environment scrubbing | `internal/sandbox` | nothing local | Removes `*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `AWS_*`, `GCP_*`, `AZURE_*`, `DATABASE_URL` from the child env unless allowlisted. |
 | Filesystem | Linux Landlock LSM / macOS Seatbelt | kernel bug | Read/write only inside the workspace plus system binaries, `/etc`, `/tmp`, and `/dev`. `deny_paths` (defaults: `.env`, `.env*`, `*.pem`, `*id_rsa*`, `.ssh/`, `.aws/`, `.kube/`) are withheld; `$HOME` is never granted, so `~/.ssh`, `~/.aws`, and `~/.kube` are unreachable. Windows has no equivalent per-path allowlist. |
-| Process containment | Windows Job Object / optional Low Integrity token | Windows API refusal with warning | The child starts suspended, enters a job with a 64 active-process cap, then resumes. Closing the job kills the child tree. If job assignment fails, kfuse warns and resumes without the job. `--sandbox enforce` duplicates the current token at Low Integrity `S-1-16-4096` and falls back with a warning if token creation or launch is unsupported. |
+| Process containment | Windows Job Object / optional Low Integrity token | Windows API refusal with warning | The child starts suspended, enters a job with a 64 active-process cap, then resumes. Closing the job kills the child tree. If job assignment fails, kfuse warns and resumes without the job. `--sandbox enforce` labels the workspace tree `(OI)(CI)L`, refuses to relabel drive roots, Windows system directories, or the user's home directory, duplicates the current token at Low Integrity `S-1-16-4096`, and falls back with a warning if token creation or launch is unsupported. |
 | Egress | built-in loopback forward proxy | `--no-net` off and a client that ignores `HTTP_PROXY` | Allowlist defaults to loopback, GitHub, Go module proxy, npm, PyPI, Anthropic, and OpenAI. Unapproved hosts receive HTTP 403 plus a tripwire alert. |
 | Kernel network | Landlock ABI ≥ 4 with `--no-net` | kernel < 5.13 | Handled TCP connect/bind rights are confined to the kfuse proxy port. |
 | Output redaction | `pkg/redactor` (`--redact-output`) | streams larger than the binary probe | Aho-Corasick exact secrets + entropy-validated prefixes, 128-byte rolling overlap, deterministic `[REDACTED_N]` tokens, binary pass-through. |
@@ -26,7 +26,9 @@ arbitrary code is safe.
   redacted exactly once, verified for 1-byte writes upward.
 - On Windows, kfuse starts the child suspended and attempts to assign it to a
   Job Object with active-process limits and kill-on-close before resuming it.
-  Enforced mode also requests a Low Integrity child token.
+  Enforced mode also labels the workspace tree `(OI)(CI)L` and requests a Low
+  Integrity child token, so the child can create and modify project files while
+  writes outside the workspace stay denied.
 
 ## Honest limitations
 
@@ -34,7 +36,9 @@ arbitrary code is safe.
   applies Job Object containment, environment scrubbing, and the egress proxy,
   and prints that the kernel sandbox is unavailable. `--sandbox enforce`
   requests Low Integrity and warns if the OS refuses it. Low Integrity limits
-  writes broadly and can break writes to ordinary workspace files. It is not a
+  writes to objects labeled Low or lower: kfuse labels only the workspace tree,
+  and refuses drive roots, Windows system directories, and the user's home
+  directory, asking you to run inside a project subdirectory. It is not a
   per-path sandbox. `--no-net` refuses to start because it needs kernel network
   enforcement.
 - If the Windows Job Object assignment fails, kfuse prints a warning and
@@ -46,11 +50,14 @@ arbitrary code is safe.
   `KFUSE_SANDBOX_REQUIRED=1` to fail closed instead.
 - Landlock excludes denied paths by enumeration; a workspace with more than
   50,000 entries falls back to a whole-workspace grant with a warning.
-- If an agent authenticates only through environment variables (for example
-  `ANTHROPIC_AUTH_TOKEN` or `OPENAI_API_KEY`), add those names to
-  `env_allowlist`. kfuse forwards the agent's `Authorization` header to the
-  provider but does not mint credentials, so scrubbing them unconditionally
-  would break a purely env-based login.
+- Standard provider API keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`,
+  `XAI_API_KEY`, `GROK_API_KEY`) are allowlisted by default so wrapped CLIs can
+  authenticate through kfuse's loopback proxy. Add other names to
+  `env_allowlist`, or prefix a default with `!` (for example
+  `!ANTHROPIC_API_KEY`) to scrub it. kfuse forwards the agent's `Authorization`
+  header to the provider but does not mint credentials, so scrubbing every
+  env-based key unconditionally would break those logins.
 
 ## Platform notes
 
@@ -62,11 +69,14 @@ arbitrary code is safe.
   Assignment failure prints a warning and the child resumes without a job.
   `--sandbox auto` scrubs the environment, keeps the allowlist,
   applies the Job Object, and warns that no kernel filesystem sandbox is
-  available. `--sandbox enforce` also duplicates the primary token through
-  `OpenProcessToken` and `DuplicateTokenEx`, sets `TokenIntegrityLevel` to the
-  Low Mandatory SID `S-1-16-4096`, and starts the child with a primary token.
-  If token creation or launch fails, kfuse prints a clear warning and retries
-  with Job Object containment only. `--no-net` still refuses to start.
+  available. `--sandbox enforce` first recursively labels the workspace tree
+  with the Low mandatory integrity level `(OI)(CI)L` (refusing drive roots,
+  Windows system directories, and the user's home directory), then duplicates
+  the primary token through `OpenProcessToken` and `DuplicateTokenEx`, sets
+  `TokenIntegrityLevel` to the Low Mandatory SID `S-1-16-4096`, and starts the
+  child with a primary token. If token creation or launch fails, kfuse prints a
+  clear warning and retries with Job Object containment only. `--no-net` still
+  refuses to start.
 - **Egress.** The child gets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and lowercase equivalents pointing at `127.0.0.1`. Defaults allow loopback, GitHub, the Go module proxy, npm, PyPI, Anthropic, and OpenAI. Anything else receives `403` with a three-line tripwire. Cloud metadata (`169.254.169.254`) is never allowlisted.
 - **Redaction.** Outbound request bodies go through the JSON-aware scanner (`[REDACTED_BY_KFUSE]`, including base64 payloads). `--redact-output` streams the child's stdout and stderr through `pkg/redactor`, which emits deterministic `[REDACTED_N]` tokens, keeps JSON and SSE valid, and passes binary streams through untouched. Throughput is in [benchmarks.md](benchmarks.md).
 

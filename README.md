@@ -2,7 +2,7 @@
 
 Local spend, loop, secret, and egress controls for AI coding agents.
 
-![Release v0.3.6](https://img.shields.io/badge/release-v0.3.6-2ea44f)
+![Release v0.3.7](https://img.shields.io/badge/release-v0.3.7-2ea44f)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sambaram/kfuse)](https://goreportcard.com/report/github.com/sambaram/kfuse)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
@@ -15,15 +15,16 @@ Never wake up to a $200 Claude Code bill.
 
 | Path | Median time | Memory per operation | Guard result |
 | --- | --- | --- | --- |
-| SSE text forwarding, 64 lines and 7.7 KiB | 0.029 ms | 8.2 KB, 1 allocation | Text passes through; a 300 KiB padded tool call becomes a valid denial on Anthropic and OpenAI streams |
+| Clean-stream SSE forwarding, 64 lines and 7.7 KiB | 0.03 ms | 8.2 KB, 1 allocation | Text passes through; a 300 KiB padded tool call becomes a valid denial on Anthropic and OpenAI streams |
 | Pricing preflight, `gpt-5.4` | 0.0017 ms | 260 B, 24 allocations | Catalog indexed once at startup with `sync.Once`; exact lookup is O(1) |
 | Loop guard, 4 payloads over 12 observations | 0.156 ms | 172 KB, 221 allocations | 100% blocked in `BenchmarkLoopGuardBlockRate` |
 | Secret redaction, one secret per case | 0.0025 ms | 576 B, 8 allocations | 100% redacted in `BenchmarkSecretRedactionBlockRate` |
-| Streaming redactor, 4 MiB clean pass | 7.72 ms, 543.15 MB/s | 1.2 KB, 2 allocations | No secret leak; clean bytes forwarded |
-| Streaming redactor, 4 MiB with hits | 22.96 ms, 182.65 MB/s | 67.4 KB, 802 allocations | Every split secret redacted |
+| Redaction pass, 4 MiB clean stream | ~7 ms (7.72 ms), 543.15 MB/s | 1.2 KB, 2 allocations | No secret leak; clean bytes forwarded |
+| Redaction pass, 4 MiB with hits | ~23 ms (22.96 ms), 182.65 MB/s | 67.4 KB, 802 allocations | Every split secret redacted |
+| Single binary, `windows/amd64` | Not applicable | ~9 MB on disk; ~3.8 MB compressed download | CGO-free static executable with no runtime dependencies |
 | Idle `kfuse serve --offline` | Not applicable | 11.7 MiB working set | One sample after the listening banner |
 
-The guard, pricing, loop, and secret paths are all below 0.5 ms. Redactor throughput runs cover a full 4 MiB payload. Numbers are medians from five runs on Windows, `windows/amd64`, a 13th Gen Intel Core i5-13420H with 12 logical CPUs, and Go 1.27.4. The host was not isolated. Full ranges, allocation deltas, and reproduction commands are in [benchmarks](docs/benchmarks.md).
+The guard, pricing, loop, and secret paths are all below 0.5 ms. Forwarding a clean SSE stream adds about 0.03 ms per 64-line chunk; the redaction pass takes about 7 ms over a clean 4 MiB payload (about 23 ms with hits). kfuse ships as a single ~9 MB static binary, with a ~3.8 MB compressed release download. Numbers are medians from five runs on Windows, `windows/amd64`, a 13th Gen Intel Core i5-13420H with 12 logical CPUs, and Go 1.27.4. The host was not isolated. Full ranges, allocation deltas, and reproduction commands are in [benchmarks](docs/benchmarks.md).
 
 ## Quickstart
 
@@ -89,9 +90,9 @@ In Cursor, you can also set **Settings, Models, Override OpenAI Base URL** to `h
 
 - **Runaway spend.** Session and persistent daily USD limits return HTTP 429 before the upstream call. Unknown models use conservative pricing instead of billing at zero.
 - **Retry loops.** Repeated request, failing tool call, and file-edit fingerprints trip the breaker before the next upstream request. Transient provider errors do not count toward the threshold.
-- **Secret egress.** Credential patterns, high-entropy values, workspace `.env` canaries, URL query values, and narrowly encoded payloads are scanned or redacted at the tool boundary. Child credential environment variables are scrubbed unless allowlisted.
+- **Secret egress.** Credential patterns, high-entropy values, workspace `.env` canaries, URL query values, and narrowly encoded payloads are scanned or redacted at the tool boundary. Child credential environment variables are scrubbed unless allowlisted; standard provider API keys are allowlisted by default so wrapped CLIs authenticate through kfuse's proxy.
 - **Dangerous tool calls.** Completed SSE tool blocks are held up to 256 KiB, inspected, then released or replaced with a plain text denial. Oversized blocks fail closed with `[kfuse: blocked tool call exceeding 256 KiB inspection limit]` on Anthropic and OpenAI shaped streams. Shell rules cover destructive deletes, remote-code pipes, Base64 decode to shell, PowerShell encoded or dynamic execution, and inline interpreter reads aimed at traversal, home or root paths, and credential artifacts.
-- **Child process spread.** Windows children start suspended, enter a Job Object with a 64 active-process cap and kill-on-close when the OS allows it, then resume. `--sandbox enforce` also requests a Low Integrity token at `S-1-16-4096`.
+- **Child process spread.** Windows children start suspended, enter a Job Object with a 64 active-process cap and kill-on-close when the OS allows it, then resume. `--sandbox enforce` labels the workspace tree Low Integrity `(OI)(CI)L` so the child can write inside the project, refuses drive roots, Windows system directories, and the user home directory, and requests a Low Integrity token at `S-1-16-4096`.
 - **Process egress.** An injected loopback forward proxy applies an allowlist to child HTTP and HTTPS traffic when the client honors proxy environment variables.
 
 ## Share a receipt
@@ -129,7 +130,7 @@ It protects against accidental credential egress in inspected JSON and query val
 
 It does not inspect traffic that a client sends outside its proxy endpoints. A binary that ignores injected proxy variables also bypasses the advisory allowlist unless a kernel network sandbox is active. Static command inspection covers known patterns and fails closed on unparseable commands, but it cannot prove the safety of arbitrary obfuscated code. Once an agent has read or written a secret locally, kfuse cannot undo that access.
 
-Windows Job Objects limit process count and terminate descendants, but they do not provide per-path filesystem allowlists. If Job Object assignment fails, kfuse prints a warning and resumes the child without that limit. Low Integrity restricts writes to Lower Integrity objects and can break ordinary writes in a workspace. If token creation or process launch is unsupported, kfuse prints a warning and continues with Job Object containment only. `--no-net` requires a kernel filesystem and network sandbox and is refused on Windows. Linux uses Landlock on kernel 5.13 or newer, with a warning and whole-workspace fallback above 50,000 entries. macOS uses a generated Seatbelt profile. Inline interpreter checks use conservative substring matches, so harmless code that contains terms such as `seed` or `wallet` can be denied. See [security](docs/security.md) and [sandboxing](docs/sandboxing.md) for the exact boundaries.
+Windows Job Objects limit process count and terminate descendants, but they do not provide per-path filesystem allowlists. If Job Object assignment fails, kfuse prints a warning and resumes the child without that limit. Low Integrity restricts writes to Lower Integrity objects, so `--sandbox enforce` labels only the workspace tree `(OI)(CI)L`: writes inside the project succeed while writes elsewhere stay denied. kfuse refuses to relabel drive roots, Windows system directories, or the user's home directory and asks you to run inside a project subdirectory. If token creation or process launch is unsupported, kfuse prints a warning and continues with Job Object containment only. `--no-net` requires a kernel filesystem and network sandbox and is refused on Windows. Linux uses Landlock on kernel 5.13 or newer, with a warning and whole-workspace fallback above 50,000 entries. macOS uses a generated Seatbelt profile. Inline interpreter checks use conservative substring matches, so harmless code that contains terms such as `seed` or `wallet` can be denied. See [security](docs/security.md) and [sandboxing](docs/sandboxing.md) for the exact boundaries.
 
 ## Configuration
 

@@ -4,10 +4,12 @@ package sandbox
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +21,34 @@ import (
 const (
 	integrityProbeEnv = "KFUSE_TEST_INTEGRITY_PROBE"
 	jobWaitProbeEnv   = "KFUSE_TEST_JOB_WAIT_PROBE"
+	workspaceProbeEnv = "KFUSE_TEST_WORKSPACE_PROBE"
+	writeTargetEnv    = "KFUSE_TEST_WRITE_TARGET"
 )
+
+// TestWorkspaceWriteProbe is the child-process helper for workspace write and
+// denial tests. The parent passes the target path in writeTargetEnv.
+func TestWorkspaceWriteProbe(t *testing.T) {
+	if os.Getenv(workspaceProbeEnv) != "1" {
+		return
+	}
+	target := os.Getenv(writeTargetEnv)
+	file, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, os.ErrPermission) {
+			fmt.Println("WRITE_DENIED")
+			return
+		}
+		fmt.Printf("WRITE_ERROR=%v\n", err)
+		return
+	}
+	_, writeErr := file.WriteString("low-integrity-write")
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		fmt.Printf("WRITE_ERROR=%v\n", errors.Join(writeErr, closeErr))
+		return
+	}
+	fmt.Println("WRITE_OK")
+}
 
 func TestIntegrityProbe(t *testing.T) {
 	if os.Getenv(integrityProbeEnv) != "1" {
@@ -77,7 +106,7 @@ func TestLowIntegrityTokenHasLowMandatorySID(t *testing.T) {
 
 func TestEnforcePreparesLowIntegrityChild(t *testing.T) {
 	env := append(os.Environ(), integrityProbeEnv+"=1")
-	prepared := Config{Mode: ModeEnforce}.Prepare(
+	prepared := Config{Workspace: t.TempDir(), Mode: ModeEnforce}.Prepare(
 		[]string{os.Args[0], "-test.run=^TestIntegrityProbe$"},
 		env,
 	)
@@ -94,6 +123,106 @@ func TestEnforcePreparesLowIntegrityChild(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "INTEGRITY=S-1-16-4096") {
 		t.Fatalf("child output did not contain Low Integrity SID: %s", out)
+	}
+}
+
+func runLowIntegrityWorkspaceChild(t *testing.T, workspace, target string) string {
+	t.Helper()
+	prepared := Config{Workspace: workspace, Mode: ModeEnforce}.Prepare(
+		[]string{os.Args[0], "-test.run=^TestWorkspaceWriteProbe$"},
+		append(
+			os.Environ(),
+			workspaceProbeEnv+"=1",
+			writeTargetEnv+"="+target,
+		),
+	)
+	t.Cleanup(prepared.Cleaner)
+	if !prepared.LowIntegrity || prepared.SysProcAttr == nil {
+		t.Fatalf("Low Integrity token was not prepared; notes: %v", prepared.Notes)
+	}
+	cmd := exec.Command(prepared.Argv[0], prepared.Argv[1:]...)
+	cmd.Env = prepared.Env
+	cmd.SysProcAttr = prepared.SysProcAttr
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Low Integrity probe failed: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func TestLowIntegrityChildWritesInsideWorkspace(t *testing.T) {
+	workspace := t.TempDir()
+	nested := filepath.Join(workspace, "nested")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(workspace, "existing.txt")
+	if err := os.WriteFile(existing, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, target := range map[string]string{
+		"modify existing": existing,
+		"create nested":   filepath.Join(nested, "new-file.txt"),
+	} {
+		out := runLowIntegrityWorkspaceChild(t, workspace, target)
+		if !strings.Contains(out, "WRITE_OK") {
+			t.Fatalf("%s: Low Integrity child could not write %s: %s", name, target, out)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("%s: read back %s: %v", name, target, err)
+		}
+		if string(data) != "low-integrity-write" {
+			t.Fatalf("%s: %s = %q, want low-integrity-write", name, target, data)
+		}
+	}
+}
+
+func TestLowIntegrityChildDeniedOutsideWorkspace(t *testing.T) {
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "outside.txt")
+	out := runLowIntegrityWorkspaceChild(t, workspace, target)
+	if !strings.Contains(out, "WRITE_DENIED") {
+		t.Fatalf("Low Integrity child was not denied outside the workspace: %s", out)
+	}
+	if _, err := os.Stat(target); err == nil {
+		t.Fatal("Low Integrity child created a file outside the workspace")
+	}
+}
+
+func TestLowIntegrityRejectsHomeWorkspace(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		t.Skip("user home directory is unavailable")
+	}
+	if _, err := validateLowIntegrityWorkspace(home); err == nil {
+		t.Fatalf("home directory %q was accepted for Low Integrity labeling", home)
+	}
+	prepared := Config{Workspace: home, Mode: ModeEnforce}.Prepare(
+		[]string{os.Args[0], "-test.run=^TestIntegrityProbe$"},
+		os.Environ(),
+	)
+	defer prepared.Cleaner()
+	if prepared.LowIntegrity || prepared.Wrapped || prepared.SysProcAttr != nil {
+		t.Fatalf("home workspace must not be wrapped with Low Integrity: %+v", prepared)
+	}
+	if notes := strings.Join(prepared.Notes, "\n"); !strings.Contains(notes, "project subdirectory") {
+		t.Fatalf("rejection should ask for a project subdirectory: %q", notes)
+	}
+
+	volume := filepath.VolumeName(home)
+	if volume != "" {
+		root := volume + string(filepath.Separator)
+		if _, err := validateLowIntegrityWorkspace(root); err == nil {
+			t.Fatalf("drive root %q was accepted for Low Integrity labeling", root)
+		}
+	}
+	if systemRoot := os.Getenv("SystemRoot"); strings.TrimSpace(systemRoot) != "" {
+		if _, err := validateLowIntegrityWorkspace(systemRoot); err == nil {
+			t.Fatalf("Windows system directory %q was accepted for Low Integrity labeling", systemRoot)
+		}
 	}
 }
 

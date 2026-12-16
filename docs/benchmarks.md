@@ -41,7 +41,7 @@ The embedded `pricing.json` catalog is parsed and flattened once per process by 
 | Stripped `bin/kfuse.exe`, Go 1.27.4 | 9,329,152 bytes |
 | ZIP archive containing the stripped executable | 3,857,576 bytes |
 
-The release flags are `-trimpath -buildvcs=false` and `-ldflags="-s -w -buildid="`. The stripped uncompressed executable is larger than 3 to 4 MB. The compressed release ZIP fits that range.
+The release flags are `-trimpath -buildvcs=false` and `-ldflags="-s -w -buildid="`. The stripped uncompressed executable is about 9 MB (9,329,152 bytes), and the compressed release ZIP is about 3.8 MB (3,857,576 bytes).
 
 ## Reproduce
 

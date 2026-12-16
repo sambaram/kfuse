@@ -67,6 +67,7 @@ check_dry_run() {
 check_dry_run darwin amd64 kfuse_0.1.0_darwin_amd64.tar.gz
 check_dry_run darwin arm64 kfuse_0.1.0_darwin_arm64.tar.gz
 check_dry_run linux amd64 kfuse_0.1.0_linux_amd64.tar.gz
+check_dry_run linux arm64 kfuse_0.1.0_linux_arm64.tar.gz
 
 # A v-prefixed positional version normalizes to the same asset names.
 out=$(KFUSE_OS=darwin KFUSE_ARCH=arm64 sh "$installer" --dry-run v0.1.0) ||
@@ -86,7 +87,6 @@ check_unsupported() {
 	assert_contains "${os}/${arch} error" "$err_text" "$needle"
 }
 
-check_unsupported linux arm64 "not published"
 check_unsupported windows amd64 "Windows is not supported"
 
 # Build a local release layout that mirrors a GitHub release:

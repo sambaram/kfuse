@@ -237,12 +237,10 @@ os=$(detect_os)
 arch=$(detect_arch)
 
 # Keep this matrix in sync with .goreleaser.yaml: darwin/amd64, darwin/arm64,
-# linux/amd64, and windows/amd64 are the published targets.
+# linux/amd64, linux/arm64, windows/amd64, and windows/arm64 are published
+# targets. Windows .zip archives are installed by scripts/install.ps1.
 case "${os}/${arch}" in
-darwin/amd64 | darwin/arm64 | linux/amd64) ;;
-linux/arm64)
-	fail "Linux arm64 binaries are not published yet; build from source: go install github.com/${REPO}/cmd/kfuse@latest"
-	;;
+darwin/amd64 | darwin/arm64 | linux/amd64 | linux/arm64) ;;
 *)
 	fail "no prebuilt binary for ${os}/${arch}; build from source: go install github.com/${REPO}/cmd/kfuse@latest"
 	;;

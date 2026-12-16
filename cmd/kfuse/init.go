@@ -454,6 +454,10 @@ guardrails: true
 sandbox: auto
 # Strip credential-like variables (*_KEY, *_SECRET, *_TOKEN, *_PASSWORD,
 # AWS_*, GCP_*, AZURE_*, DATABASE_URL) from the child process environment.
+# Standard provider API keys (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
+# OPENAI_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY, OPENROUTER_API_KEY,
+# XAI_API_KEY, GROK_API_KEY) survive by default so wrapped CLIs authenticate
+# through kfuse. Add more names here, or prefix with "!" to scrub a default.
 scrub_env: true
 # env_allowlist:
 #   - DEPLOY_TOKEN

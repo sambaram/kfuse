@@ -95,7 +95,7 @@ global config and workspace guard files, and never overwrites an existing
 | `sandbox` | `auto` | `auto`, `off`, `warn`, or `enforce` (Landlock / Seatbelt) |
 | `no_net` | `false` | Deny every non-loopback destination |
 | `scrub_env` | `true` | Strip credential env vars before `exec` |
-| `env_allowlist` | empty | Variable names that survive scrubbing |
+| `env_allowlist` | provider API keys | Variable names that survive scrubbing; prefix `!NAME` to remove a default |
 | `custom_secrets` | empty | Extra regexes for output redaction |
 | `mode` | `redact` | `redact`, `block`, `shadow` (aliases: `enforce` → block, `audit` → shadow) |
 | `night_mode` | `false` | Floor session budget at $50, `loop_threshold: 2`, guardrails on, `on_limit: block`. A disabled daily cap is set to `15.00`. |
@@ -109,6 +109,8 @@ global config and workspace guard files, and never overwrites an existing
 | `webhook_url` | empty | Slack/Discord alerts for `destructive_shell`, `protected_path`, `retry_loop`, `budget`, `daily_budget`, `burn_rate`, `budget_warning` |
 
 Also supported: `loop_window_sec` (default `60`), `loop_mode` (`smart`, `content-free`, `exact`), `port` (default `8787`), `receipt`, `auto_update_pricing`, `offline`, `downgrade_at`/`fallback_model`, `fallback_input_per_1m`/`fallback_output_per_1m`, `model_pricing`, `custom_upstreams`, `anthropic_upstream` and friends, and `audit`.
+
+`env_allowlist` starts with the standard provider API keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`, `GROK_API_KEY`) so wrapped CLIs authenticate to kfuse's loopback proxy out of the box. User entries add to that list; prefix an entry with `!` (for example `!OPENAI_API_KEY`) to explicitly scrub a default, or set `scrub_env: false` to disable scrubbing.
 
 An empty `deny_shell` keeps the built-in context-aware checks. An empty `deny_paths` protects workflow files, `.git/`, and `.kfuse.yaml` in the proxy layer. The kernel sandbox additionally withholds `.env`, `.env*`, `*.pem`, `*id_rsa*`, `.ssh/`, `.aws/`, and `.kube/` by default, and never grants `$HOME`.
 

@@ -7,7 +7,96 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sambaram/kfuse/internal/sandbox"
 )
+
+func TestDefaultEnvAllowlistKeepsProviderKeys(t *testing.T) {
+	cfg := Default()
+	want := []string{
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_AUTH_TOKEN",
+		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"DEEPSEEK_API_KEY",
+		"OPENROUTER_API_KEY",
+		"XAI_API_KEY",
+		"GROK_API_KEY",
+	}
+	for _, name := range want {
+		if !slices.Contains(cfg.EnvAllowlist, name) {
+			t.Fatalf("default env_allowlist %v is missing %s", cfg.EnvAllowlist, name)
+		}
+	}
+	cleaned, removed := sandbox.PrepareEnv(
+		[]string{
+			"ANTHROPIC_API_KEY=sk-ant-fixture",
+			"ANTHROPIC_AUTH_TOKEN=fixture-token",
+			"OPENAI_API_KEY=sk-fixture",
+			"GEMINI_API_KEY=fixture-gemini",
+			"DEEPSEEK_API_KEY=fixture-deepseek",
+			"OPENROUTER_API_KEY=fixture-openrouter",
+			"XAI_API_KEY=fixture-xai",
+			"GROK_API_KEY=fixture-grok",
+			"GITHUB_TOKEN=ghp_fixture",
+			"AWS_SECRET_ACCESS_KEY=fixture",
+		},
+		cfg.EnvAllowlist,
+	)
+	joined := strings.Join(cleaned, "\n")
+	for _, name := range want {
+		if !strings.Contains(joined, name+"=") {
+			t.Fatalf("default env_allowlist scrubbed provider key %s: %v", name, cleaned)
+		}
+	}
+	for _, name := range []string{"GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"} {
+		if strings.Contains(joined, name) {
+			t.Fatalf("non-provider credential %s survived scrubbing: %v", name, cleaned)
+		}
+	}
+	if len(removed) != 2 {
+		t.Fatalf("removed = %v, want GITHUB_TOKEN and AWS_SECRET_ACCESS_KEY", removed)
+	}
+}
+
+func TestEnvAllowlistConfigAddsAndRemoves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(
+		"env_allowlist:\n"+
+			"  - DEPLOY_TOKEN\n"+
+			"  - \"!OPENAI_API_KEY\"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cfg.EnvAllowlist, "DEPLOY_TOKEN") {
+		t.Fatalf("configured env_allowlist entry missing: %v", cfg.EnvAllowlist)
+	}
+	if slices.Contains(cfg.EnvAllowlist, "OPENAI_API_KEY") {
+		t.Fatalf("explicit removal left OPENAI_API_KEY allowlisted: %v", cfg.EnvAllowlist)
+	}
+	if !slices.Contains(cfg.EnvAllowlist, "ANTHROPIC_API_KEY") {
+		t.Fatalf("unrelated default provider key was removed: %v", cfg.EnvAllowlist)
+	}
+
+	inline := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(inline, []byte("env_allowlist: \"!GEMINI_API_KEY\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadFile(inline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(cfg.EnvAllowlist, "GEMINI_API_KEY") {
+		t.Fatalf("inline removal left GEMINI_API_KEY allowlisted: %v", cfg.EnvAllowlist)
+	}
+	if !slices.Contains(cfg.EnvAllowlist, "OPENAI_API_KEY") {
+		t.Fatalf("inline removal touched other defaults: %v", cfg.EnvAllowlist)
+	}
+}
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := Default()
