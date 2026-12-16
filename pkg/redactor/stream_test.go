@@ -38,6 +38,76 @@ func TestRedactPrefixRuleRequiresEntropy(t *testing.T) {
 	}
 }
 
+func TestRedactEveryPrefixFamily(t *testing.T) {
+	cases := map[string]struct{}{
+		"sk-ant-":     {},
+		"sk-proj-":    {},
+		"sk-":         {},
+		"ghp_":        {},
+		"gho_":        {},
+		"ghu_":        {},
+		"ghs_":        {},
+		"github_pat_": {},
+		"AKIA":        {},
+		"ASIA":        {},
+		"xoxb-":       {},
+		"xoxp-":       {},
+		"glpat-":      {},
+		"AIza":        {},
+		"npm_":        {},
+		"r8_":         {},
+	}
+	if len(cases) != len(prefixFamilies) {
+		t.Fatalf("prefix test cases = %d, want %d", len(cases), len(prefixFamilies))
+	}
+
+	for _, family := range prefixFamilies {
+		if _, ok := cases[family.prefix]; !ok {
+			t.Fatalf("missing prefix test case for %s", family.prefix)
+		}
+		t.Run(family.prefix, func(t *testing.T) {
+			bodyLen := family.minLen
+			if bodyLen < 20 {
+				bodyLen = 20
+			}
+			if family.exactLen > 0 {
+				bodyLen = family.exactLen
+			}
+			alphabet := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+			if family.prefix == "AKIA" || family.prefix == "ASIA" {
+				alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+			}
+			highBody := make([]byte, bodyLen)
+			for i := range highBody {
+				highBody[i] = alphabet[i%len(alphabet)]
+			}
+			candidate := family.prefix + string(highBody)
+			r := New(Options{})
+			redacted := r.RedactString(candidate)
+			if strings.Contains(redacted, string(highBody)) {
+				t.Fatalf("high-entropy body survived redaction for %s", family.prefix)
+			}
+			if !strings.Contains(redacted, TokenPrefix) {
+				t.Fatalf("redaction token missing for %s", family.prefix)
+			}
+
+			lowBody := "a"
+			if family.prefix == "AKIA" || family.prefix == "ASIA" {
+				lowBody = "A"
+			}
+			lowCandidate := family.prefix + strings.Repeat(lowBody, bodyLen)
+			if got := r.RedactString(lowCandidate); got != lowCandidate {
+				t.Fatalf("low-entropy placeholder was redacted for %s", family.prefix)
+			}
+
+			embedded := "x" + candidate
+			if got := r.RedactString(embedded); got != embedded {
+				t.Fatalf("prefix inside identifier was redacted for %s", family.prefix)
+			}
+		})
+	}
+}
+
 func TestRedactJSONStaysValid(t *testing.T) {
 	secret := "jsonSecretValue9876543210"
 	r := New(Options{Secrets: []string{secret}})
