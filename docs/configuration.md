@@ -360,12 +360,14 @@ started in; `guard.Policy.WorkspaceRoot` overrides it for embedders.
 
 The same checks cover the forms a client actually sends:
 
-- Wrapped commands (`bash -lc`, `sh -c`, `powershell -Command`, `cmd /c`) are re-tokenized. Malformed quoting, substitutions, newlines, `eval`, and `--encodedcommand` fail closed.
-- `deny_paths` applies to `Read`, `Edit`, `Write`, `MultiEdit`, `Grep`, `Glob`, `LS`, and equivalents. A literal path, a glob such as `.e?v`, an inline `python3 -c`, or a redirect aimed at a protected file is refused before the client can run it.
+- Wrapped commands (`bash -lc`, `sh -c`, `powershell -Command`, `cmd /c`) are re-tokenized. Malformed quoting, substitutions, newlines, `eval`, and PowerShell `-EncodedCommand` or `-enc` fail closed.
+- Base64 decode stages piped into `sh`, `bash`, or `zsh` are blocked. `Invoke-Expression` and `iex` are blocked in PowerShell commands and wrapped scripts.
+- Inline programs passed to `python -c`, `python3 -c`, `node -e`, `ruby -e`, `perl -e`, and `pwsh -c` are inspected for path traversal, `~/`, `/etc/`, `/root/`, `C:\Users\`, and credential artifacts such as `.env`, `.ssh`, `.aws`, `wallet`, `seed`, `solflare`, and `id_rsa`.
+- `deny_paths` applies to `Read`, `Edit`, `Write`, `MultiEdit`, `Grep`, `Glob`, `LS`, and equivalents. A literal path, a glob such as `.e?v`, or a redirect aimed at a protected file is refused before the client can run it.
 - A broad search whose query hunts for keys, `.env`, or file names like `id_rsa` is blocked. Anything a permitted search returns is scrubbed on the way back out (`[REDACTED_BY_KFUSE]`).
 - Smart mode tracks consecutive failures per tool. Varied arguments that fail with the same normalized error share a signature. Transient upstream failures get jittered backoff from 250 ms to 2 s instead of a hard stop. Eight edits to one file inside 15 minutes trip. A successful shell command does not clear that counter.
 
-SSE tool blocks are held up to 256 KiB, then denied blocks become a plain assistant turn (`end_turn` on Anthropic, `finish_reason: stop` on OpenAI).
+SSE tool blocks are held up to 256 KiB, then denied blocks become a plain assistant turn (`end_turn` on Anthropic, `finish_reason: stop` on OpenAI). An oversized block is discarded and receives a valid text denial with `[kfuse: blocked tool call exceeding 256 KiB inspection limit]`. Uninspected tool chunks are never released on enforcing streams.
 
 ### Presets
 

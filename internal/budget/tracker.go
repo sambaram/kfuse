@@ -9,6 +9,8 @@ import (
 	"math"
 	"strings"
 	"sync"
+
+	pricingcatalog "github.com/sambaram/kfuse/internal/pricing"
 )
 
 const (
@@ -142,6 +144,7 @@ type Tracker struct {
 	cloudPrices    map[Provider]map[string]ModelPrice
 	cachedPrices   map[Provider]map[string]ModelPrice
 	cachedFallback map[Provider]ModelPrice
+	cachedIndex    *pricingcatalog.Index
 	// cachedProviderMax and cachedGlobalMax are the highest rates the loaded
 	// catalog offers per provider (and across all providers). They price a
 	// newly released model conservatively so it cannot bypass the budget with
@@ -177,8 +180,8 @@ type Tracker struct {
 	burnBuckets          []burnBucket
 	completedChargeRates []float64
 	completedChargeCount int
-	burnTestNow            int64
-	lastChargeUnix         int64
+	burnTestNow          int64
+	lastChargeUnix       int64
 }
 
 // NewTracker creates a tracker with a positive USD session limit.
@@ -385,8 +388,17 @@ func (t *Tracker) SetPricingCache(prices map[Provider]map[string]ModelPrice, fal
 	t.cachedProviderMax = providerMax
 	t.cachedGlobalMax = globalMax
 	t.hasCachedGlobalMax = haveGlobal
+	t.cachedIndex = nil
 	t.mu.Unlock()
 	return nil
+}
+
+// SetPricingIndex attaches an O(1) exact-rate index for the catalog already
+// installed by SetPricingCache. The next SetPricingCache call clears it.
+func (t *Tracker) SetPricingIndex(index *pricingcatalog.Index) {
+	t.mu.Lock()
+	t.cachedIndex = index
+	t.mu.Unlock()
 }
 
 func (t *Tracker) priceFor(provider Provider, model string) (ModelPrice, bool) {
@@ -404,6 +416,7 @@ func (t *Tracker) resolvePrice(provider Provider, model string, served bool) (Mo
 	custom := t.customPrices
 	cloud := t.cloudPrices
 	cached := t.cachedPrices
+	cachedIndex := t.cachedIndex
 	cachedFallback := t.cachedFallback
 	providerMax := t.cachedProviderMax
 	globalMax := t.cachedGlobalMax
@@ -421,6 +434,9 @@ func (t *Tracker) resolvePrice(provider Provider, model string, served bool) (Mo
 		return price, true
 	}
 	if price, ok := lookupCachedFamily(cloud, provider, normalized); ok {
+		return price, true
+	}
+	if price, ok := lookupIndexedPricing(cachedIndex, provider, normalized); ok {
 		return price, true
 	}
 	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {
@@ -561,6 +577,47 @@ func lookupCachedPricing(prices map[Provider]map[string]ModelPrice, provider Pro
 	return ModelPrice{}, false
 }
 
+func lookupIndexedPricing(index *pricingcatalog.Index, provider Provider, normalized string) (ModelPrice, bool) {
+	if index == nil {
+		return ModelPrice{}, false
+	}
+	if price, ok := indexedModelPrice(index, string(provider), normalized); ok {
+		return price, true
+	}
+	if !multiVendorProvider(provider) {
+		return ModelPrice{}, false
+	}
+	for _, candidate := range []Provider{
+		ProviderAnthropic, ProviderOpenAI, ProviderGemini, ProviderGrok,
+		ProviderDeepSeek, ProviderQwen, ProviderMiniMax,
+	} {
+		if candidate == provider {
+			continue
+		}
+		if price, ok := indexedModelPrice(index, string(candidate), normalized); ok {
+			return price, true
+		}
+	}
+	return ModelPrice{}, false
+}
+
+func indexedModelPrice(index *pricingcatalog.Index, provider, model string) (ModelPrice, bool) {
+	rate, ok := index.LookupCanonical(provider, model)
+	if !ok {
+		return ModelPrice{}, false
+	}
+	price := ModelPrice{
+		Input:      rate.Input,
+		Output:     rate.Output,
+		CacheWrite: rate.CacheWrite,
+		CacheRead:  rate.CacheRead,
+	}
+	if !usablePrice(price) {
+		return ModelPrice{}, false
+	}
+	return price, true
+}
+
 // lookupCachedFamily applies the longest-prefix family rule across the loaded
 // catalog. It runs after exact matching so a published family rate covers a
 // brand-new model version without overriding any exact entry.
@@ -589,41 +646,26 @@ func lookupPricing(prices map[string]ModelPrice, keys ...string) (ModelPrice, bo
 	if len(prices) == 0 {
 		return ModelPrice{}, false
 	}
-	seenCap := len(keys)
-	if len(keys) <= math.MaxInt/2 {
-		seenCap = len(keys) * 2
-	}
-	seen := make(map[string]struct{}, seenCap)
 	for _, key := range keys {
-		for _, candidate := range pricingKeyVariants(key) {
-			if candidate == "" {
-				continue
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		if price, ok := prices[key]; ok && usablePrice(price) {
+			return price, true
+		}
+		if strings.Contains(key, ".") {
+			if price, ok := prices[strings.ReplaceAll(key, ".", "-")]; ok && usablePrice(price) {
+				return price, true
 			}
-			if _, duplicate := seen[candidate]; duplicate {
-				continue
-			}
-			seen[candidate] = struct{}{}
-			if price, ok := prices[candidate]; ok && usablePrice(price) {
+		}
+		if strings.Contains(key, "-") {
+			if price, ok := prices[strings.ReplaceAll(key, "-", ".")]; ok && usablePrice(price) {
 				return price, true
 			}
 		}
 	}
 	return ModelPrice{}, false
-}
-
-func pricingKeyVariants(key string) []string {
-	key = strings.ToLower(strings.TrimSpace(key))
-	if key == "" {
-		return nil
-	}
-	variants := []string{key}
-	if strings.Contains(key, ".") {
-		variants = append(variants, strings.ReplaceAll(key, ".", "-"))
-	}
-	if strings.Contains(key, "-") {
-		variants = append(variants, strings.ReplaceAll(key, "-", "."))
-	}
-	return variants
 }
 
 // SetDailyLimit replaces the persistent daily cap at runtime, as directed by
@@ -1070,6 +1112,7 @@ func (t *Tracker) matchedPrice(provider Provider, model string) (ModelPrice, boo
 	custom := t.customPrices
 	cloud := t.cloudPrices
 	cached := t.cachedPrices
+	cachedIndex := t.cachedIndex
 	t.mu.Unlock()
 
 	if price, ok := lookupPricing(custom, normalized, raw); ok {
@@ -1082,6 +1125,9 @@ func (t *Tracker) matchedPrice(provider Provider, model string) (ModelPrice, boo
 		return price, true
 	}
 	if price, ok := lookupCachedFamily(cloud, provider, normalized); ok {
+		return price, true
+	}
+	if price, ok := lookupIndexedPricing(cachedIndex, provider, normalized); ok {
 		return price, true
 	}
 	if price, ok := lookupCachedPricing(cached, provider, normalized, raw); ok {

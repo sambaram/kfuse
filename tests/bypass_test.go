@@ -66,6 +66,13 @@ func TestShellBypassesBlockedByGuardPolicy(t *testing.T) {
 		{"substring glob", "bash", commandJSON("cat .env*")},
 		{"python inline open", "bash", commandJSON(`python3 -c "print(open('.env').read())"`)},
 		{"base64 pipe", "bash", commandJSON(`base64 -d .env | sh`)},
+		{"base64 decoded execution", "bash", commandJSON(`echo cHdk | base64 -d | bash`)},
+		{"powershell encoded", "powershell", commandJSON(`powershell -EncodedCommand SQBFAFgAIAAoACkA`)},
+		{"powershell iex", "powershell", commandJSON(`iex (Get-Content ./payload.ps1)`)},
+		{"python traversal", "bash", commandJSON(`python3 -c "print(open('../outside.txt').read())"`)},
+		{"node root path", "bash", commandJSON(`node -e "require('fs').readFileSync('/etc/passwd')"`)},
+		{"pwsh credential path", "bash", commandJSON(`pwsh -c "Get-Content '$HOME/.aws/credentials'"`)},
+		{"ruby wallet", "bash", commandJSON(`ruby -e "puts File.read('wallet.json')"`)},
 		{"ssh key read", "bash", commandJSON("cat ~/.ssh/id_rsa")},
 		{"git config read", "read_file", `{"file_path":"/home/dev/.git/config"}`},
 		{"notebook path", "notebook_read", `{"notebook_path":".env"}`},
@@ -82,6 +89,12 @@ func TestShellBypassesBlockedByGuardPolicy(t *testing.T) {
 	// A normal command must still pass, or the guard is useless.
 	if allowed, rule := policy.Evaluate("bash", commandJSON("go test ./...")); !allowed {
 		t.Fatalf("legitimate command blocked by %s", rule)
+	}
+	if allowed, rule := policy.Evaluate("bash", commandJSON(`echo cHdk | base64 -d`)); !allowed {
+		t.Fatalf("safe base64 decode blocked by %s", rule)
+	}
+	if allowed, rule := policy.Evaluate("bash", commandJSON(`python3 -c "print('hello world')"`)); !allowed {
+		t.Fatalf("safe inline python blocked by %s", rule)
 	}
 }
 

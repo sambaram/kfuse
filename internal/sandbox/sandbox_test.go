@@ -150,6 +150,23 @@ func TestResolveLaunchFailsClosedWithoutKernel(t *testing.T) {
 	}
 }
 
+func TestResolveLaunchWithContainmentSeparatesKernelAndProcessBoundaries(t *testing.T) {
+	mode, note, err := ResolveLaunchWithContainment("auto", false, true, false)
+	if err != nil || mode != string(ModeOff) || !strings.Contains(note, "Job Object") {
+		t.Fatalf("auto with containment only = %q %q %v", mode, note, err)
+	}
+	mode, _, err = ResolveLaunchWithContainment("enforce", false, true, false)
+	if err != nil || mode != string(ModeEnforce) {
+		t.Fatalf("enforce with containment only = %q %v", mode, err)
+	}
+	if _, _, err := ResolveLaunchWithContainment("enforce", false, true, true); err == nil {
+		t.Fatal("--no-net was accepted without a kernel network sandbox")
+	}
+	if _, _, err := ResolveLaunchWithContainment("auto", false, true, true); err == nil {
+		t.Fatal("--no-net was accepted with process containment alone")
+	}
+}
+
 func TestPrepareWrapsOnlyWhenEnforcing(t *testing.T) {
 	cfg := Config{Workspace: t.TempDir(), Mode: ModeWarn, ScrubEnv: true}
 	prepared := cfg.Prepare([]string{"true"}, []string{"API_KEY=secret"})

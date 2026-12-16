@@ -46,8 +46,10 @@ type Policy struct {
 
 // DefaultPaths are the protected prefixes used when deny_paths is omitted.
 func DefaultPaths() []string {
-	return []string{".github/workflows/", ".git/", ".kfuse.yaml"}
+	return append([]string(nil), defaultPaths...)
 }
+
+var defaultPaths = []string{".github/workflows/", ".git/", ".kfuse.yaml"}
 
 // DefaultShell is the phrase list used when deny_shell is omitted. Recursive
 // rm is context-aware separately; recognized Remove-Item/rd/rmdir/del/erase
@@ -55,10 +57,12 @@ func DefaultPaths() []string {
 // remain a fallback for wrapped or unparseable forms such as
 // `iex "Remove-Item -Recurse ..."`.
 func DefaultShell() []string {
-	return []string{
-		"remove-item -recurse", "remove-item -r",
-		"rd /s", "rmdir /s", "del /s",
-	}
+	return append([]string(nil), defaultShell...)
+}
+
+var defaultShell = []string{
+	"remove-item -recurse", "remove-item -r",
+	"rd /s", "rmdir /s", "del /s",
 }
 
 // Resolved fills built-in lists when guardrails are enabled and a list is empty.
@@ -67,13 +71,13 @@ func (p Policy) Resolved() Policy {
 		return p
 	}
 	if len(p.DenyShell) == 0 {
-		p.DenyShell = DefaultShell()
+		p.DenyShell = defaultShell
 		p.usingDefaultShell = true
 	} else {
 		p.usingDefaultShell = false
 	}
 	if len(p.DenyPaths) == 0 {
-		p.DenyPaths = DefaultPaths()
+		p.DenyPaths = defaultPaths
 	}
 	return p
 }
@@ -635,6 +639,52 @@ func segmentWordsDenied(words []string, rules []string) bool {
 	return false
 }
 
+func inlineInterpreterEscapeDenied(words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	letter, ok := inlineCodeLetter(commandBase(words[0]))
+	if !ok {
+		return false
+	}
+	for i := 1; i < len(words); i++ {
+		word := words[i]
+		if word == "--" {
+			return false
+		}
+		code, next, matched := takeInlineCode(word, letter)
+		if !matched {
+			continue
+		}
+		if next {
+			if i+1 >= len(words) {
+				return false
+			}
+			code = words[i+1]
+			i++
+		}
+		if inlineCodeEscapes(code) {
+			return true
+		}
+	}
+	return false
+}
+
+func inlineCodeEscapes(code string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(code, `\`, `/`))
+	for _, path := range []string{"..", "~/", "/etc/", "/root/", "c:/users/"} {
+		if strings.Contains(normalized, path) {
+			return true
+		}
+	}
+	for _, marker := range []string{".env", ".ssh", ".aws", "wallet", "seed", "solflare", "id_rsa"} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // inlineInterpreterDenied reports whether a python -c, python3 -c, node -e,
 // ruby -e, perl -e, or php -r program embeds a denied path. The program text
 // is still checked when it contains whitespace, which is the case argTargetsDenied
@@ -680,6 +730,8 @@ func inlineCodeLetter(base string) (byte, bool) {
 		return 'e', true
 	case "ruby", "perl":
 		return 'e', true
+	case "pwsh", "powershell":
+		return 'c', true
 	case "php":
 		return 'r', true
 	default:
@@ -690,9 +742,29 @@ func inlineCodeLetter(base string) (byte, bool) {
 	}
 }
 
-// takeInlineCode extracts the program attached to a short code flag. "-c" and
-// "-uc" consume the next word; "-cprint('x')" keeps the tail of the cluster.
 func takeInlineCode(word string, letter byte) (code string, next bool, ok bool) {
+	lower := strings.ToLower(word)
+	for _, long := range []struct {
+		name   string
+		letter byte
+	}{
+		{"command", 'c'},
+		{"code", 'c'},
+		{"eval", 'e'},
+		{"run", 'r'},
+	} {
+		if long.letter != letter {
+			continue
+		}
+		for _, prefix := range []string{"--" + long.name, "-" + long.name} {
+			if lower == prefix {
+				return "", true, true
+			}
+			if strings.HasPrefix(lower, prefix+"=") {
+				return word[len(prefix)+1:], false, true
+			}
+		}
+	}
 	if strings.HasPrefix(word, "--") || len(word) < 2 || word[0] != '-' {
 		return "", false, false
 	}

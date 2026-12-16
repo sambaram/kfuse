@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
@@ -388,9 +389,6 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		fmt.Fprintln(sess.ui, note)
 	}
 
-	child := exec.Command(prepared.Argv[0], prepared.Argv[1:]...)
-	child.Env = prepared.Env
-
 	stdoutWriter, stderrWriter := opts.Stdout, opts.Stderr
 	var outputSinks []*redactor.StreamWriter
 	if opts.RedactOutput {
@@ -402,26 +400,50 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		outputSinks = append(outputSinks, stdoutSink, stderrSink)
 		fmt.Fprintf(sess.ui, "[KFUSE] output redaction armed with %d harvested secret(s)\n", len(secrets))
 	}
-	child.Stdin = opts.Stdin
-	child.Stdout = stdoutWriter
-	child.Stderr = stderrWriter
 	if err := ctx.Err(); err != nil {
 		_ = shutdownServer(server, listener, serveErr)
 		return Summary{}, err
 	}
-	if err := child.Start(); err != nil {
+	newChild := func(attr *syscall.SysProcAttr) *exec.Cmd {
+		attr = sandbox.SuspendForContainment(attr)
+		cmd := exec.Command(prepared.Argv[0], prepared.Argv[1:]...)
+		cmd.Env = prepared.Env
+		cmd.SysProcAttr = attr
+		cmd.Stdin = opts.Stdin
+		cmd.Stdout = stdoutWriter
+		cmd.Stderr = stderrWriter
+		return cmd
+	}
+	child := newChild(prepared.SysProcAttr)
+	startErr := child.Start()
+	if startErr != nil && prepared.LowIntegrity {
+		fmt.Fprintf(
+			sess.ui,
+			"[KFUSE] low-integrity sandbox unavailable: %v; retrying with Windows Job Object containment only\n",
+			startErr,
+		)
+		child = newChild(nil)
+		startErr = child.Start()
+	}
+	if startErr != nil {
 		_ = shutdownServer(server, listener, serveErr)
-		return Summary{}, fmt.Errorf("start %s: %w", opts.Command[0], err)
+		return Summary{}, fmt.Errorf("start %s: %w", opts.Command[0], startErr)
 	}
 	releaseJob := func() {}
+	defer func() { releaseJob() }()
 	if child.Process != nil {
 		var jobErr error
 		releaseJob, jobErr = sandbox.BindJob(child.Process.Pid)
 		if jobErr != nil {
 			fmt.Fprintf(sess.ui, "[KFUSE] job object not applied: %v\n", jobErr)
 		}
+		if resumeErr := sandbox.ResumeContainment(child.Process.Pid); resumeErr != nil {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+			_ = shutdownServer(server, listener, serveErr)
+			return Summary{}, fmt.Errorf("resume contained child: %w", resumeErr)
+		}
 	}
-	defer releaseJob()
 
 	stopSignals := watchSignals(child)
 	waitDone := make(chan struct{})

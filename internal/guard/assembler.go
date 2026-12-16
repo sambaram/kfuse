@@ -5,11 +5,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"sync"
 
 	"github.com/sambaram/kfuse/internal/budget"
 )
 
-const maxSSELineBytes = 1 << 20
+const (
+	maxSSELineBytes         = 1 << 20
+	maxPooledScratchBytes   = 1 << 20
+	inputTooLargeDenialText = "[kfuse: blocked tool call exceeding 256 KiB inspection limit]"
+)
+
+type assemblerScratch struct {
+	line    []byte
+	hold    []byte
+	partial []byte
+	event   []byte
+}
+
+var assemblerScratchPool = sync.Pool{
+	New: func() any {
+		return &assemblerScratch{
+			line:    make([]byte, 0, 32<<10),
+			hold:    make([]byte, 0, 32<<10),
+			partial: make([]byte, 0, 4<<10),
+			event:   make([]byte, 0, 256),
+		}
+	},
+}
 
 // Verdict is a metadata-only guardrail result. It never carries a command,
 // path, or prompt. The name is not Decision: that type already belongs to
@@ -29,13 +52,15 @@ type Assembler struct {
 
 	lineBuf      []byte
 	emit         []byte
+	emitHint     int
 	pendingEvent []byte
 
+	scratch  *assemblerScratch
 	holding  bool
 	hold     []byte
 	index    int
 	name     string
-	partial  bytes.Buffer
+	partial  []byte
 	overflow bool
 	swallow  bool
 	// passthrough streams a held block unchanged after an overflow in shadow
@@ -58,7 +83,7 @@ type openAITool struct {
 	index int
 	id    string
 	name  string
-	args  bytes.Buffer
+	args  []byte
 }
 
 // NewAssembler returns nil when policy is disabled so the proxy keeps the
@@ -71,12 +96,11 @@ func NewAssembler(provider budget.Provider, policy Policy, shadow bool, onDecide
 		policy:   policy.Resolved(),
 		shadow:   shadow,
 		onDecide: onDecide,
-		tools:    make(map[int]*openAITool),
 	}
 	switch provider {
 	case budget.ProviderAnthropic:
 		a.kind = kindAnthropic
-	case budget.ProviderOpenAI, budget.ProviderOpenRouter, budget.ProviderGrok:
+	case budget.ProviderOpenAI, budget.ProviderOpenRouter, budget.ProviderGrok, budget.ProviderDeepSeek:
 		a.kind = kindOpenAI
 	}
 	return a
@@ -87,45 +111,61 @@ func (a *Assembler) Push(chunk []byte) []byte {
 	if a == nil {
 		return chunk
 	}
+	a.ensureScratch()
 	a.lineBuf = append(a.lineBuf, chunk...)
-	if len(a.lineBuf) > maxSSELineBytes && !bytes.Contains(a.lineBuf, []byte("\n")) {
+	if len(a.lineBuf) > maxSSELineBytes && bytes.IndexByte(a.lineBuf, '\n') < 0 {
+		if len(a.pendingEvent) > 0 {
+			a.release(a.pendingEvent)
+			a.pendingEvent = a.pendingEvent[:0]
+		}
 		if !a.holding {
 			if a.shadow {
 				// Shadow mode must not inject a synthetic event. Release the
 				// buffered bytes and keep the shadow stream intact.
 				a.release(a.lineBuf)
-				a.lineBuf = nil
+				a.lineBuf = a.lineBuf[:0]
 				a.note(RuleInputTooLarge)
 			} else {
-				a.lineBuf = nil
-				a.emitDenial(0, RuleInputTooLarge)
+				a.lineBuf = a.lineBuf[:0]
+				a.emitDenial(a.index, RuleInputTooLarge)
 			}
 		} else if a.shadow {
 			// Bound a shadow hold without mutating the stream.
 			a.overflow = true
 			a.passthrough = true
 			a.release(a.hold)
-			a.hold = nil
+			a.hold = a.hold[:0]
 			a.release(a.lineBuf)
-			a.lineBuf = nil
+			a.lineBuf = a.lineBuf[:0]
 		} else {
-			a.lineBuf = nil
+			a.lineBuf = a.lineBuf[:0]
 			a.overflow = true
-			a.hold = nil
+			a.hold = a.hold[:0]
 			a.swallow = true
 		}
 	}
+	a.emitHint = len(a.lineBuf)
+	if a.holding {
+		a.emitHint += len(a.hold) + 256
+	}
+	buf := a.lineBuf
+	consumed := 0
 	for {
-		i := bytes.IndexByte(a.lineBuf, '\n')
+		i := bytes.IndexByte(buf[consumed:], '\n')
 		if i < 0 {
 			break
 		}
-		line := append([]byte(nil), a.lineBuf[:i+1]...)
-		a.lineBuf = append([]byte(nil), a.lineBuf[i+1:]...)
+		line := buf[consumed : consumed+i+1]
+		consumed += i + 1
 		a.consume(line)
+	}
+	if consumed > 0 {
+		remaining := copy(buf, buf[consumed:])
+		a.lineBuf = buf[:remaining]
 	}
 	out := a.emit
 	a.emit = nil
+	a.emitHint = 0
 	return out
 }
 
@@ -135,13 +175,13 @@ func (a *Assembler) Finish() []byte {
 		return nil
 	}
 	if len(a.lineBuf) > 0 {
-		line := append([]byte(nil), a.lineBuf...)
-		a.lineBuf = nil
+		line := a.lineBuf
+		a.lineBuf = a.lineBuf[:0]
 		a.consume(line)
 	}
 	if len(a.pendingEvent) > 0 && !a.holding {
 		a.release(a.pendingEvent)
-		a.pendingEvent = nil
+		a.pendingEvent = a.pendingEvent[:0]
 	}
 	if a.holding {
 		a.overflow = true
@@ -153,7 +193,46 @@ func (a *Assembler) Finish() []byte {
 	}
 	out := a.emit
 	a.emit = nil
+	a.releaseScratch()
 	return out
+}
+
+func (a *Assembler) ensureScratch() {
+	if a.scratch != nil {
+		return
+	}
+	s := assemblerScratchPool.Get().(*assemblerScratch)
+	a.scratch = s
+	a.lineBuf = s.line[:0]
+	a.hold = s.hold[:0]
+	a.partial = s.partial[:0]
+	a.pendingEvent = s.event[:0]
+}
+
+func (a *Assembler) releaseScratch() {
+	s := a.scratch
+	if s == nil {
+		return
+	}
+	s.line = a.lineBuf[:0]
+	s.hold = a.hold[:0]
+	s.partial = a.partial[:0]
+	s.event = a.pendingEvent[:0]
+	clear(s.line[:cap(s.line)])
+	clear(s.hold[:cap(s.hold)])
+	clear(s.partial[:cap(s.partial)])
+	clear(s.event[:cap(s.event)])
+	if cap(s.line) <= maxPooledScratchBytes &&
+		cap(s.hold) <= maxPooledScratchBytes &&
+		cap(s.partial) <= maxPooledScratchBytes &&
+		cap(s.event) <= maxPooledScratchBytes {
+		assemblerScratchPool.Put(s)
+	}
+	a.scratch = nil
+	a.lineBuf = nil
+	a.hold = nil
+	a.partial = nil
+	a.pendingEvent = nil
 }
 
 func (a *Assembler) consume(line []byte) {
@@ -176,20 +255,20 @@ func (a *Assembler) consume(line []byte) {
 			if len(a.pendingEvent) > 0 {
 				a.release(a.pendingEvent)
 			}
-			a.pendingEvent = append([]byte(nil), line...)
+			a.pendingEvent = append(a.pendingEvent[:0], line...)
 			return
 		}
 		if isAnthropicToolStart(payload) {
 			a.kind = kindAnthropic
-			a.beginHold(append(append([]byte(nil), a.pendingEvent...), line...))
-			a.pendingEvent = nil
+			a.beginHold(a.pendingEvent, line)
+			a.pendingEvent = a.pendingEvent[:0]
 			a.index, a.name = anthropicStart(payload)
 			return
 		}
 		if isOpenAIToolLine(payload) {
 			a.kind = kindOpenAI
-			a.beginHold(append(append([]byte(nil), a.pendingEvent...), line...))
-			a.pendingEvent = nil
+			a.beginHold(a.pendingEvent, line)
+			a.pendingEvent = a.pendingEvent[:0]
 			a.absorbOpenAI(payload)
 			if isOpenAIFinish(payload) {
 				a.finishOpenAI()
@@ -198,7 +277,7 @@ func (a *Assembler) consume(line []byte) {
 		}
 		if len(a.pendingEvent) > 0 {
 			a.release(a.pendingEvent)
-			a.pendingEvent = nil
+			a.pendingEvent = a.pendingEvent[:0]
 		}
 		a.release(line)
 		return
@@ -209,11 +288,11 @@ func (a *Assembler) consume(line []byte) {
 			// Preserve the shadow stream while bounding the buffer.
 			a.hold = append(a.hold, line...)
 			a.release(a.hold)
-			a.hold = nil
+			a.hold = a.hold[:0]
 			a.passthrough = true
 			return
 		}
-		a.hold = nil
+		a.hold = a.hold[:0]
 		a.swallow = true
 		if isAnthropicStop(payload) || isOpenAIFinish(payload) {
 			a.finishHeld()
@@ -235,14 +314,21 @@ func (a *Assembler) consume(line []byte) {
 	}
 }
 
-func (a *Assembler) beginHold(line []byte) {
+func (a *Assembler) beginHold(prefix, line []byte) {
 	a.holding = true
-	a.hold = append([]byte(nil), line...)
-	a.partial.Reset()
+	a.hold = append(a.hold[:0], prefix...)
+	a.hold = append(a.hold, line...)
+	a.partial = a.partial[:0]
 	a.overflow = false
 	a.swallow = false
 	a.passthrough = false
-	a.tools = make(map[int]*openAITool)
+	if a.kind == kindOpenAI {
+		if a.tools == nil {
+			a.tools = make(map[int]*openAITool)
+		} else {
+			clear(a.tools)
+		}
+	}
 	a.name = ""
 	a.index = 0
 }
@@ -264,11 +350,11 @@ func (a *Assembler) absorbAnthropic(payload []byte) {
 		a.overflow = true
 		return
 	}
-	if a.partial.Len()+len(event.Delta.PartialJSON) > maxToolInputBytes {
+	if len(a.partial)+len(event.Delta.PartialJSON) > maxToolInputBytes {
 		a.overflow = true
 		return
 	}
-	a.partial.WriteString(event.Delta.PartialJSON)
+	a.partial = append(a.partial, event.Delta.PartialJSON...)
 }
 
 func (a *Assembler) finishAnthropic() {
@@ -276,7 +362,7 @@ func (a *Assembler) finishAnthropic() {
 	if a.overflow {
 		allowed, rule = false, RuleInputTooLarge
 	} else {
-		allowed, rule = a.policy.Evaluate(a.name, a.partial.String())
+		allowed, rule = a.policy.Evaluate(a.name, string(a.partial))
 	}
 	a.applyHold(allowed, rule, a.denialAnthropic(a.index, rule))
 }
@@ -302,11 +388,11 @@ func (a *Assembler) absorbOpenAI(payload []byte) {
 			if call.Function.Name != "" {
 				tool.name = call.Function.Name
 			}
-			if tool.args.Len()+len(call.Function.Arguments) > maxToolInputBytes {
+			if len(tool.args)+len(call.Function.Arguments) > maxToolInputBytes {
 				a.overflow = true
 				continue
 			}
-			tool.args.WriteString(call.Function.Arguments)
+			tool.args = append(tool.args, call.Function.Arguments...)
 		}
 	}
 }
@@ -326,14 +412,14 @@ func (a *Assembler) finishOpenAI() {
 	rule := ""
 	for _, index := range indexes {
 		tool := a.tools[index]
-		allowed, toolRule := a.policy.Evaluate(tool.name, tool.args.String())
+		allowed, toolRule := a.policy.Evaluate(tool.name, string(tool.args))
 		if allowed {
 			kept = append(kept, openAIToolCall{
 				Index: tool.index,
 				ID:    tool.id,
 				Function: openAIFunction{
 					Name:      tool.name,
-					Arguments: tool.args.String(),
+					Arguments: string(tool.args),
 				},
 			})
 			continue
@@ -363,13 +449,13 @@ func (a *Assembler) applyHold(allowed bool, rule string, replacement []byte) {
 		a.denied = true
 	}
 	a.holding = false
-	a.hold = nil
-	a.partial.Reset()
+	a.hold = a.hold[:0]
+	a.partial = a.partial[:0]
 	a.overflow = false
 	a.swallow = false
 	a.passthrough = false
 	a.name = ""
-	a.tools = make(map[int]*openAITool)
+	clear(a.tools)
 }
 
 func (a *Assembler) release(line []byte) {
@@ -379,11 +465,18 @@ func (a *Assembler) release(line []byte) {
 	if a.denied && !a.shadow {
 		line = patchStopReason(line)
 	}
+	if len(a.emit) == 0 && cap(a.emit) == 0 && a.emitHint > 0 {
+		a.emit = make([]byte, 0, a.emitHint)
+	}
 	a.emit = append(a.emit, line...)
 }
 
 func (a *Assembler) emitDenial(index int, rule string) {
-	a.release(a.denialAnthropic(index, rule))
+	if a.kind == kindOpenAI {
+		a.release(openAIDenial(rule, nil))
+	} else {
+		a.release(a.denialAnthropic(index, rule))
+	}
 	a.note(rule)
 	a.denied = true
 }
@@ -405,6 +498,7 @@ func (a *Assembler) denialAnthropic(index int, rule string) []byte {
 		Type:  "content_block_delta",
 		Index: index,
 		Delta: anthropicDelta{Type: "text_delta", Text: text},
+		Rule:  ruleMetadata(rule),
 	})
 	if err != nil {
 		delta = []byte(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"kfuse blocked this tool call."}}`)
@@ -414,7 +508,17 @@ func (a *Assembler) denialAnthropic(index int, rule string) []byte {
 }
 
 func denialText(rule string) string {
+	if rule == RuleInputTooLarge {
+		return inputTooLargeDenialText
+	}
 	return fmt.Sprintf("kfuse blocked this tool call (%s). Stop and ask the user before retrying.", rule)
+}
+
+func ruleMetadata(rule string) string {
+	if rule == RuleInputTooLarge {
+		return rule
+	}
+	return ""
 }
 
 func patchStopReason(line []byte) []byte {
@@ -530,7 +634,7 @@ func openAIDenial(rule string, kept []openAIToolCall) []byte {
 	if len(kept) > 0 {
 		delta["tool_calls"] = kept
 	}
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"choices": []any{
 			map[string]any{
 				"index":         0,
@@ -538,7 +642,11 @@ func openAIDenial(rule string, kept []openAIToolCall) []byte {
 				"finish_reason": "stop",
 			},
 		},
-	})
+	}
+	if metadata := ruleMetadata(rule); metadata != "" {
+		payload["kfuse_rule"] = metadata
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		body = []byte(`{"choices":[{"index":0,"delta":{"content":"kfuse blocked this tool call."},"finish_reason":"stop"}]}`)
 	}
@@ -560,6 +668,7 @@ func openAIDenial(rule string, kept []openAIToolCall) []byte {
 type anthropicEvent struct {
 	Type         string `json:"type"`
 	Index        int    `json:"index"`
+	Rule         string `json:"kfuse_rule,omitempty"`
 	ContentBlock struct {
 		Type string `json:"type"`
 		Name string `json:"name"`

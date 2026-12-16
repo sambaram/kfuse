@@ -174,10 +174,16 @@ func (m *Matcher) Longest() int {
 // so a short secret that is a prefix of a longer value never leaves the tail of
 // the longer value unredacted.
 func (m *Matcher) FindAll(haystack []byte) []Match {
+	return m.FindAllInto(haystack, nil)
+}
+
+// FindAllInto writes non-overlapping matches into dst's backing storage and
+// returns the populated prefix.
+func (m *Matcher) FindAllInto(haystack []byte, dst []Match) []Match {
 	if m == nil || m.empty || len(haystack) == 0 {
-		return nil
+		return dst[:0]
 	}
-	var raw []Match
+	raw := dst[:0]
 	node := int32(0)
 	for i := 0; i < len(haystack); i++ {
 		b := haystack[i]

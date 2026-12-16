@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package sandbox
 
@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"syscall"
 )
 
 func platformSupported() bool { return false }
@@ -13,8 +14,8 @@ func platformSupported() bool { return false }
 // wrapPlatform reports that this platform has no kernel sandbox backend. The
 // caller keeps environment scrubbing and logs a warning; it never pretends the
 // child is isolated.
-func wrapPlatform(c Config, argv, env []string) ([]string, []string, []string, func(), error) {
-	return nil, nil, nil, func() {}, fmt.Errorf(
+func wrapPlatform(c Config, argv, env []string) ([]string, []string, []string, func(), *syscall.SysProcAttr, bool, error) {
+	return nil, nil, nil, func() {}, nil, false, fmt.Errorf(
 		"no kernel sandbox backend for %s/%s; environment scrubbing and the proxy allowlist still apply",
 		runtime.GOOS, runtime.GOARCH)
 }

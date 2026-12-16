@@ -6,88 +6,90 @@ import (
 	"fmt"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
-var (
-	modkernel32                  = syscall.NewLazyDLL("kernel32.dll")
-	procCreateJobObjectW         = modkernel32.NewProc("CreateJobObjectW")
-	procSetInformationJobObject  = modkernel32.NewProc("SetInformationJobObject")
-	procAssignProcessToJobObject = modkernel32.NewProc("AssignProcessToJobObject")
-	procOpenProcess              = modkernel32.NewProc("OpenProcess")
-	procCloseHandle              = modkernel32.NewProc("CloseHandle")
-)
+const jobActiveProcessLimit = 64
 
-const (
-	jobObjectExtendedLimitInformation = 9
-	jobObjectLimitKillOnJobClose      = 0x2000
-	processSetQuota                   = 0x0100
-	processTerminate                  = 0x0001
-)
+func containmentSupported() bool { return true }
 
-type ioCounters struct {
-	ReadOperationCount  uint64
-	WriteOperationCount uint64
-	OtherOperationCount uint64
-	ReadTransferCount   uint64
-	WriteTransferCount  uint64
-	OtherTransferCount  uint64
-}
+var procNtResumeProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
 
-type jobBasicLimit struct {
-	PerProcessUserTimeLimit int64
-	PerJobUserTimeLimit     int64
-	LimitFlags              uint32
-	MinimumWorkingSetSize   uintptr
-	MaximumWorkingSetSize   uintptr
-	ActiveProcessLimit      uint32
-	Affinity                uintptr
-	PriorityClass           uint32
-	SchedulingClass         uint32
-}
-
-type jobExtendedLimit struct {
-	Basic                 jobBasicLimit
-	Io                    ioCounters
-	ProcessMemoryLimit    uintptr
-	JobMemoryLimit        uintptr
-	PeakProcessMemoryUsed uintptr
-	PeakJobMemoryUsed     uintptr
-}
-
-// BindJob places pid in a job that ends when the returned function runs or
-// the parent process exits. Closing the job handle kills the child, so a
-// crashed kfuse does not leave an overnight agent behind.
+// BindJob places pid in a job that ends when the returned function runs or the
+// parent process exits. Active-process limits stop a runaway agent from
+// forking without bound, while kill-on-close prevents orphaned process trees.
 func BindJob(pid int) (func(), error) {
+	return bindJob(pid, jobActiveProcessLimit)
+}
+
+func bindJob(pid int, activeProcessLimit uint32) (func(), error) {
 	noop := func() {}
 	if pid <= 0 {
 		return noop, fmt.Errorf("job object: invalid pid")
 	}
-	job, _, err := procCreateJobObjectW.Call(0, 0)
-	if job == 0 {
-		return noop, fmt.Errorf("CreateJobObjectW: %v", err)
+	if activeProcessLimit == 0 {
+		return noop, fmt.Errorf("job object: invalid active-process limit")
 	}
-	info := jobExtendedLimit{}
-	info.Basic.LimitFlags = jobObjectLimitKillOnJobClose
-	ok, _, err := procSetInformationJobObject.Call(
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return noop, fmt.Errorf("CreateJobObject: %w", err)
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags =
+		windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+	info.BasicLimitInformation.ActiveProcessLimit = activeProcessLimit
+	ok, err := windows.SetInformationJobObject(
 		job,
-		jobObjectExtendedLimitInformation,
+		windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)),
-		uintptr(unsafe.Sizeof(info)),
+		uint32(unsafe.Sizeof(info)),
 	)
 	if ok == 0 {
-		procCloseHandle.Call(job)
-		return noop, fmt.Errorf("SetInformationJobObject: %v", err)
+		_ = windows.CloseHandle(job)
+		return noop, fmt.Errorf("SetInformationJobObject: %w", err)
 	}
-	procHandle, _, err := procOpenProcess.Call(processSetQuota|processTerminate, 0, uintptr(pid))
-	if procHandle == 0 {
-		procCloseHandle.Call(job)
-		return noop, fmt.Errorf("OpenProcess: %v", err)
+	process, err := windows.OpenProcess(
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
+		false,
+		uint32(pid),
+	)
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return noop, fmt.Errorf("OpenProcess: %w", err)
 	}
-	ok, _, err = procAssignProcessToJobObject.Call(job, procHandle)
-	procCloseHandle.Call(procHandle)
-	if ok == 0 {
-		procCloseHandle.Call(job)
-		return noop, fmt.Errorf("AssignProcessToJobObject: %v", err)
+	err = windows.AssignProcessToJobObject(job, process)
+	_ = windows.CloseHandle(process)
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return noop, fmt.Errorf("AssignProcessToJobObject: %w", err)
 	}
-	return func() { procCloseHandle.Call(job) }, nil
+	return func() { _ = windows.CloseHandle(job) }, nil
+}
+
+func suspendForContainment(attr *syscall.SysProcAttr) *syscall.SysProcAttr {
+	if attr == nil {
+		attr = &syscall.SysProcAttr{}
+	}
+	attr.CreationFlags |= windows.CREATE_SUSPENDED
+	return attr
+}
+
+func resumeContainment(pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("resume process: invalid pid")
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, uint32(pid))
+	if err != nil {
+		return fmt.Errorf("open suspended process: %w", err)
+	}
+	defer windows.CloseHandle(process)
+	if err := procNtResumeProcess.Find(); err != nil {
+		return fmt.Errorf("find NtResumeProcess: %w", err)
+	}
+	status, _, _ := procNtResumeProcess.Call(uintptr(process))
+	if status != 0 {
+		return fmt.Errorf("NtResumeProcess: status 0x%x", status)
+	}
+	return nil
 }

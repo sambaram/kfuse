@@ -14,10 +14,14 @@ func enforcePolicy() Policy {
 }
 
 func feed(a *Assembler, in string) []byte {
+	return feedChunks(a, in, 5)
+}
+
+func feedChunks(a *Assembler, in string, size int) []byte {
 	t := []byte(in)
 	var out []byte
 	for len(t) > 0 {
-		n := 5
+		n := size
 		if n > len(t) {
 			n = len(t)
 		}
@@ -26,6 +30,30 @@ func feed(a *Assembler, in string) []byte {
 	}
 	out = append(out, a.Finish()...)
 	return out
+}
+
+func assertValidSSE(t *testing.T, stream string) {
+	t.Helper()
+	for _, block := range strings.Split(stream, "\n\n") {
+		if strings.TrimSpace(block) == "" {
+			continue
+		}
+		var payload string
+		for _, line := range strings.Split(block, "\n") {
+			switch {
+			case strings.HasPrefix(line, "event:"):
+			case strings.HasPrefix(line, "data:"):
+				payload = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			}
+		}
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+			t.Fatalf("invalid SSE JSON %q: %v", payload, err)
+		}
+	}
 }
 
 func anthropicTool(index int, name, input string) string {
@@ -615,5 +643,63 @@ func TestAssemblerBlocksIndirectDenyPathBypasses(t *testing.T) {
 				t.Fatalf("verdicts = %+v", verdicts)
 			}
 		})
+	}
+}
+
+func TestAnthropicOversizedToolCallEmitsExactDenial(t *testing.T) {
+	padding := strings.Repeat("A", 300<<10)
+	input := `{"command":"echo ` + padding + `"}`
+	stream := anthropicTool(4, "Bash", input) + messageDelta()
+	var verdicts []Verdict
+	a := NewAssembler(budget.ProviderAnthropic, enforcePolicy(), false, func(v Verdict) {
+		verdicts = append(verdicts, v)
+	})
+	got := string(feedChunks(a, stream, 4096))
+
+	if !strings.Contains(got, inputTooLargeDenialText) || !strings.Contains(got, `"index":4`) {
+		t.Fatalf("missing exact oversized-tool denial:\n%s", got)
+	}
+	if strings.Contains(got, padding[:256]) || strings.Contains(got, `"tool_use"`) {
+		t.Fatalf("oversized tool input or tool block leaked")
+	}
+	if !strings.Contains(got, `"stop_reason":"end_turn"`) || strings.Contains(got, `"stop_reason":"tool_use"`) {
+		t.Fatalf("stream did not end cleanly:\n%s", got)
+	}
+	assertValidSSE(t, got)
+	if len(verdicts) != 1 || verdicts[0].RuleID != RuleInputTooLarge || verdicts[0].Shadow {
+		t.Fatalf("verdicts = %+v", verdicts)
+	}
+}
+
+func TestOpenAIOversizedToolCallEmitsExactDenial(t *testing.T) {
+	padding := strings.Repeat("B", 300<<10)
+	arguments := `{"command":"echo ` + padding + `"}`
+	encodedArgs, err := json.Marshal(arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := "" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_big\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":" + string(encodedArgs) + "}}]},\"finish_reason\":null}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	var verdicts []Verdict
+	a := NewAssembler(budget.ProviderOpenAI, enforcePolicy(), false, func(v Verdict) {
+		verdicts = append(verdicts, v)
+	})
+	got := string(feedChunks(a, stream, 4096))
+
+	if !strings.Contains(got, inputTooLargeDenialText) {
+		t.Fatalf("missing exact oversized-tool denial:\n%s", got)
+	}
+	if strings.Contains(got, padding[:256]) || strings.Contains(got, `"tool_calls"`) || strings.Contains(got, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("oversized tool input or tool block leaked")
+	}
+	if !strings.Contains(got, `"finish_reason":"stop"`) || !strings.Contains(got, "data: [DONE]") {
+		t.Fatalf("stream did not end cleanly:\n%s", got)
+	}
+	assertValidSSE(t, got)
+	if len(verdicts) != 1 || verdicts[0].RuleID != RuleInputTooLarge || verdicts[0].Shadow {
+		t.Fatalf("verdicts = %+v", verdicts)
 	}
 }

@@ -45,16 +45,20 @@ type StreamReader struct {
 	src      io.Reader
 	redactor *Redactor
 	overlap  int
-	chunk    int
 
+	buffers  *streamBuffers
 	pending  []byte
 	out      []byte
+	outPos   int
 	chunkBuf []byte
+	matches  []Match
+	spans    []span
 	err      error
 	eof      bool
 	probed   bool
 	binary   bool
 	flushed  bool
+	released bool
 }
 
 // NewStreamReader wraps src. A nil redactor is treated as a pass-through.
@@ -63,7 +67,16 @@ func NewStreamReader(src io.Reader, r *Redactor) *StreamReader {
 	if r != nil {
 		overlap = r.Overlap()
 	}
-	return &StreamReader{src: src, redactor: r, overlap: overlap, chunk: DefaultChunk}
+	buffers := acquireStreamBuffers(true)
+	return &StreamReader{
+		src:      src,
+		redactor: r,
+		overlap:  overlap,
+		buffers:  buffers,
+		pending:  buffers.pending[:0],
+		out:      buffers.out[:0],
+		chunkBuf: buffers.chunk[:DefaultChunk],
+	}
 }
 
 // Read implements io.Reader.
@@ -71,19 +84,31 @@ func (s *StreamReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if s.released {
+		if s.err != nil {
+			return 0, s.err
+		}
+		return 0, io.EOF
+	}
 	for {
-		if len(s.out) > 0 {
-			n := copy(p, s.out)
-			if n == len(s.out) {
+		if s.outPos < len(s.out) {
+			n := copy(p, s.out[s.outPos:])
+			s.outPos += n
+			if s.outPos == len(s.out) {
 				s.out = s.out[:0]
-			} else {
-				s.out = s.out[n:]
+				s.outPos = 0
 			}
 			return n, nil
 		}
 		if s.binary || s.redactor == nil {
 			if s.err != nil {
-				return 0, s.err
+				err := s.err
+				s.release()
+				return 0, err
+			}
+			if s.eof {
+				s.release()
+				return 0, io.EOF
 			}
 			n, err := s.src.Read(p)
 			if n > 0 {
@@ -91,6 +116,7 @@ func (s *StreamReader) Read(p []byte) (int, error) {
 			}
 			if err != nil {
 				s.err = err
+				s.release()
 				return 0, err
 			}
 			continue
@@ -105,16 +131,16 @@ func (s *StreamReader) Read(p []byte) (int, error) {
 				}
 			}
 			if s.err != nil {
-				return 0, s.err
+				err := s.err
+				s.release()
+				return 0, err
 			}
+			s.release()
 			return 0, io.EOF
 		}
 		if !s.probed {
 			s.probe()
 			continue
-		}
-		if s.chunkBuf == nil {
-			s.chunkBuf = make([]byte, s.chunk)
 		}
 		n, err := s.src.Read(s.chunkBuf)
 		if n > 0 {
@@ -131,15 +157,18 @@ func (s *StreamReader) Read(p []byte) (int, error) {
 	}
 }
 
-// probe reads the binary-detection prefix. Text data stays in pending for the
-// normal redaction path.
 func (s *StreamReader) probe() {
 	for len(s.pending) < binaryProbeSize && !s.eof && s.err == nil {
-		buffer := make([]byte, binaryProbeSize-len(s.pending))
-		n, err := s.src.Read(buffer)
-		if n > 0 {
-			s.pending = append(s.pending, buffer[:n]...)
+		need := binaryProbeSize - len(s.pending)
+		if cap(s.pending)-len(s.pending) < need {
+			grown := make([]byte, len(s.pending), len(s.pending)+need)
+			copy(grown, s.pending)
+			s.pending = grown
 		}
+		start := len(s.pending)
+		s.pending = s.pending[:start+need]
+		n, err := s.src.Read(s.pending[start:])
+		s.pending = s.pending[:start+n]
 		switch err {
 		case nil:
 		case io.EOF:
@@ -152,7 +181,7 @@ func (s *StreamReader) probe() {
 	if DetectBinary(s.pending) {
 		s.binary = true
 		s.out = append(s.out, s.pending...)
-		s.pending = nil
+		s.pending = s.pending[:0]
 	}
 }
 
@@ -161,23 +190,21 @@ func (s *StreamReader) process(final bool) {
 	if len(s.pending) == 0 {
 		return
 	}
+	s.matches, s.spans = s.redactor.findSpansInto(s.pending, s.matches[:0], s.spans[:0])
 	if final {
-		s.out = append(s.out, s.redactor.RedactBytes(s.pending)...)
-		s.pending = nil
+		s.out = s.redactor.appendRedacted(s.out, s.pending, s.spans, len(s.pending))
+		s.pending = s.pending[:0]
 		return
 	}
 	limit := len(s.pending) - s.overlap
 	if limit <= 0 {
 		return
 	}
-	spans := s.redactor.FindSpans(s.pending)
-	for _, sp := range spans {
+	for _, sp := range s.spans {
 		if sp.start >= limit {
 			break
 		}
 		if sp.end > limit {
-			// A secret straddles the boundary: stop before it and wait for
-			// more bytes instead of emitting half a credential.
 			limit = sp.start
 			break
 		}
@@ -185,7 +212,28 @@ func (s *StreamReader) process(final bool) {
 	if limit <= 0 {
 		return
 	}
-	s.out = s.redactor.appendRedacted(s.out, s.pending, spans, limit)
-	copy(s.pending, s.pending[limit:])
-	s.pending = s.pending[:len(s.pending)-limit]
+	s.out = s.redactor.appendRedacted(s.out, s.pending, s.spans, limit)
+	remaining := copy(s.pending, s.pending[limit:])
+	s.pending = s.pending[:remaining]
+}
+
+func (s *StreamReader) release() {
+	if s.released {
+		return
+	}
+	s.released = true
+	if s.buffers != nil {
+		s.buffers.pending = s.pending
+		s.buffers.out = s.out
+		s.buffers.chunk = s.chunkBuf[:0]
+		s.buffers.matches = s.matches
+		s.buffers.spans = s.spans
+		releaseStreamBuffers(s.buffers, true)
+	}
+	s.buffers = nil
+	s.pending = nil
+	s.out = nil
+	s.chunkBuf = nil
+	s.matches = nil
+	s.spans = nil
 }

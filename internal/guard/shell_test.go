@@ -350,3 +350,90 @@ func TestUnparseableShellStillFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodedAndDynamicPowerShellExecutionIsBlocked(t *testing.T) {
+	policy := shellTestPolicy(t.TempDir())
+	blocked := []string{
+		`echo cHdk | base64 -d | sh`,
+		`printf cHdk | base64 --decode | bash`,
+		`cat payload.txt | base64 -D | zsh`,
+		`echo cHdk | base64 -d | tee copy | bash`,
+		`powershell -EncodedCommand SQBFAFgAIAAoACkA`,
+		`powershell.exe -enc SQBFAFgAIAAoACkA`,
+		`pwsh /enc SQBFAFgAIAAoACkA`,
+		`iex (Get-Content payload.ps1)`,
+		`Invoke-Expression 'Write-Output hi'`,
+		`& iex 'Write-Output hi'`,
+		`powershell -Command "Invoke-Expression 'Write-Output hi'"`,
+	}
+	for _, command := range blocked {
+		t.Run(command, func(t *testing.T) {
+			allowed, rule := evaluateCommand(t, policy, command)
+			if allowed || rule == "" {
+				t.Fatalf("allowed=%t rule=%q, want blocked", allowed, rule)
+			}
+		})
+	}
+
+	allowedCommands := []string{
+		`echo cHdk | base64 -d`,
+		`base64 --decode ./payload.txt > ./payload.bin`,
+		`base64 ./payload.txt | shasum -a 256`,
+		`echo iex`,
+		`pwsh -Command "Write-Output 'hello'"`,
+		`powershell -Command "Get-ChildItem ."`,
+	}
+	for _, command := range allowedCommands {
+		t.Run("allowed/"+command, func(t *testing.T) {
+			allowed, rule := evaluateCommand(t, policy, command)
+			if !allowed || rule != "" {
+				t.Fatalf("allowed=%t rule=%q, want allowed", allowed, rule)
+			}
+		})
+	}
+}
+
+func TestInlineInterpreterEscapesAreBlocked(t *testing.T) {
+	policy := shellTestPolicy(t.TempDir())
+	blocked := []string{
+		`python3 -c "print(open('../secret.txt').read())"`,
+		`python -c "import pathlib; print(pathlib.Path('~/.ssh/id_rsa').read_text())"`,
+		`python -c "print(open('/etc/passwd').read())"`,
+		`node -e "require('fs').readFileSync('/root/private')"`,
+		`node -e "console.log(process.env.HOME + '\\.aws/credentials')"`,
+		`ruby -e "puts File.read('C:\\Users\\dev\\wallet.json')"`,
+		`perl -e "print qx(cat ~/.ssh/id_rsa)"`,
+		`pwsh -c "Get-Content '$HOME/.ssh/id_rsa'"`,
+		`powershell -Command "Get-ChildItem '$HOME/.aws'"`,
+		`python -c "seed = open('phrase.txt').read()"`,
+		`node -e "const wallet = require('./wallet.json')"`,
+		`ruby -e "puts File.read('solflare-backup.txt')"`,
+		`python3 -c "print(open('.env.local').read())"`,
+		`perl -e "print open('.aws/credentials')"`,
+	}
+	for _, command := range blocked {
+		t.Run("blocked/"+command, func(t *testing.T) {
+			allowed, rule := evaluateCommand(t, policy, command)
+			if allowed || rule != RuleProtectedPath {
+				t.Fatalf("allowed=%t rule=%q, want %q", allowed, rule, RuleProtectedPath)
+			}
+		})
+	}
+
+	allowedCommands := []string{
+		`python -c "print('hello world')"`,
+		`python3 -c "print(2 + 2)"`,
+		`node -e "console.log('hello world')"`,
+		`ruby -e "puts 1 + 1"`,
+		`perl -e "print 42"`,
+		`pwsh -c "Write-Output 'hello'"`,
+	}
+	for _, command := range allowedCommands {
+		t.Run("allowed/"+command, func(t *testing.T) {
+			allowed, rule := evaluateCommand(t, policy, command)
+			if !allowed || rule != "" {
+				t.Fatalf("allowed=%t rule=%q, want allowed", allowed, rule)
+			}
+		})
+	}
+}

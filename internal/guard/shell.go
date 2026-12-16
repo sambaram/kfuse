@@ -134,6 +134,9 @@ func inspectCommand(command string, depth int, paths []string, root string) Shel
 	if remotePipeDenied(argv) {
 		decision = stronger(decision, blockDecision(RuleDestructiveCommand))
 	}
+	if encodedPipeDenied(argv) {
+		decision = stronger(decision, blockDecision(RuleDestructiveShell))
+	}
 	cwd := root
 	segments, separators := splitCommandSegments(argv)
 	for index, segment := range segments {
@@ -144,6 +147,10 @@ func inspectCommand(command string, depth int, paths []string, root string) Shel
 		}
 		words := stripWrappers(segment)
 		if len(words) == 0 {
+			continue
+		}
+		if unsafePowerShellExecution(words) {
+			decision = stronger(decision, blockDecision(RuleDestructiveShell))
 			continue
 		}
 		if next, handled := changeDirectory(words, cwd); handled {
@@ -166,6 +173,13 @@ func inspectCommand(command string, depth int, paths []string, root string) Shel
 				continue
 			}
 			decision = stronger(decision, inspectCommand(script, depth+1, paths, root))
+			if inlineInterpreterEscapeDenied(words) {
+				decision = stronger(decision, blockDecision(RuleProtectedPath))
+			}
+			continue
+		}
+		if inlineInterpreterEscapeDenied(words) {
+			decision = stronger(decision, blockDecision(RuleProtectedPath))
 			continue
 		}
 		decision = stronger(decision, destructiveArgv(words, cwd, root))
@@ -709,6 +723,85 @@ func remotePipeDenied(argv []string) bool {
 			if j > 0 && separators[j-1] != "|" {
 				break
 			}
+		}
+	}
+	return false
+}
+
+func encodedPipeDenied(argv []string) bool {
+	stages, separators := splitCommandSegments(argv)
+	decoding := false
+	for index, stage := range stages {
+		if index > 0 && separators[index-1] != "|" {
+			decoding = false
+		}
+		words := stripWrappers(stage)
+		if isBase64Decode(words) {
+			decoding = true
+			continue
+		}
+		if decoding && stageIsPOSIXShell(stage) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBase64Decode(words []string) bool {
+	if len(words) == 0 || commandBase(words[0]) != "base64" {
+		return false
+	}
+	for _, arg := range words[1:] {
+		lower := strings.ToLower(arg)
+		if lower == "--decode" {
+			return true
+		}
+		if len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], "dD") {
+			return true
+		}
+	}
+	return false
+}
+
+func stageIsPOSIXShell(stage []string) bool {
+	words := stripWrappers(stage)
+	if len(words) == 0 {
+		return false
+	}
+	switch commandBase(words[0]) {
+	case "sh", "bash", "zsh":
+		return true
+	default:
+		return false
+	}
+}
+
+func unsafePowerShellExecution(words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	if words[0] == "&" || words[0] == "." {
+		words = words[1:]
+		if len(words) == 0 {
+			return false
+		}
+	}
+	base := commandBase(words[0])
+	if base == "iex" || base == "invoke-expression" {
+		return true
+	}
+	if base != "powershell" && base != "pwsh" {
+		return false
+	}
+	for _, arg := range words[1:] {
+		flag := strings.TrimSpace(strings.ToLower(arg))
+		if strings.HasPrefix(flag, "/") {
+			flag = "-" + strings.TrimPrefix(flag, "/")
+		}
+		name := strings.TrimLeft(flag, "-")
+		if name == "encodedcommand" || name == "enc" || name == "ec" ||
+			strings.HasPrefix(name, "encodedcommand:") || strings.HasPrefix(name, "encodedcommand=") {
+			return true
 		}
 	}
 	return false

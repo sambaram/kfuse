@@ -54,3 +54,32 @@ func BenchmarkRedactBytes(b *testing.B) {
 		_ = redactor.RedactBytes(payload)
 	}
 }
+
+func BenchmarkSecretRedactionBlockRate(b *testing.B) {
+	redactor := benchmarkRedactor()
+	secrets := []string{
+		"harvested-secret-value-0-0123456789",
+		"harvested-secret-value-5-0123456789",
+		"harvested-secret-value-17-0123456789",
+		"harvested-secret-value-31-0123456789",
+	}
+	cases := make([][]byte, 0, len(secrets))
+	for _, secret := range secrets {
+		cases = append(cases, []byte(`{"message":"tool output `+secret+` finished"}`))
+	}
+	var total, blocked int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for index, payload := range cases {
+			out := redactor.RedactBytes(payload)
+			total++
+			if bytes.Contains(out, []byte(secrets[index])) || bytes.Equal(out, payload) {
+				b.Fatalf("secret case %d was not redacted", index)
+			}
+			blocked++
+		}
+	}
+	b.SetBytes(int64(len(cases[0])))
+	b.ReportMetric(float64(blocked)*100/float64(total), "%blocked")
+}

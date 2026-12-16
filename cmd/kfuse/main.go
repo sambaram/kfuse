@@ -354,7 +354,8 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	if *dryRun || *auditFlag || cfg.Audit {
 		mode = scanner.ModeShadow
 	}
-	resolvedSandbox, sandboxNote, sandboxErr := sandbox.ResolveLaunch(*sandboxMode, sandbox.Supported(), *noNet)
+	resolvedSandbox, sandboxNote, sandboxErr := sandbox.ResolveLaunchWithContainment(
+		*sandboxMode, sandbox.Supported(), sandbox.ContainmentSupported(), *noNet)
 	if sandboxErr != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", sandboxErr)
 		return 2

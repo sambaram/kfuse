@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 // Mode controls whether the sandbox is advisory or enforced.
@@ -72,6 +73,18 @@ func NewConfig(workspace, mode string) (Config, error) {
 // kernel backend exists. On a platform without one, auto warns and continues,
 // while --no-net or an explicit enforce request refuses to start.
 func ResolveLaunch(requested string, supported, noNet bool) (mode string, note string, err error) {
+	return resolveLaunch(requested, supported, false, noNet)
+}
+
+// ResolveLaunchWithContainment resolves a launch when the platform can apply
+// process containment without a full filesystem sandbox. Windows uses this
+// path so --sandbox enforce can attempt Low Integrity while auto still reports
+// that no kernel filesystem sandbox is available.
+func ResolveLaunchWithContainment(requested string, supported, containment, noNet bool) (mode string, note string, err error) {
+	return resolveLaunch(requested, supported, containment, noNet)
+}
+
+func resolveLaunch(requested string, supported, containment, noNet bool) (mode string, note string, err error) {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if req == "" {
 		req = "auto"
@@ -81,11 +94,20 @@ func ResolveLaunch(requested string, supported, noNet bool) (mode string, note s
 			return string(ModeEnforce), "", nil
 		}
 		if noNet {
+			if containment {
+				return "", "", fmt.Errorf("refusing to start: --no-net needs a kernel filesystem and network sandbox, not process containment alone")
+			}
 			return "", "", fmt.Errorf("refusing to start: --no-net needs a kernel sandbox and this platform has none")
+		}
+		if containment {
+			return string(ModeOff), "[KFUSE] kernel sandbox unavailable on this platform; Job Object containment, environment scrubbing, and the egress allowlist still apply", nil
 		}
 		return string(ModeOff), "[KFUSE] kernel sandbox unavailable on this platform; environment scrubbing and the egress allowlist still apply", nil
 	}
-	if !supported && req == string(ModeEnforce) {
+	if req == string(ModeEnforce) && noNet && !supported {
+		return "", "", fmt.Errorf("refusing to start: --no-net needs a kernel filesystem and network sandbox, not process containment alone")
+	}
+	if !supported && !containment && req == string(ModeEnforce) {
 		return "", "", fmt.Errorf("refusing to start: --sandbox enforce has no kernel backend on this platform")
 	}
 	return req, "", nil
@@ -111,6 +133,11 @@ type Prepared struct {
 	Env     []string
 	Notes   []string
 	Wrapped bool
+	// SysProcAttr carries a platform token or process attribute prepared
+	// before the child starts.
+	SysProcAttr *syscall.SysProcAttr
+	// LowIntegrity reports that SysProcAttr applies a Low Integrity token.
+	LowIntegrity bool
 	// Cleaner releases temporary resources (generated Seatbelt profiles).
 	Cleaner func()
 }
@@ -137,7 +164,7 @@ func (c Config) Prepare(argv, env []string) Prepared {
 				c.Workspace, runtime.GOOS, runtime.GOARCH))
 		return prepared
 	}
-	wrapped, wrappedEnv, notes, cleaner, err := wrapPlatform(c, argv, prepared.Env)
+	wrapped, wrappedEnv, notes, cleaner, attr, lowIntegrity, err := wrapPlatform(c, argv, prepared.Env)
 	prepared.Cleaner = cleaner
 	if err != nil {
 		prepared.Notes = append(prepared.Notes, "[KFUSE] sandbox unavailable: "+err.Error())
@@ -145,6 +172,8 @@ func (c Config) Prepare(argv, env []string) Prepared {
 	}
 	prepared.Argv = wrapped
 	prepared.Env = wrappedEnv
+	prepared.SysProcAttr = attr
+	prepared.LowIntegrity = lowIntegrity
 	prepared.Notes = append(prepared.Notes, notes...)
 	prepared.Wrapped = true
 	return prepared
@@ -159,12 +188,30 @@ func (c Config) Command(ctx context.Context, argv, env []string) (*exec.Cmd, Pre
 	}
 	cmd := exec.CommandContext(ctx, prepared.Argv[0], prepared.Argv[1:]...)
 	cmd.Env = prepared.Env
+	cmd.SysProcAttr = prepared.SysProcAttr
 	return cmd, prepared, nil
 }
 
 // Supported reports whether this platform has a real sandbox implementation.
 func Supported() bool {
 	return platformSupported()
+}
+
+// ContainmentSupported reports whether the platform can place a child in a
+// process-containment boundary without claiming a full kernel sandbox.
+func ContainmentSupported() bool {
+	return containmentSupported()
+}
+
+// SuspendForContainment adds a platform start-suspended flag to attr so the
+// child can enter its containment boundary before running user code.
+func SuspendForContainment(attr *syscall.SysProcAttr) *syscall.SysProcAttr {
+	return suspendForContainment(attr)
+}
+
+// ResumeContainment releases a child started with SuspendForContainment.
+func ResumeContainment(pid int) error {
+	return resumeContainment(pid)
 }
 
 // ExecutablePath returns the absolute kfuse binary used for the Linux helper.

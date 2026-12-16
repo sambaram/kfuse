@@ -3,6 +3,7 @@ package redactor
 import (
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // TokenStore assigns stable, deterministic placeholders. The same secret value
@@ -11,7 +12,7 @@ import (
 // are never reversible: the reverse map is not stored.
 type TokenStore struct {
 	mu      sync.Mutex
-	byValue sync.Map // string -> string
+	byValue sync.Map
 	next    atomic.Uint64
 }
 
@@ -26,19 +27,17 @@ func (t *TokenStore) Token(value []byte) string {
 	if t == nil {
 		return TokenPrefix + "1" + TokenSuffix
 	}
-	key := string(value)
+	key := unsafe.String(unsafe.SliceData(value), len(value))
 	if existing, ok := t.byValue.Load(key); ok {
 		return existing.(string)
 	}
-	// Serialize allocation so two goroutines cannot take the same number and
-	// then both store it under different keys.
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if existing, ok := t.byValue.Load(key); ok {
 		return existing.(string)
 	}
 	token := TokenPrefix + uintToString(t.next.Add(1)) + TokenSuffix
-	t.byValue.Store(key, token)
+	t.byValue.Store(string(value), token)
 	return token
 }
 

@@ -1,5 +1,6 @@
 GO ?= go
-LDFLAGS ?= -s -w
+GOFLAGS_BUILD ?= -trimpath -buildvcs=false
+LDFLAGS ?= -s -w -buildid=
 BIN_DIR := bin
 EXE :=
 ifeq ($(OS),Windows_NT)
@@ -20,7 +21,7 @@ all: build
 
 build:
 	@$(MKDIR)
-	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/kfuse
+	$(GO) build $(GOFLAGS_BUILD) -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/kfuse
 
 test:
 	$(GO) test -count=1 ./...
@@ -35,7 +36,7 @@ fmt:
 	gofmt -w .
 
 install:
-	$(GO) install -trimpath -ldflags="$(LDFLAGS)" ./cmd/kfuse
+	$(GO) install $(GOFLAGS_BUILD) -ldflags="$(LDFLAGS)" ./cmd/kfuse
 
 # Validate the release installer without touching the network. The test builds
 # a local fake release tree and checks the SHA-256 failure path as well.

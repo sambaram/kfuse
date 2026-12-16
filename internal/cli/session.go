@@ -42,18 +42,18 @@ type sessionConfig struct {
 	DeepSeekUpstream   string
 	CustomUpstreams    map[string]string
 	// Upstreams maps OpenAI-compatible aliases to origins served at /<alias>.
-	Upstreams     map[string]string
-	Allowlist     []string
-	WarnAt               float64
-	MaxHourlyRate        float64
-	BurnRateMultiplier   float64
-	BurnRateWindowSec    int
-	IncidentBufferSize   int
-	IncidentDir          string
-	CustomSecrets        []string
-	RedactHarvestDir     string
-	DowngradeAt          float64
-	FallbackModel string
+	Upstreams          map[string]string
+	Allowlist          []string
+	WarnAt             float64
+	MaxHourlyRate      float64
+	BurnRateMultiplier float64
+	BurnRateWindowSec  int
+	IncidentBufferSize int
+	IncidentDir        string
+	CustomSecrets      []string
+	RedactHarvestDir   string
+	DowngradeAt        float64
+	FallbackModel      string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
 	// USD/MTok rate used for models missing from every pricing source.
 	FallbackInputPer1M  float64
@@ -435,9 +435,11 @@ func (m combinedTopUpMeter) RefreshTopUps() error {
 func (s *session) configurePricing(cfg sessionConfig) {
 	// The embedded pricing.json guarantees full model coverage on a fresh
 	// install with no disk or network wait.
-	if catalog, err := pricing.Embedded(); err == nil {
-		if err := s.applyPricingCatalog(catalog); err != nil {
+	if index, err := pricing.EmbeddedIndex(); err == nil {
+		if err := s.applyPricingCatalog(index.Catalog()); err != nil {
 			fmt.Fprintf(s.live, "[KFUSE] warning: embedded pricing ignored: %v\n", err)
+		} else {
+			s.tracker.SetPricingIndex(index)
 		}
 	} else {
 		fmt.Fprintf(s.live, "[KFUSE] warning: embedded pricing unavailable: %v\n", err)

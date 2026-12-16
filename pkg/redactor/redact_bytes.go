@@ -29,8 +29,11 @@ func (r *Redactor) appendRedacted(dst, input []byte, spans []span, limit int) []
 // RedactBytes replaces every detected secret and returns the rewritten buffer.
 // The input slice is never modified.
 func (r *Redactor) RedactBytes(input []byte) []byte {
-	spans := r.FindSpans(input)
+	buffers := acquireMatchBuffers()
+	buffers.matches, buffers.spans = r.findSpansInto(input, buffers.matches[:0], buffers.spans[:0])
+	spans := buffers.spans
 	if len(spans) == 0 {
+		releaseMatchBuffers(buffers)
 		return input
 	}
 	var out bytes.Buffer
@@ -42,6 +45,7 @@ func (r *Redactor) RedactBytes(input []byte) []byte {
 		last = s.end
 	}
 	out.Write(input[last:])
+	releaseMatchBuffers(buffers)
 	return out.Bytes()
 }
 
@@ -59,17 +63,28 @@ func (r *Redactor) RedactString(s string) string {
 
 // Contains reports whether any secret is present.
 func (r *Redactor) Contains(input []byte) bool {
-	return len(r.FindSpans(input)) > 0
+	buffers := acquireMatchBuffers()
+	_, spans := r.findSpansInto(input, buffers.matches[:0], buffers.spans[:0])
+	found := len(spans) > 0
+	releaseMatchBuffers(buffers)
+	return found
 }
 
 // FindSpans returns sorted, non-overlapping secret spans.
 func (r *Redactor) FindSpans(input []byte) []span {
+	_, spans := r.findSpansInto(input, nil, nil)
+	return spans
+}
+
+func (r *Redactor) findSpansInto(input []byte, matches []Match, spans []span) ([]Match, []span) {
 	if r == nil || len(input) == 0 {
-		return nil
+		return matches[:0], spans[:0]
 	}
-	var spans []span
+	matches = matches[:0]
+	spans = spans[:0]
 	if r.matcher.Len() > 0 {
-		for _, m := range r.matcher.FindAll(input) {
+		matches = r.matcher.FindAllInto(input, matches)
+		for _, m := range matches {
 			pattern := r.matcher.patterns[m.Index]
 			family, isPrefix := prefixByString[string(pattern)]
 			if !isPrefix {
@@ -95,7 +110,7 @@ func (r *Redactor) FindSpans(input []byte) []span {
 			spans = append(spans, span{start: loc[0], end: loc[1]})
 		}
 	}
-	return mergeSpans(spans)
+	return matches, mergeSpans(spans)
 }
 
 // isPlaceholder reports whether the candidate is already a redaction token, so

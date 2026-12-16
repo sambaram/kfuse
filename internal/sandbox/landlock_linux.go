@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -39,13 +40,13 @@ func LandlockABI() int {
 
 // wrapPlatform re-executes kfuse as a helper that applies Landlock and then
 // execs the real agent, so the sandbox is installed between fork and exec.
-func wrapPlatform(c Config, argv, env []string) ([]string, []string, []string, func(), error) {
+func wrapPlatform(c Config, argv, env []string) ([]string, []string, []string, func(), *syscall.SysProcAttr, bool, error) {
 	if len(argv) == 0 {
-		return nil, nil, nil, func() {}, errors.New("empty command")
+		return nil, nil, nil, func() {}, nil, false, errors.New("empty command")
 	}
 	self, err := ExecutablePath()
 	if err != nil {
-		return nil, nil, nil, func() {}, fmt.Errorf("locate kfuse executable: %w", err)
+		return nil, nil, nil, func() {}, nil, false, fmt.Errorf("locate kfuse executable: %w", err)
 	}
 	helper := c.HelperArg
 	if helper == "" {
@@ -58,7 +59,7 @@ func wrapPlatform(c Config, argv, env []string) ([]string, []string, []string, f
 	if LandlockABI() == 0 {
 		note = "[KFUSE] sandbox: Landlock unavailable; the helper warns and continues (set KFUSE_SANDBOX_REQUIRED=1 to fail closed)"
 	}
-	return wrapped, env, []string{note}, func() {}, nil
+	return wrapped, env, []string{note}, func() {}, nil, false, nil
 }
 
 // HelperMain applies the sandbox from KFUSE_SANDBOX_SPEC and execs the command

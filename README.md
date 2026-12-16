@@ -11,33 +11,130 @@ Never wake up to a $200 Claude Code bill.
 
 ![kfuse catching spend, dangerous tool calls, and secret leaks](assets/demo.gif)
 
+## Measured overhead and coverage
+
+| Path | Median time | Memory per operation | Guard result |
+| --- | --- | --- | --- |
+| SSE text forwarding, 64 lines and 7.7 KiB | 0.029 ms | 8.2 KB, 1 allocation | Text passes through; a 300 KiB padded tool call becomes a valid denial on Anthropic and OpenAI streams |
+| Pricing preflight, `gpt-5.4` | 0.0017 ms | 260 B, 24 allocations | Catalog indexed once at startup with `sync.Once`; exact lookup is O(1) |
+| Loop guard, 4 payloads over 12 observations | 0.156 ms | 172 KB, 221 allocations | 100% blocked in `BenchmarkLoopGuardBlockRate` |
+| Secret redaction, one secret per case | 0.0025 ms | 576 B, 8 allocations | 100% redacted in `BenchmarkSecretRedactionBlockRate` |
+| Streaming redactor, 4 MiB clean pass | 7.72 ms, 543.15 MB/s | 1.2 KB, 2 allocations | No secret leak; clean bytes forwarded |
+| Streaming redactor, 4 MiB with hits | 22.96 ms, 182.65 MB/s | 67.4 KB, 802 allocations | Every split secret redacted |
+| Idle `kfuse serve --offline` | Not applicable | 11.7 MiB working set | One sample after the listening banner |
+
+The guard, pricing, loop, and secret paths are all below 0.5 ms. Redactor throughput runs cover a full 4 MiB payload. Numbers are medians from five runs on Windows, `windows/amd64`, a 13th Gen Intel Core i5-13420H with 12 logical CPUs, and Go 1.27.4. The host was not isolated. Full ranges, allocation deltas, and reproduction commands are in [benchmarks](docs/benchmarks.md).
+
 ## Quickstart
 
-| Install | Command |
-| --- | --- |
-| Homebrew | `brew install sambaram/tap/kfuse` |
-| Script | `curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/install.sh \| sh` |
-| Go | `go install github.com/sambaram/kfuse/cmd/kfuse@latest` |
-| Source | `go build -trimpath -o kfuse ./cmd/kfuse` |
+### Install
 
-The install script targets macOS and Linux and verifies the archive's SHA-256. `go install` and source builds require Go 1.26.0 or newer (`go.mod`).
+| Platform | Command |
+| --- | --- |
+| Windows PowerShell | `irm https://raw.githubusercontent.com/sambaram/kfuse/main/scripts/install.ps1 \| iex` |
+| macOS or Linux | `curl -fsSL https://raw.githubusercontent.com/sambaram/kfuse/main/install.sh \| sh` |
+| Homebrew | `brew install sambaram/tap/kfuse` |
+| Go 1.26 or newer | `go install github.com/sambaram/kfuse/cmd/kfuse@latest` |
+
+The install scripts download the release archive and verify its SHA-256 checksum before installing.
+
+### Choose a project preset
+
+`kfuse init --preset nextjs|python-ml|strict-prod` writes a project `.kfuse.yaml` without prompting or touching the network. It never overwrites an existing file.
+
+| Project | Command | Default posture |
+| --- | --- | --- |
+| Next.js | `kfuse init --preset nextjs` | $5 session cap, redaction, guards for `.env*`, Next config, and workflows |
+| Python ML | `kfuse init --preset python-ml` | $15 session cap, redaction, guards for datasets and model weights |
+| Production | `kfuse init --preset strict-prod` | $5 session cap, block mode, loop threshold 2, stricter shell denies |
+
+You can skip presets. `kfuse -- claude` and `kfuse -- codex` work with zero config.
+
+### Run an agent
+
+For a single process on a random loopback port:
 
 ```bash
 kfuse -- claude
+kfuse -- codex
 ```
 
-No config file is required: this uses a $10.00 session cap, a $15.00 daily cap, and `redact` mode.
+For Claude Code, Codex CLI, DeepSeek, and IDE clients, keep one proxy running:
+
+```bash
+kfuse serve --port 8787
+```
+
+Then use the matching one-liner in a second terminal:
+
+```bash
+# Claude Code
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic claude
+
+# OpenAI Codex CLI
+OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 codex
+
+# DeepSeek through an OpenAI-compatible CLI
+OPENAI_BASE_URL=http://127.0.0.1:8787/deepseek/v1 OPENAI_API_KEY="$DEEPSEEK_API_KEY" codex
+
+# Cursor
+OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 cursor .
+```
+
+In Cursor, you can also set **Settings, Models, Override OpenAI Base URL** to `http://127.0.0.1:8787/openai/v1`. In PowerShell, set the matching environment variable with `$env:OPENAI_BASE_URL = "http://127.0.0.1:8787/openai/v1"` before launching the client.
+
+`kfuse serve` binds `127.0.0.1` only. It forwards provider authentication headers unchanged and never sends telemetry.
 
 ## What it stops
 
-- **Spend and loops.** Hard session and persistent daily USD caps return HTTP 429 before upstream; repeated request or tool fingerprints trip the loop breaker.
-- **Pre-exec SSE tools.** Completed tool blocks are held up to 256 KiB, then released or replaced with a text denial before the client receives an executable call.
-- **Secrets and egress.** Credential env vars are scrubbed, outbound secrets are redacted by default, and child HTTP(S) is sent through a loopback allowlist proxy.
+- **Runaway spend.** Session and persistent daily USD limits return HTTP 429 before the upstream call. Unknown models use conservative pricing instead of billing at zero.
+- **Retry loops.** Repeated request, failing tool call, and file-edit fingerprints trip the breaker before the next upstream request. Transient provider errors do not count toward the threshold.
+- **Secret egress.** Credential patterns, high-entropy values, workspace `.env` canaries, URL query values, and narrowly encoded payloads are scanned or redacted at the tool boundary. Child credential environment variables are scrubbed unless allowlisted.
+- **Dangerous tool calls.** Completed SSE tool blocks are held up to 256 KiB, inspected, then released or replaced with a plain text denial. Oversized blocks fail closed with `[kfuse: blocked tool call exceeding 256 KiB inspection limit]` on Anthropic and OpenAI shaped streams. Shell rules cover destructive deletes, remote-code pipes, Base64 decode to shell, PowerShell encoded or dynamic execution, and inline interpreter reads aimed at traversal, home or root paths, and credential artifacts.
+- **Child process spread.** Windows children start suspended, enter a Job Object with a 64 active-process cap and kill-on-close when the OS allows it, then resume. `--sandbox enforce` also requests a Low Integrity token at `S-1-16-4096`.
+- **Process egress.** An injected loopback forward proxy applies an allowlist to child HTTP and HTTPS traffic when the client honors proxy environment variables.
 
-## Minimal `.kfuse.yaml`
+## Share a receipt
+
+Every `kfuse run` session ends with a local receipt. `kfuse receipt` renders the detailed breakdown from `~/.kfuse/state.json`. `kfuse share` and `kfuse receipt --share` render a compact card for X or Hacker News.
+
+```bash
+kfuse receipt
+kfuse share
+kfuse receipt --share
+```
+
+```text
+╭──────────────────────────────────────────────────────╮
+│ KFUSE                                                │
+├──────────────────────────────────────────────────────┤
+│ SESSION                             $0.40 / $2.00    │
+│ TOTAL SPEND                                $20.00    │
+│ ~$12.34 saved from 7 retry loops cut                 │
+│ THREATS BLOCKED                                 2    │
+│ SECRETS REDACTED                                3    │
+├──────────────────────────────────────────────────────┤
+│ brew install sambaram/tap/kfuse                      │
+│ https://github.com/sambaram/kfuse                    │
+╰──────────────────────────────────────────────────────╯
+```
+
+The share card contains aggregate counts only. It omits prompts, paths, project names, hostnames, model names, and secret values. Post the card with the loop or spend it stopped. If kfuse saves spend or catches a secret, star the repository so the next developer finds it.
+
+## Threat model
+
+kfuse is a local HTTP safety fuse with optional process containment. It is not a general-purpose OS sandbox.
+
+It protects against accidental credential egress in inspected JSON and query values, repeated agent retries that burn tokens, spend beyond local session or daily limits, common destructive or evasive shell commands in completed tool calls, credential leakage from the child environment, and Windows process trees that outlive the parent.
+
+It does not inspect traffic that a client sends outside its proxy endpoints. A binary that ignores injected proxy variables also bypasses the advisory allowlist unless a kernel network sandbox is active. Static command inspection covers known patterns and fails closed on unparseable commands, but it cannot prove the safety of arbitrary obfuscated code. Once an agent has read or written a secret locally, kfuse cannot undo that access.
+
+Windows Job Objects limit process count and terminate descendants, but they do not provide per-path filesystem allowlists. If Job Object assignment fails, kfuse prints a warning and resumes the child without that limit. Low Integrity restricts writes to Lower Integrity objects and can break ordinary writes in a workspace. If token creation or process launch is unsupported, kfuse prints a warning and continues with Job Object containment only. `--no-net` requires a kernel filesystem and network sandbox and is refused on Windows. Linux uses Landlock on kernel 5.13 or newer, with a warning and whole-workspace fallback above 50,000 entries. macOS uses a generated Seatbelt profile. Inline interpreter checks use conservative substring matches, so harmless code that contains terms such as `seed` or `wallet` can be denied. See [security](docs/security.md) and [sandboxing](docs/sandboxing.md) for the exact boundaries.
+
+## Configuration
 
 ```yaml
-budget: 2.00 # built-in when a config file exists
+budget: 2.00
 daily_budget: 15.00
 mode: redact
 loop_threshold: 3
@@ -46,50 +143,7 @@ sandbox: auto
 no_net: false
 ```
 
-The nearest `.kfuse.yaml` overlays `~/.kfuse/config.yaml`; CLI flags still win. See [configuration](docs/configuration.md) for every key and the full precedence order.
-
-## How it works
-
-```text
-agent child
-  |-- scrubbed env + kernel sandbox (where supported)
-  |-- provider API --> loopback reverse proxy --> providers
-  |                      budget / loops / secrets / SSE tools
-  `-- HTTP(S) ------> loopback forward proxy --> allowlist
-```
-
-1. **HTTP stream guard.** The loopback reverse proxy enforces spend and loops before egress, scans and redacts secrets, accounts usage, and holds open SSE tool blocks (up to 256 KiB) until released or denied.
-2. **Process and network containment.** Credential-like env vars are scrubbed before exec; enforcing `sandbox` uses Landlock on Linux or Seatbelt on macOS; proxy variables route child HTTP(S) through the loopback allowlist.
-
-## Limits
-
-- **Proxy coverage.** The HTTP guard sees only traffic sent to kfuse's proxy endpoints. The egress allowlist is advisory when a client ignores the injected proxy environment variables; `--no-net` adds kernel enforcement where available.
-- **Windows:** no kernel sandbox. `auto` warns, scrubs the environment, and keeps the egress allowlist; `--sandbox enforce` and `--no-net` refuse to start.
-- **Linux kernel fallback:** kernels older than 5.13 warn and continue unless `KFUSE_SANDBOX_REQUIRED=1`. After 50,000 workspace entries, Landlock grants the whole workspace and stops excluding denied paths individually.
-- **Environment-only auth:** `ANTHROPIC_AUTH_TOKEN` and `OPENAI_API_KEY` must be named in `env_allowlist` when the child needs them. kfuse forwards `Authorization` and does not mint credentials.
-- Outbound `CONNECT` allowlisting validates the tunnel destination host without TLS termination; HTTP/2 connection coalescing across shared SAN certificates on the same IP is not inspected per request.
-
-## IDE / OpenAI-compatible mode
-
-```bash
-kfuse serve --port 8787
-```
-
-`kfuse serve` binds `127.0.0.1`. Flags: `--port` (`8787`), `--budget` (no config: $10.00; built-in: $2.00), `--daily-budget` (`15.00`; `0` disables), `--mode redact|block|shadow` (`redact`), `--shadow` (force `shadow`), `--downgrade-at` (`0` disables), `--fallback-model` (`""`), `--upstream` (explicit upstream origin for `/anthropic` and `/openai`), `--offline` (default `false`).
-
-Base URLs:
-
-```text
-http://127.0.0.1:8787/anthropic
-http://127.0.0.1:8787/openai/v1
-http://127.0.0.1:8787/gemini
-http://127.0.0.1:8787/openrouter
-http://127.0.0.1:8787/grok/v1
-http://127.0.0.1:8787/deepseek/v1
-http://127.0.0.1:8787/upstream/{host}/v1
-http://127.0.0.1:8787/custom/{name}/...
-http://127.0.0.1:8787/{alias}/v1
-```
+The nearest `.kfuse.yaml` overlays `~/.kfuse/config.yaml`, then CLI flags win. See [configuration](docs/configuration.md) for every key and the precedence order.
 
 ## Docs
 

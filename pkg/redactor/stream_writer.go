@@ -15,7 +15,11 @@ type StreamWriter struct {
 	redactor *Redactor
 	overlap  int
 
+	buffers *streamBuffers
 	pending []byte
+	out     []byte
+	matches []Match
+	spans   []span
 	probed  bool
 	binary  bool
 	err     error
@@ -28,7 +32,15 @@ func NewStreamWriter(dst io.Writer, r *Redactor) *StreamWriter {
 	if r != nil {
 		overlap = r.Overlap()
 	}
-	return &StreamWriter{dst: dst, redactor: r, overlap: overlap}
+	buffers := acquireStreamBuffers(false)
+	return &StreamWriter{
+		dst:      dst,
+		redactor: r,
+		overlap:  overlap,
+		buffers:  buffers,
+		pending:  buffers.pending[:0],
+		out:      buffers.out[:0],
+	}
 }
 
 // Write implements io.Writer. The full input is always reported as consumed;
@@ -52,24 +64,29 @@ func (w *StreamWriter) Write(p []byte) (int, error) {
 		if DetectBinary(w.pending) {
 			w.binary = true
 			w.err = w.flush(w.pending)
-			w.pending = nil
-			return len(p), w.err
+			w.pending = w.pending[:0]
+			if w.err != nil {
+				w.release()
+				return 0, w.err
+			}
+			return len(p), nil
 		}
 	}
 	if w.binary || w.redactor == nil {
-		if w.err = w.flush(w.pending); w.err != nil {
-			w.pending = nil
+		w.err = w.flush(w.pending)
+		w.pending = w.pending[:0]
+		if w.err != nil {
+			w.release()
 			return 0, w.err
 		}
-		w.pending = nil
 		return len(p), nil
 	}
 	limit := len(w.pending) - w.overlap
 	if limit <= 0 {
 		return len(p), nil
 	}
-	spans := w.redactor.FindSpans(w.pending)
-	for _, sp := range spans {
+	w.matches, w.spans = w.redactor.findSpansInto(w.pending, w.matches[:0], w.spans[:0])
+	for _, sp := range w.spans {
 		if sp.start >= limit {
 			break
 		}
@@ -81,12 +98,16 @@ func (w *StreamWriter) Write(p []byte) (int, error) {
 	if limit <= 0 {
 		return len(p), nil
 	}
-	out := w.redactor.appendRedacted(nil, w.pending, spans, limit)
-	if w.err = w.flush(out); w.err != nil {
-		w.pending = nil
+	w.out = w.redactor.appendRedacted(w.out[:0], w.pending, w.spans, limit)
+	w.err = w.flush(w.out)
+	w.out = w.out[:0]
+	if w.err != nil {
+		w.pending = w.pending[:0]
+		w.release()
 		return 0, w.err
 	}
-	w.pending = append([]byte(nil), w.pending[limit:]...)
+	remaining := copy(w.pending, w.pending[limit:])
+	w.pending = w.pending[:remaining]
 	return len(p), nil
 }
 
@@ -97,18 +118,23 @@ func (w *StreamWriter) Close() error {
 	}
 	w.closed = true
 	if w.err != nil {
+		w.release()
 		return w.err
 	}
 	var out []byte
 	if w.binary || w.redactor == nil {
 		out = w.pending
 	} else if len(w.pending) > 0 {
-		out = w.redactor.RedactBytes(w.pending)
+		w.matches, w.spans = w.redactor.findSpansInto(w.pending, w.matches[:0], w.spans[:0])
+		w.out = w.redactor.appendRedacted(w.out[:0], w.pending, w.spans, len(w.pending))
+		out = w.out
 	}
-	w.pending = nil
 	if len(out) > 0 {
 		w.err = w.flush(out)
 	}
+	w.pending = w.pending[:0]
+	w.out = w.out[:0]
+	w.release()
 	return w.err
 }
 
@@ -118,6 +144,22 @@ func (w *StreamWriter) flush(data []byte) error {
 	}
 	_, err := w.dst.Write(data)
 	return err
+}
+
+func (w *StreamWriter) release() {
+	if w.buffers == nil {
+		return
+	}
+	w.buffers.pending = w.pending
+	w.buffers.out = w.out
+	w.buffers.matches = w.matches
+	w.buffers.spans = w.spans
+	releaseStreamBuffers(w.buffers, false)
+	w.buffers = nil
+	w.pending = nil
+	w.out = nil
+	w.matches = nil
+	w.spans = nil
 }
 
 // CopyRedacted copies src to dst through a StreamReader. It returns the number

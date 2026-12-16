@@ -52,6 +52,7 @@ private address on purpose.
   being buffered without a bound.
 - Scanner errors receive HTTP 500 and the request is not forwarded.
 - Block mode never contacts upstream.
+- A streaming tool block above 256 KiB is discarded and replaced with the inspection-limit text denial before the client receives an executable call.
 - A daily budget that cannot be persisted trips the breaker instead of silently
   disabling the cap.
 - A missing or failing Enterprise extension falls back to local enforcement.

@@ -20,8 +20,9 @@ builds:
     # backends are pure Go, so every architecture builds with CGO_ENABLED=0.
     flags:
       - -trimpath
+      - -buildvcs=false
     ldflags:
-      - -s -w -X main.version={{ .Version }}
+      - -s -w -buildid= -X main.version={{ .Version }}
 
 archives:
   - id: kfuse
