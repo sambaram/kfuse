@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           # Build public binaries with a supported, security-patched toolchain
           # while go.mod continues to declare the minimum supported language.
