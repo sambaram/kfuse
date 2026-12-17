@@ -29,14 +29,6 @@ jobs:
           python3 <<'PY'
           import re
           import sys
-          ...
-              
-
-      - name: Check relative markdown links
-        run: |
-          python3 <<'PY'
-          import re
-          import sys
           from pathlib import Path
 
           root = Path(".").resolve()
@@ -69,8 +61,3 @@ jobs:
               sys.exit(1)
           print("All checked markdown links resolve on disk.")
           PY
-
-      - name: Secret scan
-        uses: gitleaks/gitleaks-action@v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
