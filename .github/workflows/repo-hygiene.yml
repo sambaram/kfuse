@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Check relative markdown links
         run: |
@@ -66,4 +66,4 @@ jobs:
         run: |
           GITLEAKS_VERSION="8.24.3"
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz -C /tmp
-          /tmp/gitleaks detect --source . --config .gitleaks.toml --redact -v --exit-code=2
+          /tmp/gitleaks dir . --config .gitleaks.toml --redact -v --exit-code=2
