@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-14T21:07:46Z",
+  "generated_at": "2026-12-17T10:58:55Z",
   "source": "https://openrouter.ai/api/v1/models",
   "currency": "USD",
   "unit": "USD per 1M tokens",
@@ -305,8 +305,8 @@
         "cache_write": 0
       },
       "deepseek-chat": {
-        "input": 0.32,
-        "output": 0.95,
+        "input": 0.2574,
+        "output": 1.0287,
         "cache_read": 0.13,
         "cache_write": 0
       },
@@ -319,13 +319,13 @@
       "deepseek-flash": {
         "input": 0.3,
         "output": 1.2,
-        "cache_read": 0.006,
+        "cache_read": 0.009,
         "cache_write": 0
       },
       "deepseek-pro": {
-        "input": 0.55,
-        "output": 2,
-        "cache_read": 0.3,
+        "input": 0.66,
+        "output": 1.98,
+        "cache_read": 0.022,
         "cache_write": 0
       },
       "deepseek-r1-0528": {
@@ -371,15 +371,15 @@
         "cache_write": 0
       },
       "deepseek-v4-pro": {
-        "input": 0.762212,
-        "output": 1.5625,
-        "cache_read": 0.29,
+        "input": 0.888188,
+        "output": 1.5082,
+        "cache_read": 0.2,
         "cache_write": 0
       },
       "deepseek-v4-pro-0813": {
-        "input": 0.55,
-        "output": 2,
-        "cache_read": 0.3,
+        "input": 0.66,
+        "output": 1.98,
+        "cache_read": 0.022,
         "cache_write": 0
       },
       "deepseek-v4.1-flash": {
@@ -395,9 +395,9 @@
         "cache_write": 0
       },
       "deepseek-v4.1-flash-1214": {
-        "input": 0.15,
-        "output": 0.6,
-        "cache_read": 0.003,
+        "input": 0.034,
+        "output": 0.46,
+        "cache_read": 0.009,
         "cache_write": 0
       }
     },
@@ -629,9 +629,9 @@
         "cache_write": 0
       },
       "gemma-4-26b-a4b-it": {
-        "input": 0.0765,
-        "output": 0.2295,
-        "cache_read": 0.03825,
+        "input": 0.09,
+        "output": 0.27,
+        "cache_read": 0.045,
         "cache_write": 0
       },
       "gemma-4-31b-it": {
@@ -647,6 +647,12 @@
         "cache_write": 0
       },
       "lyria-3-pro-preview": {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0
+      },
+      "lyria-4": {
         "input": 0,
         "output": 0,
         "cache_read": 0,
@@ -727,9 +733,9 @@
         "cache_write": 0
       },
       "ling-3.1-flash": {
-        "input": 0.3,
-        "output": 0.9,
-        "cache_read": 0.06,
+        "input": 0.075,
+        "output": 0.225,
+        "cache_read": 0.015,
         "cache_write": 0
       },
       "ling-3.2-air": {
@@ -765,6 +771,14 @@
         "cache_write": 0
       }
     },
+    "juice": {
+      "juice-1": {
+        "input": 3.2,
+        "output": 17.6,
+        "cache_read": 0,
+        "cache_write": 0
+      }
+    },
     "kt": {
       "midm-k-3.0-pro": {
         "input": 0.2,
@@ -792,12 +806,12 @@
         "input": 0.1,
         "output": 0.5,
         "cache_read": 0.004,
-        "cache_write": 0.125
+        "cache_write": 0
       },
       "muse-ember-1.1": {
-        "input": 0,
-        "output": 0,
-        "cache_read": 0,
+        "input": 0.07,
+        "output": 0.35,
+        "cache_read": 0.002,
         "cache_write": 0
       },
       "muse-glimmer-30b": {
@@ -921,9 +935,9 @@
         "cache_write": 0
       },
       "minimax-m3.1-flash": {
-        "input": 0.075,
-        "output": 0.3,
-        "cache_read": 0.0075,
+        "input": 0.15,
+        "output": 0.6,
+        "cache_read": 0.015,
         "cache_write": 0
       },
       "minimax-m4": {
@@ -1051,15 +1065,15 @@
         "cache_write": 0
       },
       "kimi-k3.1-pro": {
-        "input": 0.21,
+        "input": 0.207,
         "output": 8.1,
-        "cache_read": 0.18,
+        "cache_read": 0.178,
         "cache_write": 0
       },
       "kimi-pro": {
-        "input": 0.21,
+        "input": 0.207,
         "output": 8.1,
-        "cache_read": 0.18,
+        "cache_read": 0.178,
         "cache_write": 0
       }
     },
@@ -1673,15 +1687,15 @@
         "cache_write": 0
       },
       "qwen3-next-80b-a3b-instruct": {
-        "input": 0.09,
+        "input": 0.1,
         "output": 1.1,
-        "cache_read": 0,
+        "cache_read": 0.07,
         "cache_write": 0
       },
       "qwen3-vl-235b-a22b-instruct": {
-        "input": 0.2,
-        "output": 0.88,
-        "cache_read": 0.11,
+        "input": 0.21,
+        "output": 1.9,
+        "cache_read": 0.1,
         "cache_write": 0
       },
       "qwen3-vl-30b-a3b-instruct": {
@@ -1709,21 +1723,21 @@
         "cache_write": 0
       },
       "qwen3.5-35b-a3b": {
-        "input": 0.14,
-        "output": 1,
-        "cache_read": 0.05,
+        "input": 0.065,
+        "output": 0.75,
+        "cache_read": 0.0325,
         "cache_write": 0
       },
       "qwen3.5-397b-a17b": {
-        "input": 0.6,
-        "output": 3.6,
-        "cache_read": 0.12,
+        "input": 0.45,
+        "output": 3,
+        "cache_read": 0.22,
         "cache_write": 0
       },
       "qwen3.5-9b": {
-        "input": 0.079,
-        "output": 0.116,
-        "cache_read": 0.071,
+        "input": 0.085,
+        "output": 0.125,
+        "cache_read": 0.0765,
         "cache_write": 0
       },
       "qwen3.5-flash-02-23": {
@@ -1853,9 +1867,9 @@
     },
     "reflection": {
       "beam-1.0-501b-a23b": {
-        "input": 0.25,
-        "output": 1,
-        "cache_read": 0.05,
+        "input": 0.125,
+        "output": 0.4,
+        "cache_read": 0.015,
         "cache_write": 0
       }
     },
@@ -1937,6 +1951,12 @@
         "cache_write": 0
       },
       "toolcall": {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0
+      },
+      "toolcall-fast": {
         "input": 0,
         "output": 0,
         "cache_read": 0,
@@ -2023,8 +2043,8 @@
         "cache_write": 0
       },
       "inkling-2-small": {
-        "input": 0.3,
-        "output": 1,
+        "input": 0.15,
+        "output": 0.5,
         "cache_read": 0.03,
         "cache_write": 0
       },
@@ -2061,9 +2081,9 @@
     },
     "upstage": {
       "solar-mini-4-5": {
-        "input": 0.01,
-        "output": 0.04,
-        "cache_read": 0.001,
+        "input": 0.03,
+        "output": 0.12,
+        "cache_read": 0.003,
         "cache_write": 0
       },
       "solar-pro-4-contributor": {
@@ -2151,9 +2171,9 @@
         "cache_write": 0
       },
       "glm-4.7": {
-        "input": 0.6,
-        "output": 2.2,
-        "cache_read": 0.11,
+        "input": 0.4,
+        "output": 1.75,
+        "cache_read": 0.08,
         "cache_write": 0
       },
       "glm-4.7-flash": {
