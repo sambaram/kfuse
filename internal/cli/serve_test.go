@@ -243,6 +243,7 @@ func TestServeDailyBudgetRejectsBeforeUpstream(t *testing.T) {
 	}
 
 	logPath := filepath.Join(t.TempDir(), "latest.log")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	var stderr bytes.Buffer
 	addr, done, cancel := startServe(t, ServeOptions{
 		BudgetUSD:         10,
@@ -254,7 +255,7 @@ func TestServeDailyBudgetRejectsBeforeUpstream(t *testing.T) {
 		OpenAIUpstream:    upstream.URL,
 		LogPath:           logPath,
 		StatePath:         statePath,
-		AuditPath:         filepath.Join(t.TempDir(), "audit.jsonl"),
+		AuditPath:         auditPath,
 	})
 	defer cancel()
 
@@ -294,6 +295,108 @@ func TestServeDailyBudgetRejectsBeforeUpstream(t *testing.T) {
 	}
 	if !strings.Contains(string(logData), "daily_budget") {
 		t.Fatalf("missing daily trip banner:\n%s", logData)
+	}
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditData), `"event_type":"budget_trip"`) {
+		t.Fatalf("missing budget_trip audit event:\n%s", auditData)
+	}
+	statsData, err := os.ReadFile(filepath.Join(filepath.Dir(statePath), "stats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(statsData), `"blocked_runs": 1`) {
+		t.Fatalf("blocked_runs not bumped for local 429:\n%s", statsData)
+	}
+}
+
+func TestServeLoopTripWritesLocal429ToLogAuditAndStats(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "latest.log")
+	statePath := filepath.Join(dir, "state.json")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	addr, done, cancel := startServe(t, ServeOptions{
+		BudgetUSD:         10,
+		Mode:              scanner.ModeRedact,
+		Port:              0,
+		Stderr:            io.Discard,
+		AnthropicUpstream: upstream.URL,
+		LoopThreshold:     2,
+		LoopWindowSec:     60,
+		LoopMode:          "smart",
+		LogPath:           logPath,
+		StatePath:         statePath,
+		AuditPath:         auditPath,
+	})
+	defer cancel()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	body := `{"model":"claude-sonnet-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"AssertionError: expected 1 got 2"}]}]}`
+	post := func() (*http.Response, string) {
+		t.Helper()
+		resp, err := client.Post("http://"+addr.String()+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, string(data)
+	}
+	if resp, _ := post(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first status = %d, want 200", resp.StatusCode)
+	}
+	resp, payload := post()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d, want local loop 429", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Kfuse-Blocked"); got != "kfuse_loop_breaker" {
+		t.Fatalf("blocked header = %q, want kfuse_loop_breaker", got)
+	}
+	if got := resp.Header.Get("request-id"); got != "" {
+		t.Fatalf("local 429 carried provider request-id %q", got)
+	}
+	if !strings.Contains(payload, "local kfuse guardrail") {
+		t.Fatalf("local 429 body = %q, want local guardrail message", payload)
+	}
+
+	cancel()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("Serve: %v", got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not stop after cancellation")
+	}
+
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logData), "INFINITE AGENT LOOP") {
+		t.Fatalf("missing loop trip banner:\n%s", logData)
+	}
+	auditData, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditData), `"event_type":"loop_trip"`) {
+		t.Fatalf("missing loop_trip audit event:\n%s", auditData)
+	}
+	statsData, err := os.ReadFile(filepath.Join(dir, "stats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(statsData), `"loops_cut": 1`) {
+		t.Fatalf("loops_cut not bumped for local 429:\n%s", statsData)
 	}
 }
 

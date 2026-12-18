@@ -327,6 +327,22 @@ trip condition; `loop_threshold` still governs generic traffic and the
 
 Set either `loop_threshold` or `loop_window_sec` to `0` to disable detection.
 
+## Distinguishing local 429 from upstream 429
+
+- **Upstream 429 (provider rate limit):** forwarded unchanged from Anthropic/OpenAI
+  (provider headers, JSON error body, request-id). kfuse treats it as transient:
+  it rolls it out of loop counts and applies jittered backoff instead of tripping.
+- **Local 429 (kfuse guard):** generated on `127.0.0.1` before dialing upstream
+  (no provider request-id). Fires a local rule (budget cap or loop tripwire) and
+  appears in `~/.kfuse/latest.log`, `kfuse watch`, `audit.jsonl`, and bumps
+  `loops_cut` / `blocked_runs` in `~/.kfuse/stats.json`.
+
+Local stops carry `X-Kfuse-Blocked: kfuse_loop_breaker` or
+`X-Kfuse-Blocked: kfuse_budget_breaker` and a provider-shaped JSON error body
+whose `type` (Anthropic) or `error.type` (OpenAI-compatible) matches that breaker
+name. The message begins with `[KFUSE HARD STOP]` and states that the 429 is a
+local guardrail, not an upstream rate limit.
+
 ## Tool-call firewall
 
 When `guardrails: true`, kfuse inspects completed shell and file tool blocks
@@ -599,6 +615,7 @@ your organization.
 | `~/.kfuse/config.yaml` | Global configuration |
 | `.kfuse.yaml` | Project overrides (nearest, up to the git root) |
 | `~/.kfuse/state.json` | Daily/session spend and sanitized counters |
+| `~/.kfuse/stats.json` | Cumulative sanitized totals (`loops_cut`, `blocked_runs`, and related counters) |
 | `~/.kfuse/audit.jsonl` | Append-only sanitized metadata |
 | `~/.kfuse/latest.log` | Sanitized live alerts |
 | `~/.kfuse/pricing.json` | Validated provider catalog |

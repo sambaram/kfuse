@@ -1861,6 +1861,12 @@ func TestPreflightRejectsBeforeUpstream(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Fatalf("upstream was contacted %d times", hits.Load())
 	}
+	if got := resp.Header.Get(blockedHeader); got != budgetBreakerType {
+		t.Fatalf("blocked header = %q, want %q", got, budgetBreakerType)
+	}
+	if got := resp.Header.Get("request-id"); got != "" {
+		t.Fatalf("local 429 carried provider request-id %q", got)
+	}
 }
 
 func TestOpenRouterStreamingChatInjectsUsageAndChargesCost(t *testing.T) {
@@ -1962,6 +1968,9 @@ func TestDailyBudgetRejectsRequestBeforeUpstream(t *testing.T) {
 	}
 	if got := resp.Header.Get(blockedHeader); got != budgetBreakerType {
 		t.Fatalf("blocked header = %q", got)
+	}
+	if got := resp.Header.Get("request-id"); got != "" {
+		t.Fatalf("local 429 carried provider request-id %q", got)
 	}
 	if atomic.LoadInt32(&hits) != 0 {
 		t.Fatal("daily-exhausted request reached upstream")
@@ -2105,6 +2114,9 @@ func TestLoopBreakerStopsRepeatedPayloads(t *testing.T) {
 	if header := resp.Header.Get(blockedHeader); header != loopBreakerType {
 		t.Fatalf("blocked header = %q", header)
 	}
+	if got := resp.Header.Get("request-id"); got != "" {
+		t.Fatalf("local 429 carried provider request-id %q", got)
+	}
 	if atomic.LoadInt32(&hits) != 2 {
 		t.Fatalf("upstream hits = %d, want 2 (loop request must not be forwarded)", hits)
 	}
@@ -2139,6 +2151,8 @@ func TestTransientUpstreamErrorsDoNotTripLoopBreaker(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&hits, 1) <= 2 {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("request-id", "req_upstream_429")
+			w.Header().Set("anthropic-ratelimit-requests-reset", "2026-12-04T12:00:05Z")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"error":"rate limited"}`)
 			return
@@ -2174,7 +2188,7 @@ func TestTransientUpstreamErrorsDoNotTripLoopBreaker(t *testing.T) {
 		})
 	body := `{"model":"claude-sonnet-5","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"AssertionError: expected 1 got 2"}]}]}`
 
-	post := func() (int, string) {
+	post := func() (int, string, http.Header) {
 		t.Helper()
 		resp, err := f.client().Post(f.front.URL+"/anthropic/v1/messages", "application/json", strings.NewReader(body))
 		if err != nil {
@@ -2182,27 +2196,42 @@ func TestTransientUpstreamErrorsDoNotTripLoopBreaker(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		got, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(got)
+		return resp.StatusCode, string(got), resp.Header
 	}
 
 	for attempt := 1; attempt <= 2; attempt++ {
-		status, got := post()
+		status, got, header := post()
 		if status != http.StatusTooManyRequests {
 			t.Fatalf("transient attempt %d status = %d, want upstream 429", attempt, status)
 		}
-		if got == loopStopBody(budget.ProviderAnthropic) {
-			t.Fatalf("transient attempt %d was converted into a loop hard stop", attempt)
+		if got != `{"error":"rate limited"}` {
+			t.Fatalf("transient attempt %d body = %q, want upstream body unchanged", attempt, got)
+		}
+		if header.Get("request-id") != "req_upstream_429" {
+			t.Fatalf("transient attempt %d lost provider request-id: %q", attempt, header.Get("request-id"))
+		}
+		if header.Get("anthropic-ratelimit-requests-reset") != "2026-12-04T12:00:05Z" {
+			t.Fatalf("transient attempt %d lost provider rate-limit header", attempt)
+		}
+		if header.Get(blockedHeader) != "" {
+			t.Fatalf("transient attempt %d carried local blocked header %q", attempt, header.Get(blockedHeader))
 		}
 	}
-	if status, _ := post(); status != http.StatusOK {
+	if status, _, _ := post(); status != http.StatusOK {
 		t.Fatalf("recovery request status = %d, want 200", status)
 	}
-	if status, _ := post(); status != http.StatusOK {
+	if status, _, _ := post(); status != http.StatusOK {
 		t.Fatalf("first deterministic failure after recovery status = %d, want 200", status)
 	}
-	status, got := post()
+	status, got, header := post()
 	if status != http.StatusTooManyRequests || got != loopStopBody(budget.ProviderAnthropic) {
 		t.Fatalf("deterministic repeat status = %d body = %q, want loop hard stop", status, got)
+	}
+	if header.Get(blockedHeader) != loopBreakerType {
+		t.Fatalf("local loop 429 blocked header = %q", header.Get(blockedHeader))
+	}
+	if header.Get("request-id") != "" {
+		t.Fatalf("local loop 429 carried provider request-id %q", header.Get("request-id"))
 	}
 	if got := atomic.LoadInt32(&hits); got != 4 {
 		t.Fatalf("upstream hits = %d, want 4 (the loop request must not be forwarded)", got)

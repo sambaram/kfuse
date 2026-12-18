@@ -106,6 +106,23 @@ link into the client.
 `FlushInterval` remains `-1`. Request inspection completes before upstream
 contact; no full response stream is inspected before forwarding.
 
+## Distinguishing local 429 from upstream 429
+
+- **Upstream 429 (provider rate limit):** forwarded unchanged from Anthropic/OpenAI
+  (provider headers, JSON error body, request-id). kfuse treats it as transient:
+  it rolls it out of loop counts (`Complete`) and applies jittered backoff
+  instead of tripping.
+- **Local 429 (kfuse guard):** generated on `127.0.0.1` before dialing upstream
+  (no provider request-id). Fires a local rule (budget cap or loop tripwire) and
+  appears in `~/.kfuse/latest.log`, `kfuse watch`, `audit.jsonl`, and bumps
+  `LoopsCut` / `BlockedRuns` in `stats.json`.
+
+Local stops also carry `X-Kfuse-Blocked: kfuse_loop_breaker` or
+`X-Kfuse-Blocked: kfuse_budget_breaker` plus a provider-shaped JSON error body
+whose `type` (Anthropic) or `error.type` (OpenAI-compatible) is the same breaker
+name. The body starts with `[KFUSE HARD STOP]` and says the 429 is a local
+guardrail, not an upstream rate limit.
+
 ## Shadow mode
 
 Shadow mode changes the enforcement policy, not the scanner implementation.
