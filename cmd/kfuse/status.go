@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"time"
 
@@ -17,7 +18,9 @@ const statusUsage = `Usage:
 
 Prints today's persisted spend vs. daily_budget, active and recent session
 spend, sanitized redacted/blocked secret counts by type, and budget hard-stop
-count from ~/.kfuse/state.json. It is read-only and never prints a secret value.
+count from ~/.kfuse/state.json. It also reports daemon health, PATH shim
+precedence, and auto-wired environment status. It is read-only and never prints
+a secret value or prompt.
 `
 
 func statusCommand(args []string, stdout, stderr io.Writer) int {
@@ -124,6 +127,12 @@ func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time
 	}
 	fmt.Fprintf(w, "  budget trips: %d\n", snapshot.BudgetTrips)
 	fmt.Fprintf(w, "  avoided     : $%.6f (pre-flight & loop stops)\n", snapshot.EstimatedSavedUSD)
+	daemonRunning, daemonURL, daemonDetail := daemonStatus()
+	fmt.Fprintf(w, "  daemon      : %s\n", formatDaemonSummary(daemonRunning, daemonURL, daemonDetail))
+	shimSummary, _ := shimPrecedenceStatus(os.Getenv)
+	fmt.Fprintf(w, "  shims       : %s\n", shimSummary)
+	envSummary, _ := autoWireEnvStatus(os.Getenv, daemonURL)
+	fmt.Fprintf(w, "  auto-wired  : %s\n", envSummary)
 	fmt.Fprintf(w, "  state file  : %s\n", snapshot.StatePath)
 	return 0
 }

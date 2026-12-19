@@ -1,0 +1,431 @@
+// Package shim generates and manages invisible PATH shims for AI agent
+// binaries so that running the agent transparently starts it behind the kfuse
+// proxy. The package uses only the standard library and works on Unix and
+// Windows.
+package shim
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+const shimMarker = "kfuse shim"
+
+// DefaultTargets are the agent binaries shimmed when InstallShims is called
+// with no targets.
+var DefaultTargets = []string{"claude", "codex"}
+
+// homeDir resolves the current user's home directory, falling back to
+// environment variables when os.UserHomeDir is unavailable.
+func homeDir() string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	if h := os.Getenv("HOME"); h != "" {
+		return h
+	}
+	if h := os.Getenv("USERPROFILE"); h != "" {
+		return h
+	}
+	return "."
+}
+
+// BinDir returns the directory holding kfuse PATH shims (~/.kfuse/bin).
+func BinDir() string {
+	return filepath.Join(homeDir(), ".kfuse", "bin")
+}
+
+// canonicalDir returns an absolute, symlink-resolved, cleaned directory path.
+// If the path cannot be resolved the cleaned absolute path is returned.
+func canonicalDir(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	return filepath.Clean(p)
+}
+
+// dirEqual compares two canonical directory paths, folding case on
+// case-insensitive platforms.
+func dirEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return false
+}
+
+// validateName rejects empty names and names that could escape the shim
+// directory.
+func validateName(name string) error {
+	if name == "" {
+		return fmt.Errorf("shim: empty target name")
+	}
+	if len(name) > 128 {
+		return fmt.Errorf("shim: target name too long")
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '-':
+		case r == '.' && i > 0 && i < len(name)-1:
+			if strings.Contains(name, "..") {
+				return fmt.Errorf("shim: invalid target name %q", name)
+			}
+		default:
+			return fmt.Errorf("shim: invalid target name %q", name)
+		}
+	}
+	if name[0] == '.' || name[len(name)-1] == '.' {
+		return fmt.Errorf("shim: invalid target name %q", name)
+	}
+	return nil
+}
+
+// binaryCandidates returns the candidate file names for an executable on the
+// current platform. Windows resolves .exe/.cmd (plus .bat/.com and the bare
+// name) because PATHEXT is not applied by os.Stat.
+func binaryCandidates(name string) []string {
+	if runtime.GOOS != "windows" {
+		return []string{name}
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".exe", ".cmd", ".bat", ".com":
+		return []string{name}
+	}
+	return []string{
+		name + ".exe",
+		name + ".cmd",
+		name + ".bat",
+		name + ".com",
+		name,
+	}
+}
+
+// isExecutableFile reports whether path is a regular executable file.
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0111 != 0
+}
+
+// ResolveRealBinary searches pathEnv for an executable named name while
+// skipping kfuse's own shim directory to prevent infinite recursion. On
+// Windows it also resolves .exe/.cmd/.bat/.com extensions.
+func ResolveRealBinary(name string, pathEnv string) (string, error) {
+	if strings.TrimSpace(name) == "" {
+		return "", fmt.Errorf("shim: empty binary name")
+	}
+	if strings.ContainsAny(name, `/\`) || name == "." || name == ".." || strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("shim: invalid binary name %q", name)
+	}
+
+	shimDir := canonicalDir(BinDir())
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		if dirEqual(canonicalDir(dir), shimDir) {
+			continue
+		}
+		for _, cand := range binaryCandidates(name) {
+			full := filepath.Join(dir, cand)
+			if isExecutableFile(full) {
+				return full, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("shim: executable %q not found in PATH outside %s", name, BinDir())
+}
+
+// shimFileName returns the shim file name for target on the current platform.
+func shimFileName(target string) string {
+	if runtime.GOOS == "windows" {
+		return target + ".cmd"
+	}
+	return target
+}
+
+// escapeUnixDoubleQuoted escapes s for placement inside a POSIX shell
+// double-quoted string.
+func escapeUnixDoubleQuoted(s string) string {
+	return strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+		`$`, `\$`,
+		"`", "\\`",
+	).Replace(s)
+}
+
+// escapeBatch escapes s for placement inside a Windows batch quoted argument.
+func escapeBatch(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+const unixShimTemplate = `#!/bin/sh
+# {{MARKER}} for {{TARGET}} (auto-generated by kfuse; do not edit)
+# Requires ~/.kfuse/proxy.url and skips ~/.kfuse/bin to avoid recursion.
+if [ ! -f "$HOME/.kfuse/proxy.url" ]; then
+  echo "kfuse shim: $HOME/.kfuse/proxy.url not found. Start 'kfuse serve' or 'kfuse run' first." >&2
+  exit 1
+fi
+KFUSE_SHIM_DIR="$HOME/.kfuse/bin"
+KFUSE_SHIM_REAL=$(cd "$KFUSE_SHIM_DIR" 2>/dev/null && pwd -P) || KFUSE_SHIM_REAL="$KFUSE_SHIM_DIR"
+KFUSE_REAL_BIN=""
+KFUSE_SAVED_IFS="$IFS"
+IFS=:
+set -f
+for KFUSE_DIR in $PATH; do
+  [ -n "$KFUSE_DIR" ] || KFUSE_DIR="."
+  KFUSE_DIR_REAL=$(cd "$KFUSE_DIR" 2>/dev/null && pwd -P) || continue
+  if [ "$KFUSE_DIR_REAL" = "$KFUSE_SHIM_REAL" ]; then
+    continue
+  fi
+  if [ -f "$KFUSE_DIR/{{TARGET}}" ] && [ -x "$KFUSE_DIR/{{TARGET}}" ]; then
+    KFUSE_REAL_BIN="$KFUSE_DIR/{{TARGET}}"
+    break
+  fi
+done
+set +f
+IFS="$KFUSE_SAVED_IFS"
+if [ -z "$KFUSE_REAL_BIN" ]; then
+  echo "kfuse shim: could not find real {{TARGET}} binary in PATH outside $KFUSE_SHIM_DIR" >&2
+  exit 127
+fi
+exec "{{KFUSE}}" run --upstream-url "$(cat "$HOME/.kfuse/proxy.url")" -- "$KFUSE_REAL_BIN" "$@"
+`
+
+const windowsShimTemplate = `@echo off
+rem {{MARKER}} for {{TARGET}} (auto-generated by kfuse; do not edit)
+setlocal EnableExtensions
+set "KFUSE_PROXY_URL_FILE=%USERPROFILE%\.kfuse\proxy.url"
+if not exist "%KFUSE_PROXY_URL_FILE%" (
+  echo kfuse shim: "%KFUSE_PROXY_URL_FILE%" not found. Start "kfuse serve" or "kfuse run" first. 1>&2
+  exit /b 1
+)
+set "KFUSE_SHIM_DIR=%USERPROFILE%\.kfuse\bin"
+for %%S in ("%KFUSE_SHIM_DIR%") do set "KFUSE_SHIM_DIR=%%~fS"
+set "KFUSE_REAL_BIN="
+for %%D in ("%PATH:;=" "%") do call :kfuse_find "%%~D"
+if not defined KFUSE_REAL_BIN (
+  echo kfuse shim: could not find real {{TARGET}} binary in PATH outside "%KFUSE_SHIM_DIR%" 1>&2
+  exit /b 127
+)
+set "KFUSE_PROXY_URL="
+set /p KFUSE_PROXY_URL=<"%KFUSE_PROXY_URL_FILE%"
+"{{KFUSE}}" run --upstream-url "%KFUSE_PROXY_URL%" -- "%KFUSE_REAL_BIN%" %*
+exit /b %ERRORLEVEL%
+
+:kfuse_find
+if defined KFUSE_REAL_BIN exit /b 0
+if "%~1"=="" exit /b 0
+for %%S in ("%~1") do set "KFUSE_CAND_DIR=%%~fS"
+if /i "%KFUSE_CAND_DIR%"=="%KFUSE_SHIM_DIR%" exit /b 0
+for %%E in (.exe .cmd .bat .com) do (
+  if exist "%KFUSE_CAND_DIR%\{{TARGET}}%%E" if not exist "%KFUSE_CAND_DIR%\{{TARGET}}%%E\" (
+    set "KFUSE_REAL_BIN=%KFUSE_CAND_DIR%\{{TARGET}}%%E"
+    exit /b 0
+  )
+)
+if exist "%KFUSE_CAND_DIR%\{{TARGET}}" if not exist "%KFUSE_CAND_DIR%\{{TARGET}}\" (
+  set "KFUSE_REAL_BIN=%KFUSE_CAND_DIR%\{{TARGET}}"
+)
+exit /b 0
+`
+
+// generateUnixShim returns the POSIX shell shim for target.
+func generateUnixShim(target, kfuseBinaryPath string) string {
+	return strings.NewReplacer(
+		"{{MARKER}}", shimMarker,
+		"{{TARGET}}", target,
+		"{{KFUSE}}", escapeUnixDoubleQuoted(kfuseBinaryPath),
+	).Replace(unixShimTemplate)
+}
+
+// generateWindowsShim returns the Windows batch shim for target.
+func generateWindowsShim(target, kfuseBinaryPath string) string {
+	return strings.NewReplacer(
+		"{{MARKER}}", shimMarker,
+		"{{TARGET}}", target,
+		"{{KFUSE}}", escapeBatch(kfuseBinaryPath),
+	).Replace(windowsShimTemplate)
+}
+
+// validateBinaryPath rejects paths that cannot be embedded in a shim script
+// without corrupting it.
+func validateBinaryPath(p string) error {
+	if strings.TrimSpace(p) == "" {
+		return fmt.Errorf("shim: kfuse binary path is empty")
+	}
+	if strings.ContainsAny(p, "\r\n\x00") {
+		return fmt.Errorf("shim: kfuse binary path contains invalid control characters")
+	}
+	if runtime.GOOS == "windows" && strings.Contains(p, `"`) {
+		return fmt.Errorf("shim: kfuse binary path contains an invalid quote")
+	}
+	return nil
+}
+
+// InstallShims creates ~/.kfuse/bin (mode 0755) and writes an executable shim
+// for each target. An empty targets slice uses DefaultTargets. The installed
+// shim paths are returned.
+func InstallShims(kfuseBinaryPath string, targets []string) ([]string, error) {
+	if err := validateBinaryPath(kfuseBinaryPath); err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		targets = append([]string(nil), DefaultTargets...)
+	}
+	seen := make(map[string]struct{}, len(targets))
+	cleanTargets := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if err := validateName(t); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		cleanTargets = append(cleanTargets, t)
+	}
+
+	dir := BinDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("shim: create %s: %w", dir, err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("shim: chmod %s: %w", dir, err)
+		}
+	}
+
+	installed := make([]string, 0, len(cleanTargets))
+	for _, target := range cleanTargets {
+		var content string
+		if runtime.GOOS == "windows" {
+			content = generateWindowsShim(target, kfuseBinaryPath)
+		} else {
+			content = generateUnixShim(target, kfuseBinaryPath)
+		}
+		path := filepath.Join(dir, shimFileName(target))
+		if err := writeShimFile(path, []byte(content)); err != nil {
+			return installed, fmt.Errorf("shim: write %s: %w", path, err)
+		}
+		installed = append(installed, path)
+	}
+	return installed, nil
+}
+
+// writeShimFile atomically writes an executable shim file.
+func writeShimFile(path string, content []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".kfuse-shim-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	_ = os.Chmod(path, 0o755)
+	return nil
+}
+
+// isShimFile reports whether path is a regular file generated by kfuse.
+func isShimFile(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(string(buf), shimMarker), nil
+}
+
+// UninstallShims removes generated kfuse shims from ~/.kfuse/bin and removes
+// the directory when it becomes empty. Missing directories are ignored.
+func UninstallShims() error {
+	dir := BinDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("shim: read %s: %w", dir, err)
+	}
+	var firstErr error
+	remaining := 0
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		ok, err := isShimFile(path)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("shim: inspect %s: %w", path, err)
+			}
+			remaining++
+			continue
+		}
+		if !ok {
+			remaining++
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("shim: remove %s: %w", path, err)
+			}
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("shim: remove %s: %w", dir, err)
+			}
+		}
+	}
+	return firstErr
+}

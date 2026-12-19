@@ -37,10 +37,13 @@ import (
 
 // Options configures one kfuse session.
 type Options struct {
-	BudgetUSD          float64
-	DailyBudgetUSD     float64
-	Mode               scanner.Mode
-	Command            []string
+	BudgetUSD      float64
+	DailyBudgetUSD float64
+	Mode           scanner.Mode
+	Command        []string
+	// UpstreamURL, when set, points the child at an already-running kfuse daemon
+	// instead of starting a local loopback proxy.
+	UpstreamURL        string
 	Stdin              io.Reader
 	Stdout             io.Writer
 	Stderr             io.Writer
@@ -203,6 +206,13 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	}
 	if opts.Env == nil {
 		opts.Env = os.Environ()
+	}
+	if strings.TrimSpace(opts.UpstreamURL) != "" {
+		daemonBase, err := DaemonBaseURL(opts.UpstreamURL)
+		if err != nil {
+			return Summary{}, err
+		}
+		return r.runViaDaemon(ctx, opts, daemonBase)
 	}
 	if opts.AgentType == "" && len(opts.Command) > 0 {
 		name := filepath.Base(opts.Command[0])
@@ -389,95 +399,12 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		fmt.Fprintln(sess.ui, note)
 	}
 
-	stdoutWriter, stderrWriter := opts.Stdout, opts.Stderr
-	var outputSinks []*redactor.StreamWriter
-	if opts.RedactOutput {
-		secrets := redactor.Harvest(workspace, opts.Env)
-		outputRedactor := redactor.New(redactor.Options{Secrets: secrets, Patterns: opts.CustomSecrets})
-		stdoutSink := redactor.NewStreamWriter(opts.Stdout, outputRedactor)
-		stderrSink := redactor.NewStreamWriter(opts.Stderr, outputRedactor)
-		stdoutWriter, stderrWriter = stdoutSink, stderrSink
-		outputSinks = append(outputSinks, stdoutSink, stderrSink)
-		fmt.Fprintf(sess.ui, "[KFUSE] output redaction armed with %d harvested secret(s)\n", len(secrets))
-	}
-	if err := ctx.Err(); err != nil {
+	childSummary, runErr, started := runPreparedChild(ctx, opts, sess.ui, prepared, egress)
+	if !started {
 		_ = shutdownServer(server, listener, serveErr)
-		return Summary{}, err
+		return Summary{}, runErr
 	}
-	newChild := func(attr *syscall.SysProcAttr) *exec.Cmd {
-		attr = sandbox.SuspendForContainment(attr)
-		cmd := exec.Command(prepared.Argv[0], prepared.Argv[1:]...)
-		cmd.Env = prepared.Env
-		cmd.SysProcAttr = attr
-		cmd.Stdin = opts.Stdin
-		cmd.Stdout = stdoutWriter
-		cmd.Stderr = stderrWriter
-		return cmd
-	}
-	child := newChild(prepared.SysProcAttr)
-	startErr := child.Start()
-	if startErr != nil && prepared.LowIntegrity {
-		fmt.Fprintf(
-			sess.ui,
-			"[KFUSE] low-integrity sandbox unavailable: %v; retrying with Windows Job Object containment only\n",
-			startErr,
-		)
-		child = newChild(nil)
-		startErr = child.Start()
-	}
-	if startErr != nil {
-		_ = shutdownServer(server, listener, serveErr)
-		return Summary{}, fmt.Errorf("start %s: %w", opts.Command[0], startErr)
-	}
-	releaseJob := func() {}
-	defer func() { releaseJob() }()
-	if child.Process != nil {
-		var jobErr error
-		releaseJob, jobErr = sandbox.BindJob(child.Process.Pid)
-		if jobErr != nil {
-			fmt.Fprintf(sess.ui, "[KFUSE] job object not applied: %v\n", jobErr)
-		}
-		if resumeErr := sandbox.ResumeContainment(child.Process.Pid); resumeErr != nil {
-			_ = child.Process.Kill()
-			_ = child.Wait()
-			_ = shutdownServer(server, listener, serveErr)
-			return Summary{}, fmt.Errorf("resume contained child: %w", resumeErr)
-		}
-	}
-
-	stopSignals := watchSignals(child)
-	waitDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			if child.Process != nil {
-				_ = child.Process.Kill()
-			}
-		case <-waitDone:
-		}
-	}()
-
-	waitErr := child.Wait()
-	close(waitDone)
-	stopSignals()
-	for _, sink := range outputSinks {
-		_ = sink.Close()
-	}
-
-	exitCode := 0
-	var runErr error
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-			if exitCode < 0 {
-				exitCode = 1
-			}
-		} else {
-			runErr = fmt.Errorf("wait for child: %w", waitErr)
-			exitCode = 1
-		}
-	}
+	exitCode := childSummary.ExitCode
 
 	serverErr := shutdownServer(server, listener, serveErr)
 	stats := sess.handler.Stats()
@@ -500,7 +427,7 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		ShadowWouldTrip:  stats.ShadowWouldTrip,
 		ShadowSavedUSD:   stats.ShadowSavedUSD,
 		Requests:         stats.Requests,
-		EgressBlocked:    egressBlocked(egress),
+		EgressBlocked:    childSummary.EgressBlocked,
 		LogPath:          sess.logPath,
 		LogErr:           sess.logErr,
 		StatePath:        sess.statePath,
@@ -519,6 +446,207 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		return summary, serverErr
 	}
 	return summary, runErr
+}
+
+// DaemonBaseURL validates an active-daemon origin passed through --upstream-url
+// and returns it without a trailing slash.
+func DaemonBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", fmt.Errorf("--upstream-url must be an http(s) origin")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("--upstream-url must be an http(s) origin")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("--upstream-url must not contain a query, fragment, or user info")
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", fmt.Errorf("--upstream-url must be an origin without a path")
+	}
+	return parsed.Scheme + "://" + parsed.Host, nil
+}
+
+// runViaDaemon launches the child behind the active persistent daemon. It
+// applies the same environment scrubbing, egress allowlist, output redaction,
+// and kernel sandbox as a normal run without opening a second proxy session.
+func (r *Runner) runViaDaemon(ctx context.Context, opts Options, daemonBase string) (Summary, error) {
+	ui := &lockedWriter{w: opts.Stderr}
+	workspace := opts.SandboxWorkspace
+	if workspace == "" {
+		workspace, _ = os.Getwd()
+	}
+	egress, egressErr := netguard.Start(netguard.Policy{
+		Allow: opts.AllowedDomains,
+		NoNet: opts.NoNet,
+		Audit: opts.Audit,
+		OnViolation: func(v netguard.Violation) {
+			alert := sandbox.Tripwire(v.Host, v.Reason, "")
+			if opts.Audit {
+				alert = sandbox.AuditNotice(v.Host, v.Reason, "")
+			}
+			fmt.Fprint(ui, alert)
+		},
+	})
+	if egressErr != nil {
+		fmt.Fprintf(ui, "[KFUSE] egress proxy unavailable: %v\n", egressErr)
+	} else {
+		defer func() { _ = egress.Close() }()
+	}
+
+	childEnv := envWithOverrides(opts.Env,
+		[2]string{"ANTHROPIC_BASE_URL", daemonBase + proxy.AnthropicPrefix},
+		[2]string{"OPENAI_BASE_URL", daemonBase + proxy.OpenAIPrefix + "/v1"},
+	)
+	if egress != nil {
+		childEnv = mergeEnv(childEnv, egress.Env())
+		if opts.NoNet {
+			fmt.Fprintf(ui, "[KFUSE] network lockdown: only loopback and the kfuse proxy are reachable (%s)\n", egress.URL())
+		} else {
+			fmt.Fprintf(ui, "[KFUSE] egress allowlist active via %s\n", egress.URL())
+		}
+	}
+	fmt.Fprintf(ui, "[KFUSE] active daemon proxy: %s\n", daemonBase)
+
+	sandboxMode := opts.SandboxMode
+	if sandboxMode == "" {
+		sandboxMode = "off"
+	}
+	if opts.Audit && sandboxMode == "enforce" {
+		sandboxMode = "warn"
+	}
+	parsedMode, modeErr := sandbox.ParseMode(sandboxMode)
+	if modeErr != nil {
+		parsedMode = sandbox.ModeOff
+	}
+	allowPort := 0
+	if egress != nil {
+		allowPort = listenerPort(egress.Addr())
+	} else if parsed, err := url.Parse(daemonBase); err == nil {
+		if value, convErr := strconv.Atoi(parsed.Port()); convErr == nil {
+			allowPort = value
+		}
+	}
+	sandboxCfg := sandbox.Config{
+		Workspace:    workspace,
+		Mode:         parsedMode,
+		NoNet:        opts.NoNet,
+		AllowTCPPort: allowPort,
+		DenyPaths:    opts.DenyPaths,
+		ScrubEnv:     opts.ScrubEnv,
+		EnvAllowlist: opts.EnvAllowlist,
+	}
+	prepared := sandboxCfg.Prepare(opts.Command, childEnv)
+	defer prepared.Cleaner()
+	for _, note := range prepared.Notes {
+		fmt.Fprintln(ui, note)
+	}
+	summary, runErr, started := runPreparedChild(ctx, opts, ui, prepared, egress)
+	if !started {
+		return Summary{}, runErr
+	}
+	return summary, runErr
+}
+
+func runPreparedChild(ctx context.Context, opts Options, ui io.Writer, prepared sandbox.Prepared, egress *netguard.Proxy) (Summary, error, bool) {
+	workspace := opts.SandboxWorkspace
+	if workspace == "" {
+		workspace, _ = os.Getwd()
+	}
+	stdoutWriter, stderrWriter := opts.Stdout, opts.Stderr
+	var outputSinks []*redactor.StreamWriter
+	if opts.RedactOutput {
+		secrets := redactor.Harvest(workspace, opts.Env)
+		outputRedactor := redactor.New(redactor.Options{Secrets: secrets, Patterns: opts.CustomSecrets})
+		stdoutSink := redactor.NewStreamWriter(opts.Stdout, outputRedactor)
+		stderrSink := redactor.NewStreamWriter(opts.Stderr, outputRedactor)
+		stdoutWriter, stderrWriter = stdoutSink, stderrSink
+		outputSinks = append(outputSinks, stdoutSink, stderrSink)
+		fmt.Fprintf(ui, "[KFUSE] output redaction armed with %d harvested secret(s)\n", len(secrets))
+	}
+	closeSinks := func() {
+		for _, sink := range outputSinks {
+			_ = sink.Close()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		closeSinks()
+		return Summary{}, err, false
+	}
+	newChild := func(attr *syscall.SysProcAttr) *exec.Cmd {
+		attr = sandbox.SuspendForContainment(attr)
+		cmd := exec.Command(prepared.Argv[0], prepared.Argv[1:]...)
+		cmd.Env = prepared.Env
+		cmd.SysProcAttr = attr
+		cmd.Stdin = opts.Stdin
+		cmd.Stdout = stdoutWriter
+		cmd.Stderr = stderrWriter
+		return cmd
+	}
+	child := newChild(prepared.SysProcAttr)
+	startErr := child.Start()
+	if startErr != nil && prepared.LowIntegrity {
+		fmt.Fprintf(
+			ui,
+			"[KFUSE] low-integrity sandbox unavailable: %v; retrying with Windows Job Object containment only\n",
+			startErr,
+		)
+		child = newChild(nil)
+		startErr = child.Start()
+	}
+	if startErr != nil {
+		closeSinks()
+		return Summary{}, fmt.Errorf("start %s: %w", opts.Command[0], startErr), false
+	}
+	releaseJob := func() {}
+	defer func() { releaseJob() }()
+	if child.Process != nil {
+		var jobErr error
+		releaseJob, jobErr = sandbox.BindJob(child.Process.Pid)
+		if jobErr != nil {
+			fmt.Fprintf(ui, "[KFUSE] job object not applied: %v\n", jobErr)
+		}
+		if resumeErr := sandbox.ResumeContainment(child.Process.Pid); resumeErr != nil {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+			closeSinks()
+			return Summary{}, fmt.Errorf("resume contained child: %w", resumeErr), false
+		}
+	}
+
+	stopSignals := watchSignals(child)
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if child.Process != nil {
+				_ = child.Process.Kill()
+			}
+		case <-waitDone:
+		}
+	}()
+
+	waitErr := child.Wait()
+	close(waitDone)
+	stopSignals()
+	closeSinks()
+
+	exitCode := 0
+	var runErr error
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+			if exitCode < 0 {
+				exitCode = 1
+			}
+		} else {
+			runErr = fmt.Errorf("wait for child: %w", waitErr)
+			exitCode = 1
+		}
+	}
+	return Summary{ExitCode: exitCode, EgressBlocked: egressBlocked(egress)}, runErr, true
 }
 
 func printSummary(w io.Writer, summary Summary) {

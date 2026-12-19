@@ -19,7 +19,8 @@ const doctorUsage = `Usage:
   kfuse doctor
 
 Checks that the global and project configs parse, whether port 8787 can be
-bound, and prints the current ANTHROPIC_BASE_URL and OPENAI_BASE_URL values
+bound, prints daemon health, PATH shim precedence, and auto-wired environment
+status, and shows the current ANTHROPIC_BASE_URL and OPENAI_BASE_URL values
 with copy-paste setup for Claude Code, Cursor, and Cline. It also lists every
 local route, including /deepseek, /upstream/{host}, and configured upstreams.
 `
@@ -110,6 +111,12 @@ func diagnose(stdout io.Writer, getenv func(string) string, listen func(int) err
 
 	fmt.Fprintf(stdout, "ANTHROPIC_BASE_URL: %s\n", displayEnv(getenv("ANTHROPIC_BASE_URL")))
 	fmt.Fprintf(stdout, "OPENAI_BASE_URL: %s\n", displayEnv(getenv("OPENAI_BASE_URL")))
+	daemonRunning, daemonURL, daemonDetail := daemonStatus()
+	fmt.Fprintf(stdout, "daemon: %s\n", formatDaemonSummary(daemonRunning, daemonURL, daemonDetail))
+	shimSummary, _ := shimPrecedenceStatus(getenv)
+	fmt.Fprintf(stdout, "shim precedence: %s\n", shimSummary)
+	envSummary, _ := autoWireEnvStatus(getenv, daemonURL)
+	fmt.Fprintf(stdout, "auto-wired env: %s\n", envSummary)
 	fmt.Fprintln(stdout)
 	printRouteSummary(stdout, port, merged)
 	fmt.Fprintln(stdout)

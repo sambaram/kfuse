@@ -437,6 +437,19 @@ func (s *Server) proxyFor(route Route) *httputil.ReverseProxy {
 
 // ServeHTTP routes, scans, and forwards one local API request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/health" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		}
+		return
+	}
 	route, suffix, err := s.router.Match(r.URL.Path)
 	if err != nil {
 		switch {

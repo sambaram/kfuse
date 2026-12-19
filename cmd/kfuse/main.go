@@ -29,6 +29,10 @@ Usage:
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local] [--preset NAME] [--list-presets]
+  kfuse install [--port PORT]         install daemon, PATH shims, and shell auto-wiring
+  kfuse uninstall                     remove daemon, shims, and shell auto-wiring
+  kfuse guard [--dir PATH]            add secret-file guard rules to a project
+  kfuse hook pretooluse               internal Claude Code PreToolUse hook
   kfuse topup <usd_amount>
   kfuse receipt [--share]
   kfuse doctor
@@ -50,6 +54,7 @@ Examples:
   kfuse -- claude
   kfuse run --budget 2.00 -- claude
   kfuse init --shell
+  kfuse install
   kfuse serve --port 8787 --daily-budget 10.00
   kfuse topup 2.00
   kfuse receipt
@@ -169,6 +174,8 @@ Flags:
   --upstream URL      send /anthropic and /openai to this base URL
                       (otherwise kfuse inherits ANTHROPIC_BASE_URL,
                       OPENAI_BASE_URL, or ~/.claude/settings.json)
+  --upstream-url URL  route child API traffic through an active kfuse daemon
+                      (used by PATH shims; normally ~/.kfuse/proxy.url)
   --offline           skip the daily background pricing refresh; the embedded
                       and ~/.kfuse/pricing.json catalogs are still used
 
@@ -243,6 +250,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return serveCommand(args[1:], stdout, stderr)
 	case "init":
 		return initCommand(args[1:], stdout, stderr)
+	case "install":
+		return installCommand(args[1:], stdout, stderr)
+	case "uninstall":
+		return uninstallCommand(args[1:], stdout, stderr)
+	case "guard":
+		return guardCommand(args[1:], stdout, stderr)
+	case "hook":
+		return hookCommand(args[1:], os.Stdin, stdout, stderr)
 	case "topup":
 		return topupCommand(args[1:], stdout, stderr)
 	case "receipt":
@@ -317,12 +332,33 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	redactOutput := fs.Bool("redact-output", false, "stream child stdout/stderr through the secret redactor")
 
 	upstream := fs.String("upstream", "", "explicit base URL for the anthropic and openai routes")
+	upstreamURLFlag := fs.String("upstream-url", "", "active kfuse daemon origin for shim-launched sessions")
 	offline := fs.Bool("offline", cfg.Offline, "skip the daily background pricing refresh")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+
+	upstreamURL := ""
+	upstreamURLSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "upstream-url" {
+			upstreamURLSet = true
+		}
+	})
+	if upstreamURLSet {
+		if strings.TrimSpace(*upstream) != "" {
+			fmt.Fprintln(stderr, "kfuse: --upstream and --upstream-url cannot be combined")
+			return 2
+		}
+		normalized, err := cli.DaemonBaseURL(*upstreamURLFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "kfuse: %v\n", err)
+			return 2
+		}
+		upstreamURL = normalized
 	}
 
 	if *budget <= 0 || math.IsNaN(*budget) || math.IsInf(*budget, 0) {
@@ -398,6 +434,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		Audit:               *dryRun || *auditFlag || cfg.Audit,
 		RedactOutput:        *redactOutput,
 		Command:             command,
+		UpstreamURL:         upstreamURL,
 		Receipt:             (cfg.Receipt || *forceReceipt) && !*noReceipt,
 		Stdin:               os.Stdin,
 		Stdout:              stdout,
