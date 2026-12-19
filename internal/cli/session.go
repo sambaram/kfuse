@@ -162,6 +162,10 @@ func newSession(cfg sessionConfig) (*session, error) {
 		logErrText = logErr.Error()
 	}
 
+	// Team policy sync runs once at startup with a strict 1.5s timeout and
+	// tightens local settings only; offline sessions keep the cached copy.
+	cfg = applyTeamPolicy(cfg, live)
+
 	project, hostname := alert.LocalContext()
 	sess := &session{
 		ui:                  ui,
@@ -679,6 +683,8 @@ func (s *session) RecordSecrets(provider string, findings []scanner.Finding, blo
 		s.addStats(stats.Delta{SecretsRedacted: redacted})
 	}
 	for _, finding := range findings {
+		// Metadata-only team alert: event type and finding label, no value.
+		cloud.SendAlertAsync(eventType, finding.Type, 0)
 		// One event per occurrence so audit summaries count secrets, not
 		// requests.
 		for occurrence := 0; occurrence < finding.Count; occurrence++ {
@@ -776,6 +782,7 @@ func (s *session) RecordGuardrail(provider, model, ruleID string, shadow bool) {
 	}
 	spent, cap := s.sessionMoney()
 	s.notify(ruleID, spent, cap)
+	cloud.SendAlertAsync(audit.EventGuardrailBlocked, ruleID, 0)
 	s.addStats(stats.Delta{BlockedThreats: 1})
 	s.logAudit(audit.Event{
 		EventType:   audit.EventGuardrailBlocked,
@@ -843,6 +850,7 @@ func (s *session) RecordBudgetTrip(snapshot budget.Snapshot) string {
 		s.notify("budget", snapshot.SpentUSD, snapshot.LimitUSD)
 		s.addStats(stats.Delta{BlockedRuns: 1})
 	}
+	cloud.SendAlertAsync(audit.EventBudgetTrip, ruleID, 0)
 	s.logAudit(audit.Event{
 		EventType:        audit.EventBudgetTrip,
 		Provider:         string(snapshot.LastProvider),
@@ -877,6 +885,7 @@ func (s *session) RecordLoopTrip(provider, model, tool string, count int, estima
 	}
 	spent, cap := s.sessionMoney()
 	s.notify("retry_loop", spent, cap)
+	cloud.SendAlertAsync(audit.EventLoopTrip, "retry_loop", saved)
 	s.addStats(stats.Delta{SavedUSD: saved, LoopsCut: 1})
 	s.logAudit(audit.Event{
 		EventType:        audit.EventLoopTrip,

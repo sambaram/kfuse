@@ -38,6 +38,10 @@ Usage:
   kfuse audit [--format json|csv] [--since YYYY-MM-DD] [--out FILE] [--summary]
   kfuse login --cloud-url URL --token TOKEN
   kfuse logout
+  kfuse cloud init --team NAME --slack WEBHOOK_URL
+  kfuse cloud join TOKEN [--policy-url RAW_YAML_URL]
+  kfuse cloud status
+  kfuse cloud leave
   kfuse update-pricing
   kfuse version
   kfuse help
@@ -135,7 +139,8 @@ Local state and audit:
   ~/.kfuse/state.json   daily/session spend and finding counts
   ~/.kfuse/audit.jsonl  sanitized JSONL audit trail
   ~/.kfuse/pricing.json provider pricing cache (full catalog, refreshed daily)
-  ~/.kfuse/cloud.json   optional kfuse-cloud credentials from "kfuse login"
+  ~/.kfuse/cloud.json   optional cloud credentials from "kfuse login" or "kfuse cloud"
+  ~/.kfuse/team-policy.yaml cached team YAML policy from "kfuse cloud join"
 `
 
 const runUsage = `Usage:
@@ -256,6 +261,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return loginCommand(args[1:], stdout, stderr)
 	case "logout":
 		return logoutCommand(args[1:], stdout, stderr)
+	case "cloud":
+		return cloudCommand(args[1:], stdout, stderr)
 	case "update-pricing":
 		return updatePricingCommand(args[1:], stdout, stderr)
 	}

@@ -6,8 +6,10 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/url"
@@ -461,6 +463,25 @@ func LoadFile(path string) (Config, error) {
 // without resetting everything else. Map blocks merge per key and allowlist
 // entries append to the base list.
 func LoadFileOnto(path string, base Config) (Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cloneConfigOverlayBase(base), nil
+		}
+		return cloneConfigOverlayBase(base), fmt.Errorf("open config %s: %w", path, err)
+	}
+	defer f.Close()
+	return loadReaderOnto(path, f, base)
+}
+
+// LoadBytesOnto parses flat YAML bytes on top of base. name is used only in
+// error messages. It lets callers apply remote policy YAML with the same rules
+// as a local config file without writing a temporary file.
+func LoadBytesOnto(name string, data []byte, base Config) (Config, error) {
+	return loadReaderOnto(name, bytes.NewReader(data), base)
+}
+
+func cloneConfigOverlayBase(base Config) Config {
 	cfg := base
 	cfg.CustomUpstreams = maps.Clone(base.CustomUpstreams)
 	cfg.Upstreams = maps.Clone(base.Upstreams)
@@ -471,17 +492,14 @@ func LoadFileOnto(path string, base Config) (Config, error) {
 	cfg.AllowedDomains = slices.Clone(base.AllowedDomains)
 	cfg.EnvAllowlist = slices.Clone(base.EnvAllowlist)
 	cfg.CustomSecrets = slices.Clone(base.CustomSecrets)
+	return cfg
+}
 
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return cfg, nil
-		}
-		return cfg, fmt.Errorf("open config %s: %w", path, err)
-	}
-	defer f.Close()
+func loadReaderOnto(path string, reader io.Reader, base Config) (Config, error) {
+	cfg := cloneConfigOverlayBase(base)
+	var err error
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(reader)
 	lineNo := 0
 	listName := ""
 	mapBlock := ""

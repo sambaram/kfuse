@@ -63,11 +63,15 @@ var ErrUnauthorized = errors.New("cloud: control plane rejected the device token
 var ErrNoPolicy = errors.New("cloud: no organization policy is configured")
 
 // Credentials are the persisted login state. They live in ~/.kfuse/cloud.json
-// with mode 0600 and are never printed.
+// with mode 0600 and are never printed. Token is the legacy kfuse-cloud device
+// token; TeamToken is the stateless thin-cloud kf_v1 token issued by
+// `kfuse cloud init` or shared via `kfuse cloud join`.
 type Credentials struct {
-	CloudURL string `json:"cloud_url"`
-	Token    string `json:"token"`
-	SavedAt  string `json:"saved_at,omitempty"`
+	CloudURL  string `json:"cloud_url"`
+	Token     string `json:"token,omitempty"`
+	TeamToken string `json:"team_token,omitempty"`
+	PolicyURL string `json:"policy_url,omitempty"`
+	SavedAt   string `json:"saved_at,omitempty"`
 }
 
 // DefaultPath returns ~/.kfuse/cloud.json.
@@ -114,6 +118,8 @@ func Save(path string, creds Credentials) error {
 	}
 	creds.CloudURL = strings.TrimRight(strings.TrimSpace(creds.CloudURL), "/")
 	creds.Token = strings.TrimSpace(creds.Token)
+	creds.TeamToken = strings.TrimSpace(creds.TeamToken)
+	creds.PolicyURL = strings.TrimSpace(creds.PolicyURL)
 	if creds.SavedAt == "" {
 		creds.SavedAt = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -162,8 +168,8 @@ func Clear(path string) error {
 // ValidateCredentials checks the URL shape and token presence. Error messages
 // never echo the token.
 func ValidateCredentials(creds Credentials) error {
-	if strings.TrimSpace(creds.Token) == "" {
-		return errors.New("cloud: device token is required")
+	if strings.TrimSpace(creds.Token) == "" && strings.TrimSpace(creds.TeamToken) == "" {
+		return errors.New("cloud: device token or team token is required")
 	}
 	u, err := url.Parse(strings.TrimSpace(creds.CloudURL))
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -171,6 +177,15 @@ func ValidateCredentials(creds Credentials) error {
 	}
 	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return errors.New("cloud: cloud URL must not contain a query, fragment, or user info")
+	}
+	if policyURL := strings.TrimSpace(creds.PolicyURL); policyURL != "" {
+		u, err := url.Parse(policyURL)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return errors.New("cloud: policy URL must be an absolute http(s) URL")
+		}
+		if u.User != nil {
+			return errors.New("cloud: policy URL must not contain user info")
+		}
 	}
 	return nil
 }
@@ -256,9 +271,13 @@ func NewClient(creds Credentials, httpClient *http.Client) (*Client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: DefaultTimeout}
 	}
+	token := strings.TrimSpace(creds.Token)
+	if token == "" {
+		token = strings.TrimSpace(creds.TeamToken)
+	}
 	return &Client{
 		baseURL: strings.TrimRight(strings.TrimSpace(creds.CloudURL), "/"),
-		token:   strings.TrimSpace(creds.Token),
+		token:   token,
 		http:    httpClient,
 	}, nil
 }
