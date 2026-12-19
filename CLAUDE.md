@@ -67,8 +67,9 @@ internal/config/config.go     Defaults + flat-YAML loader (global + project over
                               custom_upstreams)
 scripts/install.sh          Checksum-verifying release installer (macOS/Linux)
 scripts/install_test.sh     Offline installer matrix + local-release checksum tests
-demo.tape                   VHS recording of redaction + budget hard stop
-scripts/demo-agent/         Deterministic mock agent used only by the tape
+scripts/render_demo.py      Rich Claude Code TUI renderer for assets/demo.gif
+scripts/demo-capture.sh     Captures real v0.4.0 install/claude/receipt transcript
+scripts/demo-agent/         Deterministic mock claude used only by the demo
 docs/configuration.md       Deep configuration reference
 docs/architecture.md        OSS architecture, Open Core boundary, invariants
 .clinerules                 Agent rules enforcing the local-only boundary

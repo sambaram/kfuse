@@ -45,7 +45,7 @@ install-script:
 	sh -n scripts/install_test.sh
 	sh scripts/install_test.sh
 
-# Record assets/demo.gif with Charmbracelet VHS (requires vhs on PATH).
+# Render assets/demo.gif from the real v0.4.0 flow (Go + Python/Pillow).
 demo:
 	sh scripts/record-demo.sh
 

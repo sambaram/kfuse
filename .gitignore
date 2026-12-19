@@ -12,8 +12,10 @@ coverage.out
 *.test
 *.prof
 
-# Demo recording scratch (scripts/demo-setup.sh)
+# Demo recording scratch (scripts/record-demo.sh)
 .demo-home/
+.demo-stage/
+.demo-capture/
 
 # Editor / OS noise
 .DS_Store
