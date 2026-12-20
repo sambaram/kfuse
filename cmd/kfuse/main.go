@@ -20,7 +20,7 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.4.1"
+var version = "0.4.2"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
@@ -140,6 +140,8 @@ Environment overrides (explicit CLI flags still win):
       must be an http(s) origin without a path
 
 Local state and audit:
+  ~/.kfuse/proxy.url    canonical daemon origin written by "kfuse install"
+  ~/.kfuse/daemon.pid   live daemon PID; healed from /health when stale
   ~/.kfuse/latest.log   sanitized live alerts
   ~/.kfuse/state.json   daily/session spend and finding counts
   ~/.kfuse/audit.jsonl  sanitized JSONL audit trail

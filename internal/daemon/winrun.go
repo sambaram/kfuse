@@ -7,9 +7,6 @@ import (
 )
 
 func (m *manager) installWindows(binaryPath string, port int, p daemonPaths) error {
-	if err := m.stopPIDFallback(p); err != nil {
-		return fmt.Errorf("stop existing daemon process: %w", err)
-	}
 	if err := ensureDir(p.stateDir, 0o700); err != nil {
 		return fmt.Errorf("create state directory: %w", err)
 	}
@@ -32,9 +29,6 @@ func (m *manager) installWindows(binaryPath string, port int, p daemonPaths) err
 
 func (m *manager) uninstallWindows(p daemonPaths) error {
 	var errs []error
-	if err := m.stopPIDFallback(p); err != nil {
-		errs = append(errs, err)
-	}
 	if err := m.removeWindowsStartup(); err != nil {
 		errs = append(errs, err)
 	}

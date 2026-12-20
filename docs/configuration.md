@@ -174,7 +174,11 @@ kfuse run [--budget USD] [--daily-budget USD] \
 
 `kfuse run` starts an ephemeral proxy on `127.0.0.1:0`, injects
 `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` into the child, forwards the child's
-stdio unchanged, and restores the terminal on exit.
+stdio unchanged, and restores the terminal on exit. The ephemeral port exists
+only in the child environment: it is never written to `~/.kfuse/proxy.url`,
+daemon config, or persistent user environment variables. When invoked by a PATH
+shim, `--upstream-url` supplies the canonical daemon origin read from
+`~/.kfuse/proxy.url` (shims never modify that file).
 
 ### `kfuse serve`
 
@@ -210,7 +214,15 @@ kfuse audit --format json|csv --since YYYY-MM-DD [--summary] [--out FILE]
 kfuse topup 2.00
 ```
 
-Status, watch, receipt, and share are read-only. They never mutate state.
+Status, watch, receipt, and share are read-only. They never mutate spend state.
+`kfuse status` and `kfuse doctor` read the canonical daemon port/origin from
+`~/.kfuse/proxy.url` (falling back to `8787`), self-heal a stale daemon PID
+from `/health`, and warn when the shell's `ANTHROPIC_BASE_URL` or
+`OPENAI_BASE_URL` does not match the canonical daemon URL (for example, when a
+terminal or editor opened before `kfuse install`). `kfuse serve` binds the
+canonical/requested port: an existing kfuse daemon there is stopped and
+replaced, while a non-kfuse listener fails the command with its PID and process
+name.
 
 ## Modes
 

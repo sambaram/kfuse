@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sambaram/kfuse/internal/proc"
 )
 
 const (
@@ -50,7 +52,7 @@ type manager struct {
 	probe           func(proxyURL string, timeout time.Duration) error
 	probePID        func(proxyURL string, timeout time.Duration) (int, error)
 	portAvailable   func(port int) bool
-	freePort        func() (int, error)
+	portOwner       func(port int) (int, string, error)
 	installTimeout  time.Duration
 	ensureTimeout   time.Duration
 	pollInterval    time.Duration
@@ -79,7 +81,7 @@ func defaultManager() *manager {
 		probe:           probeHealth,
 		probePID:        probeHealthPID,
 		portAvailable:   isPortAvailable,
-		freePort:        findFreePort,
+		portOwner:       proc.PortOwner,
 		installTimeout:  installHealthTimeout,
 		ensureTimeout:   ensureHealthTimeout,
 		pollInterval:    healthPollInterval,
@@ -104,10 +106,52 @@ func EnsureRunning(binaryPath string) (proxyURL string, err error) {
 	return defaultManager().ensureRunning(binaryPath)
 }
 
-// Status inspects the installed service and its /health endpoint without
-// changing local state.
+// Status inspects the installed service and its /health endpoint, healing a
+// missing or stale PID file (and a missing proxy.url) when a canonical daemon
+// answers /health.
 func Status() (running bool, proxyURL string, detail string) {
 	return defaultManager().status()
+}
+
+// CanonicalURL returns the daemon origin recorded in ~/.kfuse/proxy.url,
+// falling back to http://127.0.0.1:8787 when the file is missing or invalid.
+func CanonicalURL() string {
+	m := defaultManager()
+	p, err := m.paths()
+	if err != nil {
+		return proxyURLForPort(DefaultPort)
+	}
+	raw, err := readProxyURL(p)
+	if err != nil {
+		return proxyURLForPort(DefaultPort)
+	}
+	canonical, _, err := parseProxyURL(raw)
+	if err != nil {
+		return proxyURLForPort(DefaultPort)
+	}
+	return canonical
+}
+
+// CanonicalPort returns the daemon port recorded in ~/.kfuse/proxy.url,
+// falling back to DefaultPort.
+func CanonicalPort() int {
+	canonical := CanonicalURL()
+	parsed, err := url.Parse(canonical)
+	if err != nil {
+		return DefaultPort
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return DefaultPort
+	}
+	return port
+}
+
+// EnsurePortForServe verifies that port can be bound by `kfuse serve`. If an
+// existing kfuse daemon is listening on port, it is stopped and replaced. A
+// non-kfuse listener returns an error naming its PID and process.
+func EnsurePortForServe(port int) error {
+	return defaultManager().ensurePortForServe(port)
 }
 
 func (m *manager) paths() (daemonPaths, error) {
@@ -144,12 +188,25 @@ func (m *manager) install(binaryPath string, port int) (string, error) {
 	if strings.ContainsAny(binaryPath, "\r\n\x00") {
 		return "", fmt.Errorf("binary path contains unsupported control characters")
 	}
+	chosenPort, err := canonicalPort(port)
+	if err != nil {
+		return "", err
+	}
 	p, err := m.paths()
 	if err != nil {
 		return "", err
 	}
-	chosenPort, err := m.choosePort(port)
+	target, err := m.inspectPort(chosenPort)
 	if err != nil {
+		return "", err
+	}
+	if !target.available && !target.kfuse {
+		return "", foreignPortError(chosenPort, target)
+	}
+	if !target.available && target.kfuse && target.pid <= 0 {
+		return "", fmt.Errorf("port %d is held by a kfuse daemon with an unknown PID; stop it before installing", chosenPort)
+	}
+	if err := m.stopExistingDaemons(p, chosenPort, target); err != nil {
 		return "", err
 	}
 	if err := ensureDir(p.stateDir, 0o700); err != nil {
@@ -197,6 +254,9 @@ func (m *manager) uninstall() error {
 	default:
 		errs = append(errs, fmt.Errorf("unsupported operating system %q", m.goos))
 	}
+	if err := m.stopPIDFallback(p); err != nil {
+		errs = append(errs, err)
+	}
 	if err := removeIfExists(p.proxyURL); err != nil {
 		errs = append(errs, fmt.Errorf("remove proxy URL file: %w", err))
 	}
@@ -207,24 +267,35 @@ func (m *manager) uninstall() error {
 }
 
 func (m *manager) ensureRunning(binaryPath string) (string, error) {
+	if strings.TrimSpace(binaryPath) == "" {
+		return "", fmt.Errorf("binary path is required")
+	}
+	if strings.ContainsAny(binaryPath, "\r\n\x00") {
+		return "", fmt.Errorf("binary path contains unsupported control characters")
+	}
 	p, err := m.paths()
 	if err != nil {
 		return "", err
 	}
-	raw, readErr := readProxyURL(p)
-	if readErr != nil && !os.IsNotExist(readErr) {
-		return "", fmt.Errorf("read proxy URL: %w", readErr)
-	}
-	restartPort := 0
-	if readErr == nil {
-		if recordedURL, port, parseErr := parseProxyURL(raw); parseErr == nil {
-			if err := m.doProbe(recordedURL, m.ensureTimeoutOrDefault()); err == nil {
-				return recordedURL, nil
+	canonicalURL := proxyURLForPort(DefaultPort)
+	if livePID, probeErr := m.probeStatus(canonicalURL, m.ensureTimeoutOrDefault()); probeErr == nil {
+		livePID = m.reconcileLivePID(canonicalURL, livePID)
+		if raw, readErr := readProxyURL(p); readErr == nil {
+			if _, recordedPort, parseErr := parseProxyURL(raw); parseErr == nil && recordedPort != DefaultPort && !m.portIsAvailable(recordedPort) {
+				if info, ierr := m.inspectPort(recordedPort); ierr == nil && !info.available && info.kfuse && info.pid > 0 {
+					_ = m.terminate(info.pid)
+				}
 			}
-			restartPort = port
 		}
+		if err := writeProxyURL(p, canonicalURL); err != nil {
+			return "", err
+		}
+		if livePID > 0 {
+			_ = writeFileAtomic(p.pidFile, []byte(strconv.Itoa(livePID)), 0o600)
+		}
+		return canonicalURL, nil
 	}
-	restartedURL, err := m.install(binaryPath, restartPort)
+	restartedURL, err := m.install(binaryPath, DefaultPort)
 	if err != nil {
 		return "", fmt.Errorf("restart kfuse daemon: %w", err)
 	}
@@ -241,28 +312,41 @@ func (m *manager) status() (bool, string, string) {
 	}
 	serviceDetail := m.serviceStatus(p)
 	raw, readErr := readProxyURL(p)
-	var proxyURL string
-	var healthDetail string
-	healthy := false
-	livePID := 0
+	proxyURL := proxyURLForPort(DefaultPort)
+	metadataDetail := ""
+	metadataHeal := false
 	switch {
 	case readErr != nil && os.IsNotExist(readErr):
-		healthDetail = "health=missing-proxy-url"
+		metadataDetail = "health=missing-proxy-url"
+		metadataHeal = true
 	case readErr != nil:
-		healthDetail = fmt.Sprintf("health=proxy-url-unreadable: %v", readErr)
+		metadataDetail = fmt.Sprintf("health=proxy-url-unreadable: %v", readErr)
+		metadataHeal = true
 	default:
 		canonicalURL, _, parseErr := parseProxyURL(raw)
 		if parseErr != nil {
-			healthDetail = "health=invalid-proxy-url"
+			metadataDetail = "health=invalid-proxy-url"
+			metadataHeal = true
 		} else {
 			proxyURL = canonicalURL
-			if pid, err := m.probeStatus(canonicalURL, m.ensureTimeoutOrDefault()); err != nil {
-				healthDetail = fmt.Sprintf("health=unreachable: %v", err)
-			} else {
-				healthy = true
-				livePID = pid
-				healthDetail = "health=ok"
-			}
+		}
+	}
+	var healthDetail string
+	healthy := false
+	livePID := 0
+	pid, probeErr := m.probeStatus(proxyURL, m.ensureTimeoutOrDefault())
+	if probeErr != nil {
+		if metadataDetail != "" {
+			healthDetail = metadataDetail
+		} else {
+			healthDetail = fmt.Sprintf("health=unreachable: %v", probeErr)
+		}
+	} else {
+		healthy = true
+		livePID = m.reconcileLivePID(proxyURL, pid)
+		healthDetail = "health=ok"
+		if metadataHeal {
+			_ = writeProxyURL(p, proxyURL)
 		}
 	}
 	parts := make([]string, 0, 3)
@@ -291,6 +375,24 @@ func (m *manager) probeStatus(proxyURL string, timeout time.Duration) (int, erro
 // reconcilePID returns the sanitized pid= status fragment. A healthy daemon
 // heals a missing, stale, or mismatched daemon.pid with the live PID reported
 // by /health. Unhealthy daemons treat any recorded PID as stale.
+func (m *manager) reconcileLivePID(proxyURL string, probedPID int) int {
+	if probedPID > 0 {
+		return probedPID
+	}
+	parsed, err := url.Parse(proxyURL)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return 0
+	}
+	if owner, name, ownerErr := m.lookupPortOwner(port); ownerErr == nil && owner > 0 && proc.IsKfuseProcessName(name) {
+		return owner
+	}
+	return 0
+}
+
 func (m *manager) reconcilePID(p daemonPaths, healthy bool, livePID int) string {
 	pid, ok := readPIDFile(p.pidFile)
 	if !healthy {
@@ -327,32 +429,191 @@ func (m *manager) serviceStatus(p daemonPaths) string {
 	}
 }
 
-func (m *manager) choosePort(port int) (int, error) {
+func canonicalPort(port int) (int, error) {
 	if port < 0 || port > 65535 {
 		return 0, fmt.Errorf("port must be between 0 and 65535")
 	}
 	if port == 0 {
-		port = DefaultPort
+		return DefaultPort, nil
 	}
-	available := m.portAvailable
-	if available == nil {
-		available = isPortAvailable
-	}
-	if available(port) {
-		return port, nil
-	}
-	freePort := m.freePort
-	if freePort == nil {
-		freePort = findFreePort
-	}
-	selected, err := freePort()
+	return port, nil
+}
+
+type portInfo struct {
+	port      int
+	available bool
+	kfuse     bool
+	pid       int
+	process   string
+}
+
+func (m *manager) choosePort(port int) (int, error) {
+	chosen, err := canonicalPort(port)
 	if err != nil {
-		return 0, fmt.Errorf("port %d is busy and no free loopback port is available: %w", port, err)
+		return 0, err
 	}
-	if selected < 1 || selected > 65535 {
-		return 0, fmt.Errorf("selected invalid loopback port %d", selected)
+	info, err := m.inspectPort(chosen)
+	if err != nil {
+		return 0, err
 	}
-	return selected, nil
+	if !info.available && !info.kfuse {
+		return 0, foreignPortError(chosen, info)
+	}
+	return chosen, nil
+}
+
+func (m *manager) portIsAvailable(port int) bool {
+	if m.portAvailable != nil {
+		return m.portAvailable(port)
+	}
+	return isPortAvailable(port)
+}
+
+func (m *manager) lookupPortOwner(port int) (int, string, error) {
+	owner := m.portOwner
+	if owner == nil {
+		owner = proc.PortOwner
+	}
+	return owner(port)
+}
+
+func (m *manager) inspectPort(port int) (portInfo, error) {
+	info := portInfo{port: port}
+	if m.portIsAvailable(port) {
+		info.available = true
+		return info, nil
+	}
+	if pid, err := m.probeStatus(proxyURLForPort(port), m.ensureTimeoutOrDefault()); err == nil {
+		info.kfuse = true
+		info.pid = pid
+		if info.pid <= 0 {
+			if owner, name, ownerErr := m.lookupPortOwner(port); ownerErr == nil && owner > 0 {
+				info.pid = owner
+				info.process = name
+				if !proc.IsKfuseProcessName(name) {
+					// A foreign service answered /health; only treat this as
+					// kfuse when the listening process is actually kfuse.
+					info.kfuse = false
+				}
+			}
+		}
+		return info, nil
+	}
+	if owner, name, ownerErr := m.lookupPortOwner(port); ownerErr == nil && owner > 0 {
+		info.pid = owner
+		info.process = name
+		if proc.IsKfuseProcessName(name) {
+			info.kfuse = true
+		}
+		return info, nil
+	}
+	return info, fmt.Errorf("port %d is in use and the owning process could not be identified", port)
+}
+
+func foreignPortError(port int, info portInfo) error {
+	name := strings.TrimSpace(info.process)
+	if name != "" {
+		name = filepath.Base(name)
+	}
+	switch {
+	case info.pid > 0 && name != "":
+		return fmt.Errorf("port %d is in use by a non-kfuse process %q (pid %d); stop it or pass --port", port, name, info.pid)
+	case info.pid > 0:
+		return fmt.Errorf("port %d is in use by a non-kfuse process (pid %d); stop it or pass --port", port, info.pid)
+	case name != "":
+		return fmt.Errorf("port %d is in use by a non-kfuse process %q; stop it or pass --port", port, name)
+	default:
+		return fmt.Errorf("port %d is in use by a non-kfuse process; stop it or pass --port", port)
+	}
+}
+
+func (m *manager) stopExistingDaemons(p daemonPaths, targetPort int, target portInfo) error {
+	var errs []error
+	seen := make(map[int]bool)
+	stop := func(pid int, label string) {
+		if pid <= 0 || seen[pid] {
+			return
+		}
+		seen[pid] = true
+		if err := m.terminate(pid); err != nil {
+			errs = append(errs, fmt.Errorf("stop %s daemon pid %d: %w", label, pid, err))
+		}
+	}
+	if pid, ok := readPIDFile(p.pidFile); ok && m.isAlive(pid) {
+		stop(pid, "recorded")
+	}
+	if !target.available && target.kfuse {
+		stop(target.pid, "port")
+	}
+	recordedPort := 0
+	if raw, err := readProxyURL(p); err == nil {
+		if _, port, parseErr := parseProxyURL(raw); parseErr == nil {
+			recordedPort = port
+			if port != targetPort && !m.portIsAvailable(port) {
+				if info, inspectErr := m.inspectPort(port); inspectErr == nil && !info.available && info.kfuse {
+					stop(info.pid, "recorded")
+				}
+			}
+		}
+	}
+	if targetPort != DefaultPort && recordedPort != DefaultPort && !m.portIsAvailable(DefaultPort) {
+		if info, inspectErr := m.inspectPort(DefaultPort); inspectErr == nil && !info.available && info.kfuse {
+			stop(info.pid, "canonical")
+		}
+	}
+	if err := removeIfExists(p.pidFile); err != nil {
+		errs = append(errs, fmt.Errorf("remove daemon PID file: %w", err))
+	}
+	if !target.available && !m.portIsAvailable(targetPort) {
+		if err := m.waitForPortRelease(targetPort, m.installTimeoutOrDefault()); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *manager) waitForPortRelease(port int, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = installHealthTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if m.portIsAvailable(port) {
+			return nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("port %d is still busy after stopping the existing kfuse daemon", port)
+		}
+		interval := m.pollIntervalOrDefault()
+		if interval > remaining {
+			interval = remaining
+		}
+		time.Sleep(interval)
+	}
+}
+
+func (m *manager) ensurePortForServe(port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("port must be between 1 and 65535")
+	}
+	info, err := m.inspectPort(port)
+	if err != nil {
+		return err
+	}
+	if info.available {
+		return nil
+	}
+	if !info.kfuse {
+		return foreignPortError(port, info)
+	}
+	if info.pid <= 0 {
+		return fmt.Errorf("port %d is held by a kfuse daemon whose PID could not be determined; stop it manually", port)
+	}
+	if err := m.terminate(info.pid); err != nil {
+		return fmt.Errorf("stop existing kfuse daemon on port %d: %w", port, err)
+	}
+	return m.waitForPortRelease(port, m.installTimeoutOrDefault())
 }
 
 func (m *manager) installTimeoutOrDefault() time.Duration {
@@ -488,12 +749,24 @@ func (m *manager) stopPIDFallback(p daemonPaths) error {
 			errs = append(errs, fmt.Errorf("terminate daemon pid %d: %w", pid, err))
 		}
 	}
-	if pid, ok := readPIDFile(p.pidFile); ok {
+	if pid, ok := readPIDFile(p.pidFile); ok && m.isAlive(pid) {
 		stop(pid)
 	}
-	for _, candidate := range daemonHealthURLs(p) {
-		if livePID, err := m.probeStatus(candidate, m.ensureTimeoutOrDefault()); err == nil {
+	timeout := m.ensureTimeoutOrDefault()
+	if timeout < 500*time.Millisecond {
+		timeout = 500 * time.Millisecond
+	}
+	for _, port := range daemonCandidatePorts(p) {
+		livePID, probeErr := m.probeStatus(proxyURLForPort(port), timeout)
+		if probeErr == nil && livePID > 0 {
 			stop(livePID)
+			continue
+		}
+		if m.portIsAvailable(port) {
+			continue
+		}
+		if owner, name, ownerErr := m.lookupPortOwner(port); ownerErr == nil && owner > 0 && proc.IsKfuseProcessName(name) {
+			stop(owner)
 		}
 	}
 	if err := removeIfExists(p.pidFile); err != nil {
@@ -502,20 +775,23 @@ func (m *manager) stopPIDFallback(p daemonPaths) error {
 	return errors.Join(errs...)
 }
 
-func daemonHealthURLs(p daemonPaths) []string {
-	urls := make([]string, 0, 2)
+func daemonCandidatePorts(p daemonPaths) []int {
+	ports := make([]int, 0, 2)
+	seen := make(map[int]bool)
+	add := func(port int) {
+		if port < 1 || port > 65535 || seen[port] {
+			return
+		}
+		seen[port] = true
+		ports = append(ports, port)
+	}
 	if raw, err := readProxyURL(p); err == nil {
-		if canonical, _, err := parseProxyURL(raw); err == nil {
-			urls = append(urls, canonical)
+		if _, port, parseErr := parseProxyURL(raw); parseErr == nil {
+			add(port)
 		}
 	}
-	defaultURL := proxyURLForPort(DefaultPort)
-	for _, existing := range urls {
-		if existing == defaultURL {
-			return urls
-		}
-	}
-	return append(urls, defaultURL)
+	add(DefaultPort)
+	return ports
 }
 
 func (m *manager) terminate(pid int) error {

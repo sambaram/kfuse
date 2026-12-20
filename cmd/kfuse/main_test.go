@@ -30,7 +30,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"login", "--help"}, "kfuse login"},
 		{[]string{"logout", "--help"}, "kfuse logout"},
 		{[]string{"update-pricing", "--help"}, "kfuse update-pricing"},
-		{[]string{"version"}, "kfuse 0.4.1"},
+		{[]string{"version"}, "kfuse 0.4.2"},
 	}
 	for _, test := range tests {
 		var stdout, stderr bytes.Buffer

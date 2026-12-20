@@ -16,6 +16,7 @@ import (
 
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cloud"
+	"github.com/sambaram/kfuse/internal/daemon"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/proc"
 	"github.com/sambaram/kfuse/internal/proxy"
@@ -152,10 +153,15 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 	opts.AnthropicUpstream = inherited.AnthropicUpstream
 	opts.OpenAIUpstream = inherited.OpenAIUpstream
 
+	if opts.Port > 0 {
+		if err := daemon.EnsurePortForServe(opts.Port); err != nil {
+			return ServeSummary{}, err
+		}
+	}
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return ServeSummary{}, fmt.Errorf("listen on %s (is another kfuse running?): %w", listenAddr, err)
+		return ServeSummary{}, fmt.Errorf("listen on %s: %w", listenAddr, err)
 	}
 
 	sess, err := newSession(sessionConfig{

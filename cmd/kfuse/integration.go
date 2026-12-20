@@ -34,8 +34,13 @@ Installs and starts the persistent user-level kfuse daemon, installs PATH
 shims for agent binaries (claude and codex), and auto-wires shell profiles,
 user environment variables, and the Claude Code PreToolUse guard hook.
 
+The canonical daemon URL is http://127.0.0.1:8787 (or the explicit --port) and
+is written to ~/.kfuse/proxy.url together with ~/.kfuse/daemon.pid. If the
+port is held by an existing kfuse daemon, install stops and replaces it; if a
+non-kfuse process holds the port, install fails naming its PID and process.
+
 Flags:
-  --port PORT   preferred loopback port (default 0 chooses 8787 or a free port)
+  --port PORT   loopback port (default 0 uses the canonical port 8787)
   -h, --help    show this help
 `
 

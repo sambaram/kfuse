@@ -88,10 +88,22 @@ func TestInstallDarwinLaunchAgent(t *testing.T) {
 	assertMissing(t, p.pidFile)
 }
 
-func TestInstallUsesFreePortWhenRequestedBusy(t *testing.T) {
+func TestInstallReplacesKfuseDaemonOnBusyCanonicalPort(t *testing.T) {
 	m, _, _ := newTestDaemon(t, "darwin")
-	m.portAvailable = func(port int) bool { return port != 8787 }
-	m.freePort = func() (int, error) { return 45678, nil }
+	busy := true
+	m.portAvailable = func(port int) bool { return port != 8787 || !busy }
+	m.probePID = func(proxyURL string, timeout time.Duration) (int, error) {
+		if proxyURL == "http://127.0.0.1:8787" {
+			return 6001, nil
+		}
+		return 0, errors.New("not kfuse")
+	}
+	var terminated []int
+	m.terminatePID = func(pid int) error {
+		terminated = append(terminated, pid)
+		busy = false
+		return nil
+	}
 	var probedURL string
 	m.probe = func(proxyURL string, timeout time.Duration) error {
 		probedURL = proxyURL
@@ -101,16 +113,49 @@ func TestInstallUsesFreePortWhenRequestedBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install: %v", err)
 	}
-	wantURL := "http://127.0.0.1:45678"
+	wantURL := "http://127.0.0.1:8787"
 	if got != wantURL || probedURL != wantURL {
 		t.Fatalf("install/probe = %q/%q, want %q", got, probedURL, wantURL)
 	}
+	if !reflect.DeepEqual(terminated, []int{6001}) {
+		t.Fatalf("terminated = %v, want [6001]", terminated)
+	}
 	p := testPaths(t, m)
 	plist := readFileString(t, p.launchAgent)
-	if !strings.Contains(plist, "<string>45678</string>") {
-		t.Fatalf("plist did not use fallback port:\n%s", plist)
+	if !strings.Contains(plist, "<string>8787</string>") {
+		t.Fatalf("plist did not use canonical port:\n%s", plist)
 	}
 	assertProxyURLFile(t, p, wantURL)
+}
+
+func TestInstallFailsWhenCanonicalPortHeldByForeignProcess(t *testing.T) {
+	m, _, cmds := newTestDaemon(t, "darwin")
+	m.portAvailable = func(port int) bool { return false }
+	m.probePID = func(string, time.Duration) (int, error) { return 0, errors.New("not kfuse") }
+	m.portOwner = func(port int) (int, string, error) { return 5412, "nginx.exe", nil }
+	started := false
+	m.startBackground = func(string, []string, string) (int, error) {
+		started = true
+		return 999, nil
+	}
+	got, err := m.install("/opt/kfuse", 8787)
+	if err == nil {
+		t.Fatalf("install succeeded with URL %q; want foreign-process error", got)
+	}
+	for _, want := range []string{"5412", "nginx.exe"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("install error = %v, want %q", err, want)
+		}
+	}
+	if started {
+		t.Fatal("install started a daemon while a foreign process held the canonical port")
+	}
+	p := testPaths(t, m)
+	assertMissing(t, p.proxyURL)
+	assertMissing(t, p.launchAgent)
+	if len(cmds.snapshot()) != 0 {
+		t.Fatalf("install ran commands for foreign port conflict: %#v", cmds.snapshot())
+	}
 }
 
 func TestInstallHealthCheckFailureDoesNotWriteProxyURL(t *testing.T) {
@@ -671,31 +716,53 @@ func TestEnsureRunningRestartsOnceWhenUnhealthy(t *testing.T) {
 	assertProxyURLFile(t, p, wantURL)
 }
 
-func TestEnsureRunningUsesNewPortWhenOldPortBusy(t *testing.T) {
-	m, _, _ := newTestDaemon(t, "darwin")
+func TestEnsureRunningReusesHealthyCanonicalAndHealsMetadata(t *testing.T) {
+	m, _, cmds := newTestDaemon(t, "darwin")
 	p := testPaths(t, m)
-	if err := writeProxyURL(p, "http://127.0.0.1:8787"); err != nil {
+	if err := writeProxyURL(p, "http://127.0.0.1:54773"); err != nil {
 		t.Fatalf("writeProxyURL: %v", err)
 	}
-	m.portAvailable = func(port int) bool { return port != 8787 }
-	m.freePort = func() (int, error) { return 45678, nil }
-	probes := 0
-	m.probe = func(proxyURL string, timeout time.Duration) error {
-		probes++
-		if probes == 1 {
-			return errors.New("old port down")
+	writeTestFile(t, p.pidFile, "111", 0o600)
+	m.probePID = func(proxyURL string, timeout time.Duration) (int, error) {
+		if proxyURL != "http://127.0.0.1:8787" {
+			return 0, errors.New("unexpected probe")
 		}
-		return nil
+		return 5412, nil
 	}
 	got, err := m.ensureRunning("/opt/kfuse")
 	if err != nil {
 		t.Fatalf("ensureRunning: %v", err)
 	}
-	wantURL := "http://127.0.0.1:45678"
+	wantURL := "http://127.0.0.1:8787"
 	if got != wantURL {
 		t.Fatalf("ensureRunning = %q, want %q", got, wantURL)
 	}
 	assertProxyURLFile(t, p, wantURL)
+	if pid := readFileString(t, p.pidFile); pid != "5412" {
+		t.Fatalf("healed daemon.pid = %q, want 5412", pid)
+	}
+	if len(cmds.snapshot()) != 0 {
+		t.Fatalf("healthy ensureRunning ran commands: %#v", cmds.snapshot())
+	}
+}
+
+func TestEnsureRunningFailsOnForeignCanonicalPort(t *testing.T) {
+	m, _, cmds := newTestDaemon(t, "darwin")
+	m.portAvailable = func(int) bool { return false }
+	m.probe = func(string, time.Duration) error { return errors.New("connection refused") }
+	m.portOwner = func(int) (int, string, error) { return 5412, "nginx.exe", nil }
+	got, err := m.ensureRunning("/opt/kfuse")
+	if err == nil {
+		t.Fatalf("ensureRunning = %q, want foreign-process error", got)
+	}
+	for _, want := range []string{"5412", "nginx.exe"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("ensureRunning error = %v, want %q", err, want)
+		}
+	}
+	if len(cmds.snapshot()) != 0 {
+		t.Fatalf("ensureRunning ran launchctl with foreign port conflict: %#v", cmds.snapshot())
+	}
 }
 
 func TestEnsureRunningFailsClosedAfterFailedRestart(t *testing.T) {
@@ -735,7 +802,14 @@ func TestEnsureRunningFailsClosedAfterFailedRestart(t *testing.T) {
 
 func TestEnsureRunningStartsWhenProxyURLMissing(t *testing.T) {
 	m, _, cmds := newTestDaemon(t, "darwin")
-	m.probe = func(string, time.Duration) error { return nil }
+	probes := 0
+	m.probe = func(string, time.Duration) error {
+		probes++
+		if probes == 1 {
+			return errors.New("daemon not running")
+		}
+		return nil
+	}
 	got, err := m.ensureRunning("/opt/kfuse")
 	if err != nil {
 		t.Fatalf("ensureRunning: %v", err)
@@ -840,14 +914,34 @@ func TestStatusUnhealthyAndMissing(t *testing.T) {
 
 	t.Run("missing proxy URL", func(t *testing.T) {
 		m, _, _ := newTestDaemon(t, "darwin")
+		m.probe = func(string, time.Duration) error { return errors.New("connection refused") }
 		running, proxyURL, detail := m.status()
-		if running || proxyURL != "" {
-			t.Fatalf("status = (%t, %q), want (false, \"\")", running, proxyURL)
+		if running || proxyURL != "http://127.0.0.1:8787" {
+			t.Fatalf("status = (%t, %q), want (false, canonical URL)", running, proxyURL)
 		}
 		for _, want := range []string{"service=not-installed", "health=missing-proxy-url"} {
 			if !strings.Contains(detail, want) {
 				t.Fatalf("detail %q missing %q", detail, want)
 			}
+		}
+	})
+
+	t.Run("missing proxy URL heals when canonical daemon is healthy", func(t *testing.T) {
+		m, _, _ := newTestDaemon(t, "darwin")
+		m.probePID = func(string, time.Duration) (int, error) { return 5412, nil }
+		running, proxyURL, detail := m.status()
+		if !running || proxyURL != "http://127.0.0.1:8787" {
+			t.Fatalf("status = (%t, %q), want (true, canonical URL)", running, proxyURL)
+		}
+		for _, want := range []string{"pid=5412", "health=ok"} {
+			if !strings.Contains(detail, want) {
+				t.Fatalf("detail %q missing %q", detail, want)
+			}
+		}
+		p := testPaths(t, m)
+		assertProxyURLFile(t, p, "http://127.0.0.1:8787")
+		if pid := readFileString(t, p.pidFile); pid != "5412" {
+			t.Fatalf("healed daemon.pid = %q, want 5412", pid)
 		}
 	})
 
@@ -857,9 +951,10 @@ func TestStatusUnhealthyAndMissing(t *testing.T) {
 		if err := writeProxyURL(p, "ftp://example.com:21"); err != nil {
 			t.Fatalf("writeProxyURL: %v", err)
 		}
+		m.probe = func(string, time.Duration) error { return errors.New("connection refused") }
 		running, proxyURL, detail := m.status()
-		if running || proxyURL != "" {
-			t.Fatalf("status = (%t, %q), want (false, \"\")", running, proxyURL)
+		if running || proxyURL != "http://127.0.0.1:8787" {
+			t.Fatalf("status = (%t, %q), want (false, canonical URL)", running, proxyURL)
 		}
 		if !strings.Contains(detail, "health=invalid-proxy-url") {
 			t.Fatalf("detail %q missing invalid proxy URL marker", detail)

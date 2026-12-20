@@ -378,6 +378,13 @@ func TestShimExecutesRealBinaryOnUnix(t *testing.T) {
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("captured args = %q, want %q", got, want)
 	}
+	proxyFile, err := os.ReadFile(filepath.Join(home, ".kfuse", "proxy.url"))
+	if err != nil {
+		t.Fatalf("read proxy.url: %v", err)
+	}
+	if string(proxyFile) != proxyURL+"\n" {
+		t.Fatalf("shim clobbered proxy.url: %q", string(proxyFile))
+	}
 }
 
 func TestShimFailsWithoutProxyURLOnUnix(t *testing.T) {
@@ -476,5 +483,12 @@ func TestShimExecutesRealBinaryOnWindows(t *testing.T) {
 	want := []string{"run", "--upstream-url", proxyURL, "--", realBin, "arg1", "arg two"}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("captured args = %q, want %q", got, want)
+	}
+	proxyFile, err := os.ReadFile(filepath.Join(home, ".kfuse", "proxy.url"))
+	if err != nil {
+		t.Fatalf("read proxy.url: %v", err)
+	}
+	if string(proxyFile) != proxyURL+"\r\n" {
+		t.Fatalf("shim clobbered proxy.url: %q", string(proxyFile))
 	}
 }

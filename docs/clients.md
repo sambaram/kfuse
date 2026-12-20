@@ -15,7 +15,7 @@ kfuse serve --port 8787
 | Configured alias | `/<alias>/...` |
 | Custom upstream | `/custom/<name>/...` |
 
-`kfuse doctor` checks that the global and project configs parse, whether port 8787 can be bound, and prints the current `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` values with copy-paste setup for Claude Code, Cursor, and Cline. `kfuse audit --since YYYY-MM-DD --summary` exports the sanitized JSONL trail. `kfuse watch` tails live alerts.
+`kfuse doctor` checks that the global and project configs parse, whether the canonical daemon port (read from `~/.kfuse/proxy.url`, default `8787`) can be bound, and prints the current `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` values with copy-paste setup for Claude Code, Cursor, and Cline using that actual canonical port. If a shell base URL does not match the canonical daemon URL, `kfuse doctor` and `kfuse status` warn that the terminal/editor may have opened before install (open a new terminal/window or reload the editor) or that a GUI plugin needs its base URL override updated. `kfuse audit --since YYYY-MM-DD --summary` exports the sanitized JSONL trail. `kfuse watch` tails live alerts.
 
 `Authorization` headers, query strings, and the response stream are forwarded unchanged. Every request is still scanned, loop-checked, and priced. Dynamic targets are limited to public hosts plus loopback. Private, link-local, multicast, reserved, and metadata addresses are rejected before dialing and re-checked at dial time.
 

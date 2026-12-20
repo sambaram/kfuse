@@ -2,14 +2,80 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
+	"github.com/sambaram/kfuse/internal/daemon"
 	"github.com/sambaram/kfuse/internal/shim"
 )
+
+type baseURLMismatch struct {
+	Name     string
+	Actual   string
+	Expected string
+}
+
+func canonicalDaemonOrigin() string {
+	return strings.TrimRight(strings.TrimSpace(daemon.CanonicalURL()), "/")
+}
+
+func daemonPortFromOrigin(origin string) int {
+	parsed, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil {
+		return daemon.DefaultPort
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return daemon.DefaultPort
+	}
+	return port
+}
+
+func envBaseURLMismatches(getenv func(string) string, canonicalURL string) []baseURLMismatch {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	base := strings.TrimRight(strings.TrimSpace(canonicalURL), "/")
+	if base == "" {
+		return nil
+	}
+	expectedAnthropic := base + "/anthropic"
+	expectedOpenAI := base + "/openai/v1"
+	var mismatches []baseURLMismatch
+	if actual := strings.TrimSpace(getenv("ANTHROPIC_BASE_URL")); actual != "" && !sameURLValue(actual, expectedAnthropic) {
+		mismatches = append(mismatches, baseURLMismatch{
+			Name:     "ANTHROPIC_BASE_URL",
+			Actual:   actual,
+			Expected: expectedAnthropic,
+		})
+	}
+	if actual := strings.TrimSpace(getenv("OPENAI_BASE_URL")); actual != "" &&
+		!sameURLValue(actual, expectedOpenAI) && !sameURLValue(actual, base+"/openai") {
+		mismatches = append(mismatches, baseURLMismatch{
+			Name:     "OPENAI_BASE_URL",
+			Actual:   actual,
+			Expected: expectedOpenAI,
+		})
+	}
+	return mismatches
+}
+
+func envMismatchGuidance() string {
+	return `the terminal or editor may have opened before "kfuse install" (or before the daemon port changed); open a new terminal/window or reload the editor. GUI plugins (Cline, Cursor) may need their base URL override set to the expected URL.`
+}
+
+func formatEnvMismatchWarning(m envMismatch) string {
+	return fmt.Sprintf("%s=%s does not match canonical daemon URL (actual=%s, expected=%s); %s",
+		m.Name, m.Actual, m.Actual, m.Expected, envMismatchGuidance())
+}
+
+// envMismatch is an alias for baseURLMismatch used by status rendering.
+type envMismatch = baseURLMismatch
 
 func formatDaemonSummary(running bool, proxyURL, detail string) string {
 	switch {
@@ -156,7 +222,7 @@ func autoWireEnvStatus(getenv func(string) string, proxyURL string) (string, boo
 	base := strings.TrimRight(strings.TrimSpace(proxyURL), "/")
 	if base != "" {
 		anthropicMatch := sameURLValue(anthropic, base+"/anthropic")
-		openaiMatch := sameURLValue(openai, base+"/openai/v1")
+		openaiMatch := sameURLValue(openai, base+"/openai/v1") || sameURLValue(openai, base+"/openai")
 		switch {
 		case anthropicMatch && openaiMatch:
 			return fmt.Sprintf("active (ANTHROPIC_BASE_URL=%s, OPENAI_BASE_URL=%s)", anthropic, openai), true
@@ -188,9 +254,39 @@ func autoWireEnvStatus(getenv func(string) string, proxyURL string) (string, boo
 }
 
 func sameURLValue(a, b string) bool {
-	a = strings.TrimRight(strings.TrimSpace(a), "/")
-	b = strings.TrimRight(strings.TrimSpace(b), "/")
-	return a != "" && a == b
+	na := normalizeEnvURL(a)
+	nb := normalizeEnvURL(b)
+	return na != "" && na == nb
+}
+
+func normalizeEnvURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	port := parsed.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	hostPort := host
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	}
+	return scheme + "://" + hostPort + strings.TrimRight(parsed.Path, "/")
 }
 
 func isKfuseEnvURL(kind, raw string) bool {

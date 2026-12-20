@@ -504,7 +504,7 @@ func TestServePortConflictReturnsCleanErrorWithoutBanner(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected a port-conflict error")
 	}
-	if !strings.Contains(err.Error(), "is another kfuse running?") {
+	if !strings.Contains(err.Error(), "non-kfuse process") || !strings.Contains(err.Error(), "pid") {
 		t.Fatalf("port-conflict error is not actionable: %v", err)
 	}
 	if summary != (ServeSummary{}) {

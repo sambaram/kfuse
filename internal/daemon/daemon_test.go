@@ -71,7 +71,7 @@ func newTestDaemon(t *testing.T, goos string) (*manager, string, *fakeCommander)
 		processAlive:    func(int) bool { return true },
 		probe:           func(string, time.Duration) error { return nil },
 		portAvailable:   func(int) bool { return true },
-		freePort:        func() (int, error) { return 45678, nil },
+		portOwner:       func(int) (int, string, error) { return 0, "", errors.New("no listener") },
 		installTimeout:  200 * time.Millisecond,
 		ensureTimeout:   20 * time.Millisecond,
 		pollInterval:    time.Millisecond,
@@ -179,7 +179,7 @@ func TestDefaultManagerConfiguration(t *testing.T) {
 		t.Fatalf("command timeout = %s, want %s", m.commandTimeout, commandTimeout)
 	}
 	if m.homeDir == nil || m.run == nil || m.startBackground == nil || m.terminatePID == nil ||
-		m.processAlive == nil || m.probe == nil || m.portAvailable == nil || m.freePort == nil {
+		m.processAlive == nil || m.probe == nil || m.portAvailable == nil || m.portOwner == nil {
 		t.Fatal("default manager has a nil dependency")
 	}
 }
@@ -451,10 +451,8 @@ func TestProbeHealth(t *testing.T) {
 func TestChoosePort(t *testing.T) {
 	t.Run("defaults to 8787 when free", func(t *testing.T) {
 		m, _, _ := newTestDaemon(t, "linux")
-		freeCalls := 0
 		var checked int
 		m.portAvailable = func(port int) bool { checked = port; return port == DefaultPort }
-		m.freePort = func() (int, error) { freeCalls++; return 45678, nil }
 		got, err := m.choosePort(0)
 		if err != nil {
 			t.Fatalf("choosePort: %v", err)
@@ -462,48 +460,61 @@ func TestChoosePort(t *testing.T) {
 		if got != DefaultPort || checked != DefaultPort {
 			t.Fatalf("choosePort = %d (checked %d), want %d", got, checked, DefaultPort)
 		}
-		if freeCalls != 0 {
-			t.Fatalf("freePort called %d times, want 0", freeCalls)
-		}
 	})
 
-	t.Run("default busy selects free port", func(t *testing.T) {
+	t.Run("default busy with kfuse daemon keeps canonical port", func(t *testing.T) {
 		m, _, _ := newTestDaemon(t, "darwin")
 		m.portAvailable = func(int) bool { return false }
-		m.freePort = func() (int, error) { return 45678, nil }
+		m.probePID = func(proxyURL string, timeout time.Duration) (int, error) {
+			if proxyURL != "http://127.0.0.1:8787" {
+				t.Fatalf("probed %q, want canonical daemon URL", proxyURL)
+			}
+			return 5412, nil
+		}
 		got, err := m.choosePort(0)
 		if err != nil {
 			t.Fatalf("choosePort: %v", err)
 		}
-		if got != 45678 {
-			t.Fatalf("choosePort = %d, want 45678", got)
+		if got != DefaultPort {
+			t.Fatalf("choosePort = %d, want %d", got, DefaultPort)
+		}
+	})
+
+	t.Run("default busy with foreign process fails naming pid and process", func(t *testing.T) {
+		m, _, _ := newTestDaemon(t, "darwin")
+		m.portAvailable = func(int) bool { return false }
+		m.probePID = func(string, time.Duration) (int, error) { return 0, errors.New("not kfuse") }
+		m.portOwner = func(port int) (int, string, error) {
+			return 5412, "nginx.exe", nil
+		}
+		if got, err := m.choosePort(0); err == nil {
+			t.Fatalf("choosePort = %d, want foreign-process error", got)
+		} else if !strings.Contains(err.Error(), "5412") || !strings.Contains(err.Error(), "nginx") {
+			t.Fatalf("choosePort error = %v, want PID and process name", err)
 		}
 	})
 
 	t.Run("explicit free port kept", func(t *testing.T) {
 		m, _, _ := newTestDaemon(t, "linux")
-		freeCalls := 0
 		m.portAvailable = func(port int) bool { return port == 9001 }
-		m.freePort = func() (int, error) { freeCalls++; return 45678, nil }
 		got, err := m.choosePort(9001)
 		if err != nil {
 			t.Fatalf("choosePort: %v", err)
 		}
-		if got != 9001 || freeCalls != 0 {
-			t.Fatalf("choosePort = %d, free calls = %d, want 9001/0", got, freeCalls)
+		if got != 9001 {
+			t.Fatalf("choosePort = %d, want 9001", got)
 		}
 	})
 
-	t.Run("explicit busy port selects free port", func(t *testing.T) {
+	t.Run("explicit busy port held by foreign process is rejected", func(t *testing.T) {
 		m, _, _ := newTestDaemon(t, "linux")
 		m.portAvailable = func(int) bool { return false }
-		m.freePort = func() (int, error) { return 45678, nil }
-		got, err := m.choosePort(9001)
-		if err != nil {
-			t.Fatalf("choosePort: %v", err)
-		}
-		if got != 45678 {
-			t.Fatalf("choosePort = %d, want 45678", got)
+		m.probePID = func(string, time.Duration) (int, error) { return 0, errors.New("not kfuse") }
+		m.portOwner = func(int) (int, string, error) { return 777, "postgres", nil }
+		if got, err := m.choosePort(9001); err == nil {
+			t.Fatalf("choosePort = %d, want error", got)
+		} else if !strings.Contains(err.Error(), "777") || !strings.Contains(err.Error(), "postgres") {
+			t.Fatalf("choosePort error = %v, want PID and process name", err)
 		}
 	})
 
@@ -521,22 +532,13 @@ func TestChoosePort(t *testing.T) {
 		}
 	})
 
-	t.Run("free port lookup errors", func(t *testing.T) {
-		m, _, _ := newTestDaemon(t, "linux")
-		sentinel := errors.New("no ephemeral ports")
-		m.portAvailable = func(int) bool { return false }
-		m.freePort = func() (int, error) { return 0, sentinel }
-		if _, err := m.choosePort(8787); !errors.Is(err, sentinel) {
-			t.Fatalf("choosePort error = %v, want wrapped sentinel", err)
-		}
-	})
-
-	t.Run("invalid free port rejected", func(t *testing.T) {
+	t.Run("unidentified busy listener is rejected", func(t *testing.T) {
 		m, _, _ := newTestDaemon(t, "linux")
 		m.portAvailable = func(int) bool { return false }
-		m.freePort = func() (int, error) { return 0, nil }
+		m.probePID = func(string, time.Duration) (int, error) { return 0, errors.New("not kfuse") }
+		m.portOwner = func(int) (int, string, error) { return 0, "", errors.New("no netstat") }
 		if _, err := m.choosePort(8787); err == nil {
-			t.Fatal("choosePort accepted invalid free port 0")
+			t.Fatal("choosePort accepted an unidentified listener")
 		}
 	})
 }

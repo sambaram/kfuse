@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/config"
@@ -18,9 +19,11 @@ const statusUsage = `Usage:
 
 Prints today's persisted spend vs. daily_budget, active and recent session
 spend, sanitized redacted/blocked secret counts by type, and budget hard-stop
-count from ~/.kfuse/state.json. It also reports daemon health, PATH shim
-precedence, and auto-wired environment status. It is read-only and never prints
-a secret value or prompt.
+count from ~/.kfuse/state.json. It also reports the canonical daemon URL
+(~/.kfuse/proxy.url, default 8787), daemon health/PID, PATH shim precedence, and
+auto-wired environment status, and warns when the current shell base URLs do not
+match the canonical daemon. It is read-only and never prints a secret value or
+prompt.
 `
 
 func statusCommand(args []string, stdout, stderr io.Writer) int {
@@ -127,12 +130,20 @@ func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time
 	}
 	fmt.Fprintf(w, "  budget trips: %d\n", snapshot.BudgetTrips)
 	fmt.Fprintf(w, "  avoided     : $%.6f (pre-flight & loop stops)\n", snapshot.EstimatedSavedUSD)
+	canonicalOrigin := canonicalDaemonOrigin()
 	daemonRunning, daemonURL, daemonDetail := daemonStatus()
-	fmt.Fprintf(w, "  daemon      : %s\n", formatDaemonSummary(daemonRunning, daemonURL, daemonDetail))
+	displayURL := strings.TrimSpace(daemonURL)
+	if displayURL == "" {
+		displayURL = canonicalOrigin
+	}
+	fmt.Fprintf(w, "  daemon      : %s\n", formatDaemonSummary(daemonRunning, displayURL, daemonDetail))
 	shimSummary, _ := shimPrecedenceStatus(os.Getenv)
 	fmt.Fprintf(w, "  shims       : %s\n", shimSummary)
-	envSummary, _ := autoWireEnvStatus(os.Getenv, daemonURL)
+	envSummary, _ := autoWireEnvStatus(os.Getenv, canonicalOrigin)
 	fmt.Fprintf(w, "  auto-wired  : %s\n", envSummary)
+	for _, mismatch := range envBaseURLMismatches(os.Getenv, canonicalOrigin) {
+		fmt.Fprintf(w, "  warning     : %s\n", formatEnvMismatchWarning(mismatch))
+	}
 	fmt.Fprintf(w, "  state file  : %s\n", snapshot.StatePath)
 	return 0
 }

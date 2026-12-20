@@ -16,9 +16,6 @@ func (m *manager) installLinux(binaryPath string, port int, p daemonPaths) error
 	if err := writeFileAtomic(p.systemdUnit, []byte(unit), 0o644); err != nil {
 		return fmt.Errorf("write systemd user unit: %w", err)
 	}
-	if err := m.stopPIDFallback(p); err != nil {
-		return fmt.Errorf("stop existing daemon process: %w", err)
-	}
 	if err := m.trySystemd(); err == nil {
 		return nil
 	}
@@ -50,9 +47,6 @@ func (m *manager) uninstallLinux(p daemonPaths) error {
 			errs = append(errs, fmt.Errorf("remove systemd user unit: %w", err))
 		}
 		_, _ = m.runTimed(statusCommandTimeout, "systemctl", "--user", "daemon-reload")
-	}
-	if err := m.stopPIDFallback(p); err != nil {
-		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

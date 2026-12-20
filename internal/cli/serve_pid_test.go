@@ -30,6 +30,10 @@ func TestServeWritesPIDAndPrunesStaleSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	pidPath := filepath.Join(temp, "daemon.pid")
+	if err := proc.Write(pidPath, 999999); err != nil {
+		t.Fatalf("seed stale daemon.pid: %v", err)
+	}
 	var stderr bytes.Buffer
 	_, done, cancel := startServe(t, ServeOptions{
 		BudgetUSD: 1,
@@ -40,7 +44,6 @@ func TestServeWritesPIDAndPrunesStaleSessions(t *testing.T) {
 		StatePath: statePath,
 		AuditPath: filepath.Join(temp, "audit.jsonl"),
 	})
-	pidPath := filepath.Join(temp, "daemon.pid")
 	pid, ok := proc.Read(pidPath)
 	if !ok || pid != os.Getpid() {
 		cancel()

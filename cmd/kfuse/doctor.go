@@ -18,11 +18,14 @@ import (
 const doctorUsage = `Usage:
   kfuse doctor
 
-Checks that the global and project configs parse, whether port 8787 can be
-bound, prints daemon health, PATH shim precedence, and auto-wired environment
-status, and shows the current ANTHROPIC_BASE_URL and OPENAI_BASE_URL values
-with copy-paste setup for Claude Code, Cursor, and Cline. It also lists every
-local route, including /deepseek, /upstream/{host}, and configured upstreams.
+Checks that the global and project configs parse, whether the canonical daemon
+port (from ~/.kfuse/proxy.url, default 8787) can be bound, prints daemon health,
+PATH shim precedence, and auto-wired environment status, and shows the current
+ANTHROPIC_BASE_URL and OPENAI_BASE_URL values with copy-paste setup for Claude
+Code, Cursor, and Cline. If a shell base URL does not match the canonical
+daemon URL it warns that the terminal/editor may have opened before install.
+It also lists every local route, including /deepseek, /upstream/{host}, and
+configured upstreams.
 `
 
 func doctorCommand(args []string, stdout, stderr io.Writer) int {
@@ -99,7 +102,8 @@ func diagnose(stdout io.Writer, getenv func(string) string, listen func(int) err
 		merged = config.Default()
 	}
 
-	port := config.DefaultPort
+	canonicalOrigin := canonicalDaemonOrigin()
+	port := daemonPortFromOrigin(canonicalOrigin)
 	if listen == nil {
 		fmt.Fprintf(stdout, "port %d: skipped\n", port)
 	} else if listenErr := listen(port); listenErr != nil {
@@ -111,11 +115,19 @@ func diagnose(stdout io.Writer, getenv func(string) string, listen func(int) err
 
 	fmt.Fprintf(stdout, "ANTHROPIC_BASE_URL: %s\n", displayEnv(getenv("ANTHROPIC_BASE_URL")))
 	fmt.Fprintf(stdout, "OPENAI_BASE_URL: %s\n", displayEnv(getenv("OPENAI_BASE_URL")))
+	for _, mismatch := range envBaseURLMismatches(getenv, canonicalOrigin) {
+		fmt.Fprintf(stdout, "warning: %s\n", formatEnvMismatchWarning(mismatch))
+	}
 	daemonRunning, daemonURL, daemonDetail := daemonStatus()
-	fmt.Fprintf(stdout, "daemon: %s\n", formatDaemonSummary(daemonRunning, daemonURL, daemonDetail))
+	displayURL := strings.TrimSpace(daemonURL)
+	if displayURL == "" {
+		displayURL = canonicalOrigin
+	}
+	fmt.Fprintf(stdout, "canonical daemon: %s\n", canonicalOrigin)
+	fmt.Fprintf(stdout, "daemon: %s\n", formatDaemonSummary(daemonRunning, displayURL, daemonDetail))
 	shimSummary, _ := shimPrecedenceStatus(getenv)
 	fmt.Fprintf(stdout, "shim precedence: %s\n", shimSummary)
-	envSummary, _ := autoWireEnvStatus(getenv, daemonURL)
+	envSummary, _ := autoWireEnvStatus(getenv, canonicalOrigin)
 	fmt.Fprintf(stdout, "auto-wired env: %s\n", envSummary)
 	fmt.Fprintln(stdout)
 	printRouteSummary(stdout, port, merged)
