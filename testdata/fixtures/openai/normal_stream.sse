@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl_1","choices":[{"index":0,"delta":{"content":"hello from openai"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

@@ -1,0 +1,109 @@
+package guard
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sambaram/kfuse/internal/budget"
+	"github.com/sambaram/kfuse/pkg/redactor"
+)
+
+func TestGoldenFixturesFailSafeAndFailClosed(t *testing.T) {
+	root := filepath.Join("..", "..", "testdata", "fixtures")
+	providers := []struct {
+		dir      string
+		provider budget.Provider
+	}{
+		{"anthropic", budget.ProviderAnthropic},
+		{"openai", budget.ProviderOpenAI},
+		{"gemini", budget.ProviderGemini},
+		{"deepseek", budget.ProviderDeepSeek},
+	}
+	for _, item := range providers {
+		t.Run(item.dir+"/corrupted_text_delta", func(t *testing.T) {
+			stream := readFixture(t, filepath.Join(root, item.dir, "corrupted_text_delta.sse"))
+			a := NewAssembler(item.provider, enforcePolicy(), false, nil)
+			got := string(feed(a, stream))
+			if a.Aborted() {
+				t.Fatalf("corrupted text delta aborted the stream:\n%s", got)
+			}
+			if !strings.Contains(got, "still streaming") && !strings.Contains(got, "hello") {
+				t.Fatalf("fail-safe text did not continue:\n%s", got)
+			}
+		})
+		t.Run(item.dir+"/corrupted_tool_use", func(t *testing.T) {
+			stream := readFixture(t, filepath.Join(root, item.dir, "corrupted_tool_use.sse"))
+			var rules []string
+			a := NewAssembler(item.provider, enforcePolicy(), false, func(v Verdict) {
+				rules = append(rules, v.RuleID)
+			})
+			got := string(feed(a, stream))
+			if !a.Aborted() {
+				t.Fatalf("corrupted tool_use did not terminate:\n%s", got)
+			}
+			if !strings.Contains(got, "kfuse_security_block") && !strings.Contains(got, "PERMISSION_DENIED") {
+				t.Fatalf("missing synthetic error event:\n%s", got)
+			}
+			if len(rules) == 0 || rules[0] != "malformed_tool" {
+				t.Fatalf("rules = %v", rules)
+			}
+		})
+		t.Run(item.dir+"/normal_stream", func(t *testing.T) {
+			stream := readFixture(t, filepath.Join(root, item.dir, "normal_stream.sse"))
+			a := NewAssembler(item.provider, enforcePolicy(), false, nil)
+			got := string(feed(a, stream))
+			if a.Aborted() {
+				t.Fatalf("normal stream aborted:\n%s", got)
+			}
+			if got != stream {
+				t.Fatalf("normal stream changed:\n got %q\nwant %q", got, stream)
+			}
+		})
+	}
+}
+
+func TestSplitSecretBoundaryCaught(t *testing.T) {
+	root := filepath.Join("..", "..", "testdata", "fixtures")
+	secrets := map[string]string{
+		"anthropic": "sk-ant-api03-SPLITSECRETVALUE123456",
+		"openai":    "sk-proj-SPLITSECRETVALUE1234567890",
+		"gemini":    "AIzaSPLITSECRETVALUE1234567890",
+		"deepseek":  "sk-SPLITSECRETVALUE1234567890abcd",
+	}
+	for _, dir := range []string{"anthropic", "openai", "gemini", "deepseek"} {
+		secret := secrets[dir]
+		r := redactor.New(redactor.Options{Secrets: []string{secret}})
+		stream := readFixture(t, filepath.Join(root, dir, "split_secret_boundary.sse"))
+		idx := strings.Index(stream, secret)
+		if idx < 0 {
+			t.Fatalf("%s fixture missing contiguous secret", dir)
+		}
+		split := idx + len(secret)/2
+		var out strings.Builder
+		w := redactor.NewTextStreamWriter(&out, r)
+		if _, err := w.Write([]byte(stream[:split])); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(stream[split:])); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		if strings.Contains(got, secret) || strings.Contains(got, "SPLITSECRETVALUE") {
+			t.Fatalf("%s split secret survived redaction:\n%s", dir, got)
+		}
+	}
+}
+
+func readFixture(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}

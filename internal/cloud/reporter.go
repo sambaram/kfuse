@@ -10,15 +10,20 @@ import (
 // set is closed: no prompt, request body, file path, identity, or secret value
 // fits here.
 type Event struct {
-	Timestamp          string  `json:"timestamp"`
-	EventType          string  `json:"event_type"`
-	Provider           string  `json:"provider,omitempty"`
-	Model              string  `json:"model,omitempty"`
-	EstimatedCostUSD   float64 `json:"estimated_cost_usd,omitempty"`
-	SecretType         string  `json:"secret_type,omitempty"`
-	ActionTaken        string  `json:"action_taken,omitempty"`
-	FallbackModel      string  `json:"fallback_model,omitempty"`
-	RemainingBudgetUSD float64 `json:"remaining_budget_usd,omitempty"`
+	Timestamp          string            `json:"timestamp"`
+	EventType          string            `json:"event_type"`
+	Provider           string            `json:"provider,omitempty"`
+	Model              string            `json:"model,omitempty"`
+	EstimatedCostUSD   float64           `json:"estimated_cost_usd,omitempty"`
+	SecretType         string            `json:"secret_type,omitempty"`
+	ActionTaken        string            `json:"action_taken,omitempty"`
+	FallbackModel      string            `json:"fallback_model,omitempty"`
+	RemainingBudgetUSD float64           `json:"remaining_budget_usd,omitempty"`
+	Seq                int64             `json:"seq,omitempty"`
+	PrevHash           string            `json:"prev_hash,omitempty"`
+	Hash               string            `json:"hash,omitempty"`
+	Agent              string            `json:"agent,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
 }
 
 // Reporter buffers sanitized events and uploads them off the proxy path. The

@@ -20,7 +20,7 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.4.2"
+var version = "0.5.0"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
@@ -29,13 +29,14 @@ Usage:
   kfuse run [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow] -- <command> [args...]
   kfuse serve [--port PORT] [--budget USD] [--daily-budget USD] [--mode redact|block|shadow] [--shadow]
   kfuse init [--shell [zsh|bash|fish|powershell]] [--guard-files=false] [--local] [--preset NAME] [--list-presets]
-  kfuse install [--port PORT]         install daemon, PATH shims, and shell auto-wiring
+  kfuse install [--port PORT] [--preset NAME]  install daemon, PATH shims, and shell auto-wiring
   kfuse uninstall                     remove daemon, shims, and shell auto-wiring
   kfuse guard [--dir PATH]            add secret-file guard rules to a project
   kfuse hook pretooluse               internal Claude Code PreToolUse hook
   kfuse topup <usd_amount>
   kfuse receipt [--share]
-  kfuse doctor
+  kfuse doctor [--security] [--json]
+  kfuse report --team [--days 14] [--format markdown|json]
   kfuse status
   kfuse share
   kfuse watch
@@ -274,6 +275,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return watchCommand(args[1:], stdout, stderr)
 	case "audit":
 		return auditCommand(args[1:], stdout, stderr)
+	case "report":
+		return reportCommand(args[1:], stdout, stderr)
 	case "login":
 		return loginCommand(args[1:], stdout, stderr)
 	case "logout":
@@ -476,6 +479,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		WebhookURL:          cfg.WebhookURL,
 		OnLimit:             cfg.OnLimit,
 		Cloud:               loadCloudClient(cloudLogWriter(stderr, quiet)),
+		VirtualKeys:         cfg.VirtualKeys,
+		FailOpen:            cfg.FailOpen,
+		FailOpenSet:         true,
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -647,6 +653,9 @@ func serveCommand(args []string, stdout, stderr io.Writer) int {
 		DenyPaths:           cfg.DenyPaths,
 		WebhookURL:          cfg.WebhookURL,
 		Cloud:               loadCloudClient(stderr),
+		VirtualKeys:         cfg.VirtualKeys,
+		FailOpen:            cfg.FailOpen,
+		FailOpenSet:         true,
 	}); err != nil {
 		fmt.Fprintf(stderr, "kfuse: %v\n", err)
 		return 1

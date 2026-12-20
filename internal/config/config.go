@@ -181,6 +181,12 @@ type Config struct {
 	// loop_threshold to 2, forces guardrails on, and forces on_limit to
 	// "block" so an unattended session never waits on a prompt.
 	NightMode bool
+	// VirtualKeys requires kfuse_vk_ authentication. Default install leaves
+	// this false. --preset strict-prod turns it on.
+	VirtualKeys bool
+	// FailOpen keeps unsigned or unreachable team policy in Enforce mode.
+	// False is strict enterprise: a missing or bad lease is DENY_ALL.
+	FailOpen bool
 }
 
 // ModelPricing is a user-supplied USD per million token rate set.
@@ -228,6 +234,7 @@ func Default() Config {
 		Sandbox:      DefaultSandboxMode,
 		ScrubEnv:     true,
 		EnvAllowlist: defaultEnvAllowlist(),
+		FailOpen:     true,
 	}
 }
 
@@ -914,6 +921,18 @@ func loadReaderOnto(path string, reader io.Reader, base Config) (Config, error) 
 				return cfg, fmt.Errorf("%s:%d: night_mode must be true or false", path, lineNo)
 			}
 			cfg.NightMode = value
+		case "virtual_keys":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: virtual_keys must be true or false", path, lineNo)
+			}
+			cfg.VirtualKeys = value
+		case "fail_open":
+			value, err := strconv.ParseBool(strings.ToLower(raw))
+			if err != nil {
+				return cfg, fmt.Errorf("%s:%d: fail_open must be true or false", path, lineNo)
+			}
+			cfg.FailOpen = value
 		case "deny_shell", "deny_paths", "denied_paths":
 			if rawText == "" {
 				listName = strings.ToLower(key)

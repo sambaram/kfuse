@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/sambaram/kfuse/internal/autowire"
@@ -28,7 +29,7 @@ var (
 )
 
 const installUsage = `Usage:
-  kfuse install [--port PORT]
+  kfuse install [--port PORT] [--preset NAME]
 
 Installs and starts the persistent user-level kfuse daemon, installs PATH
 shims for agent binaries (claude and codex), and auto-wires shell profiles,
@@ -40,8 +41,9 @@ port is held by an existing kfuse daemon, install stops and replaces it; if a
 non-kfuse process holds the port, install fails naming its PID and process.
 
 Flags:
-  --port PORT   loopback port (default 0 uses the canonical port 8787)
-  -h, --help    show this help
+  --port PORT     loopback port (default 0 uses the canonical port 8787)
+  --preset NAME   strict-prod enables virtual keys and fail_open false
+  -h, --help      show this help
 `
 
 const uninstallUsage = `Usage:
@@ -75,6 +77,7 @@ func installCommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, installUsage) }
 	port := fs.Int("port", 0, "preferred loopback port; 0 chooses 8787 or a free port")
+	presetName := fs.String("preset", "", "install preset; strict-prod enables virtual keys")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -124,8 +127,46 @@ func installCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  %s\n", path)
 	}
 	fmt.Fprintln(stdout, "Auto-wire: shell profiles, Claude Code hook, and environment updated")
+	if err := applyInstallPreset(*presetName, stdout); err != nil {
+		fmt.Fprintf(stderr, "kfuse: install preset: %v\n", err)
+		return 1
+	}
 	fmt.Fprintln(stdout, "Open a new shell to load the updated PATH and base URLs.")
 	return 0
+}
+
+func applyInstallPreset(name string, stdout io.Writer) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		fmt.Fprintln(stdout, "Mode: redact (default install)")
+		return nil
+	}
+	if name != "strict-prod" {
+		return fmt.Errorf("unknown preset %q; install supports strict-prod", name)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(home, ".kfuse")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "config.yaml")
+	body := "mode: block\nvirtual_keys: true\nfail_open: false\nguardrails: true\nsandbox: enforce\n"
+	if existing, readErr := os.ReadFile(path); readErr == nil {
+		text := string(existing)
+		if !strings.Contains(text, "virtual_keys:") {
+			text += "\n" + body
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			return err
+		}
+	} else if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "Preset: strict-prod (virtual keys, fail_open false, OS containment)")
+	return nil
 }
 
 func uninstallCommand(args []string, stdout, stderr io.Writer) int {

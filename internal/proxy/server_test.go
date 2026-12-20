@@ -1503,6 +1503,12 @@ func (r *captureRecorder) RecordModelDowngrade(provider, original, fallback stri
 	r.downgrades = append(r.downgrades, provider+"/"+original+"/"+fallback)
 }
 
+func (r *captureRecorder) RecordSecurityBlock(provider, model, ruleID string) {}
+
+func (r *captureRecorder) RecordPolicyTamper(reason string) {}
+
+func (r *captureRecorder) RecordRequest(provider, model, authMode string) {}
+
 func (r *captureRecorder) RecordGuardrail(provider, model, ruleID string, shadow bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

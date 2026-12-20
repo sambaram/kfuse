@@ -43,6 +43,14 @@ func NewStreamWriter(dst io.Writer, r *Redactor) *StreamWriter {
 	}
 }
 
+// NewTextStreamWriter skips the binary probe so SSE text is not held for 512
+// bytes. Overlap still catches secrets split across writes.
+func NewTextStreamWriter(dst io.Writer, r *Redactor) *StreamWriter {
+	w := NewStreamWriter(dst, r)
+	w.probed = true
+	return w
+}
+
 // Write implements io.Writer. The full input is always reported as consumed;
 // any underlying error is surfaced by a later Write or by Close.
 func (w *StreamWriter) Write(p []byte) (int, error) {

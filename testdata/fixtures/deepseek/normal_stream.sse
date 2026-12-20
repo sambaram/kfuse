@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl_ds","choices":[{"index":0,"delta":{"content":"hello from deepseek"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_ds","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

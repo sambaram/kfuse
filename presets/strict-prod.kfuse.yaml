@@ -3,6 +3,9 @@ budget: 5.00
 mode: block
 loop_threshold: 2
 guardrails: true
+virtual_keys: true
+fail_open: false
+sandbox: enforce
 deny_shell:
   - git push
   - docker rm

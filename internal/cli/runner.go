@@ -146,6 +146,12 @@ type Options struct {
 	WebhookURL string
 	// OnLimit is "block" or "ask".
 	OnLimit string
+	// VirtualKeys requires kfuse_vk_ authentication for strict-prod.
+	VirtualKeys bool
+	// FailOpen keeps unsigned team policy in Enforce. False is DENY_ALL.
+	FailOpen bool
+	// FailOpenSet reports that FailOpen was loaded from config or flags.
+	FailOpenSet bool
 }
 
 // Summary is the concise post-session report printed to stderr.
@@ -283,6 +289,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		Stdin:                opts.Stdin,
 		Extension:            opts.Extension,
 		AgentType:            opts.AgentType,
+		VirtualKeys:          opts.VirtualKeys,
+		FailOpen:             opts.FailOpen,
+		FailOpenSet:          opts.FailOpenSet,
 		Cloud:                opts.Cloud,
 		CloudPolicyTimeout:   opts.CloudPolicyTimeout,
 		CloudRefreshInterval: opts.CloudRefreshInterval,
@@ -369,6 +378,21 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		[2]string{"ANTHROPIC_BASE_URL", anthropicBase},
 		[2]string{"OPENAI_BASE_URL", openAIBase},
 	)
+	if opts.VirtualKeys {
+		if token := sess.virtualToken(); token != "" {
+			childEnv = envWithOverrides(childEnv,
+				[2]string{"ANTHROPIC_API_KEY", token},
+				[2]string{"ANTHROPIC_AUTH_TOKEN", token},
+				[2]string{"OPENAI_API_KEY", token},
+				[2]string{"GEMINI_API_KEY", token},
+				[2]string{"GOOGLE_API_KEY", token},
+				[2]string{"OPENROUTER_API_KEY", token},
+				[2]string{"DEEPSEEK_API_KEY", token},
+				[2]string{"XAI_API_KEY", token},
+				[2]string{"GROK_API_KEY", token},
+			)
+		}
+	}
 	if egress != nil {
 		childEnv = mergeEnv(childEnv, egress.Env())
 		if opts.NoNet {

@@ -40,7 +40,7 @@ func TestPresetsLoadAndParse(t *testing.T) {
 			mode:       "block",
 			loop:       2,
 			guardrails: true,
-			needles:    []string{"git push", "docker rm", "kubectl delete", "terraform destroy", "loop_threshold: 2"},
+			needles:    []string{"git push", "docker rm", "kubectl delete", "terraform destroy", "loop_threshold: 2", "virtual_keys: true", "fail_open: false"},
 		},
 	}
 	names := List()

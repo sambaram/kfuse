@@ -1,0 +1,6 @@
+data: {"choices":[{"index":0,"delta":{"content":"hello}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"still streaming"},"finish_reason":null}]}
+
+data: [DONE]
+

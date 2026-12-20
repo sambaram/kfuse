@@ -2,9 +2,9 @@
 
 **Give AI agents autonomy, not root access.**
 
-kfuse is a `<0.5 ms` local Go security daemon, invisible `PATH` shim, and OS kernel sandbox for Claude Code, Codex CLI, and Cursor. It enforces real-time `.env` secret redaction at `>540 MB/s`, a fail-closed `tool_use` firewall, retry-loop and spend circuit breakers, and zero default telemetry.
+kfuse is a local-first Zero-Trust Credential Broker and Outbound DLP Engine on `127.0.0.1` for Claude Code, Codex CLI, and Cursor. It keeps provider keys off the agent, redacts secrets on the way out, fail-closes malformed tool streams, and records a hash-chained flight log. Existing latency notes stay in the measurements section below.
 
-![Release v0.4.2](https://img.shields.io/badge/release-v0.4.2-2ea44f)
+![Release v0.5.0](https://img.shields.io/badge/release-v0.5.0-2ea44f)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sambaram/kfuse)](https://goreportcard.com/report/github.com/sambaram/kfuse)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)

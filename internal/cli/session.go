@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -19,12 +20,14 @@ import (
 	"github.com/sambaram/kfuse/internal/config"
 	"github.com/sambaram/kfuse/internal/extensions"
 	"github.com/sambaram/kfuse/internal/guard"
+	"github.com/sambaram/kfuse/internal/policy"
 	"github.com/sambaram/kfuse/internal/pricing"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/receipt"
 	"github.com/sambaram/kfuse/internal/scanner"
 	"github.com/sambaram/kfuse/internal/state"
 	"github.com/sambaram/kfuse/internal/stats"
+	"github.com/sambaram/kfuse/internal/vault"
 	"github.com/sambaram/kfuse/pkg/redactor"
 )
 
@@ -101,6 +104,13 @@ type sessionConfig struct {
 	OnLimit string
 	// Stdin is the operator terminal used by on_limit: ask.
 	Stdin io.Reader
+	// VirtualKeys requires kfuse_vk_ authentication. Default install leaves
+	// this false; --preset strict-prod turns it on.
+	VirtualKeys bool
+	FailOpen    bool
+	FailOpenSet bool
+	DenyAll     bool
+	Lease       policy.Lease
 }
 
 // session wires the tracker, scanner, proxy, live-alert log, persistent state,
@@ -134,6 +144,11 @@ type session struct {
 	audit     *audit.Logger
 	auditPath string
 	auditErr  string
+	queue     *audit.Queue
+	vault     *vault.Store
+	agentType string
+	shipStop  chan struct{}
+	teamStop  chan struct{}
 
 	webhookURL string
 	project    string
@@ -165,6 +180,13 @@ func newSession(cfg sessionConfig) (*session, error) {
 	// Team policy sync runs once at startup with a strict 1.5s timeout and
 	// tightens local settings only; offline sessions keep the cached copy.
 	cfg = applyTeamPolicy(cfg, live)
+	if cfg.FailOpenSet && !cfg.FailOpen {
+		cfg.Lease.FailOpen = false
+		cfg.Lease.FailOpenSet = true
+		if policy.Evaluate(cfg.Lease, loadPolicyPublicKey(), time.Now().UTC()) == policy.DenyAll {
+			cfg.DenyAll = true
+		}
+	}
 
 	project, hostname := alert.LocalContext()
 	sess := &session{
@@ -179,6 +201,7 @@ func newSession(cfg sessionConfig) (*session, error) {
 		webhookURL:          cfg.WebhookURL,
 		project:             project,
 		hostname:            hostname,
+		agentType:           cfg.AgentType,
 	}
 
 	auditLog, err := audit.Open(cfg.AuditPath)
@@ -188,6 +211,24 @@ func newSession(cfg sessionConfig) (*session, error) {
 	} else {
 		sess.audit = auditLog
 		sess.auditPath = auditLog.Path()
+	}
+	if queue, qerr := audit.OpenQueue(""); qerr != nil {
+		fmt.Fprintf(live, "[KFUSE] warning: audit queue disabled: %v\n", qerr)
+	} else {
+		sess.queue = queue
+		_ = queue.Append(audit.Record{EventType: audit.EventSESSIONStart, Agent: cfg.AgentType})
+	}
+	sess.vault = vault.LoadFromEnv()
+	for _, warning := range sess.vault.LockWarnings() {
+		fmt.Fprintf(live, "[KFUSE] warning: %s\n", warning)
+	}
+	if cfg.VirtualKeys {
+		sess.vault.RequireVirtual(true)
+		if token, issueErr := sess.vault.IssueVirtual(); issueErr == nil {
+			if dir, dirErr := state.DefaultDir(); dirErr == nil {
+				_ = os.WriteFile(filepath.Join(dir, "virtual.key"), []byte(token+"\n"), 0o600)
+			}
+		}
 	}
 
 	stateStore, err := state.New(state.Options{Path: cfg.StatePath, LimitUSD: cfg.BudgetUSD})
@@ -359,10 +400,16 @@ func newSession(cfg sessionConfig) (*session, error) {
 		Recorder:         sess,
 		Stderr:           live,
 		Policy: guard.Policy{
-			Enabled:   cfg.Guardrails,
-			DenyShell: cfg.DenyShell,
-			DenyPaths: cfg.DenyPaths,
+			Enabled:         cfg.Guardrails,
+			DenyShell:       cfg.DenyShell,
+			DenyPaths:       cfg.DenyPaths,
+			AllowedTools:    cfg.Lease.AllowedTools,
+			BlockedCommands: cfg.Lease.BlockedCommands,
 		},
+		Vault:          sess.vault,
+		DenyAll:        cfg.DenyAll,
+		StreamRedactor: secretScanner.StreamRedactor(),
+		Lease:          cfg.Lease,
 	})
 	if err != nil {
 		sess.closeLocalLogs()
@@ -374,6 +421,8 @@ func newSession(cfg sessionConfig) (*session, error) {
 	// bounded policy read at startup, a periodic refresh, and an async event
 	// uploader. Any failure leaves local enforcement untouched.
 	sess.startCloud(cfg)
+	sess.startAuditShipper()
+	sess.startTeamPolicyRefresh()
 
 	return sess, nil
 }
@@ -796,6 +845,50 @@ func (s *session) RecordGuardrail(provider, model, ruleID string, shadow bool) {
 	}
 }
 
+// RecordSecurityBlock records a fail-closed SSE tool abort.
+func (s *session) RecordSecurityBlock(provider, model, ruleID string) {
+	if s.audit != nil {
+		_ = s.audit.Log(audit.Event{
+			EventType:   audit.EventGuardrailBlocked,
+			Provider:    provider,
+			Model:       model,
+			ActionTaken: ruleID,
+		})
+	}
+	if s.queue != nil {
+		_ = s.queue.Append(audit.Record{
+			EventType: audit.EventSECURITYBlock,
+			Provider:  provider,
+			Model:     model,
+			Metadata:  map[string]string{"rule": ruleID},
+		})
+	}
+}
+
+// RecordRequest records whether a proxied call used a virtual or raw key.
+func (s *session) RecordRequest(provider, model, authMode string) {
+	if s.queue == nil {
+		return
+	}
+	_ = s.queue.Append(audit.Record{
+		EventType: audit.EventREQUEST,
+		Agent:     s.agentType,
+		Provider:  provider,
+		Model:     model,
+		Metadata:  map[string]string{"auth": authMode},
+	})
+}
+
+// RecordPolicyTamper records a deny-all lease failure.
+func (s *session) RecordPolicyTamper(reason string) {
+	if s.queue != nil {
+		_ = s.queue.Append(audit.Record{
+			EventType: audit.EventPOLICYTamperOrExpired,
+			Metadata:  map[string]string{"reason": reason},
+		})
+	}
+}
+
 // RecordBudgetWarning notifies webhook listeners of a one-time soft threshold.
 func (s *session) RecordBudgetWarning(warning budget.SoftWarning) {
 	if warning.Kind != "session" {
@@ -1031,12 +1124,80 @@ func (s *session) logAudit(event audit.Event) {
 			RemainingBudgetUSD: event.RemainingUSD,
 		})
 	}
+	if s.queue != nil {
+		_ = s.queue.Append(audit.Record{
+			EventType: queueEventType(event),
+			Provider:  event.Provider,
+			Model:     event.Model,
+			Metadata:  map[string]string{"action": event.ActionTaken, "secret_type": event.SecretType},
+		})
+	}
 	if s.audit == nil {
 		return
 	}
 	if err := s.audit.Log(event); err != nil {
 		s.warnAudit(err)
 	}
+}
+
+func queueEventType(event audit.Event) string {
+	switch event.EventType {
+	case audit.EventSecretRedacted:
+		return audit.EventSECRETRedacted
+	case audit.EventGuardrailBlocked:
+		return audit.EventTOOLBlocked
+	default:
+		return event.EventType
+	}
+}
+
+func (s *session) virtualToken() string {
+	if s == nil || s.vault == nil {
+		return ""
+	}
+	return s.vault.IssuedVirtual()
+}
+
+func (s *session) startAuditShipper() {
+	if s.queue == nil || s.cloudClient == nil {
+		return
+	}
+	queuePath := s.queue.Path()
+	cursorPath, err := audit.DefaultCursorPath()
+	if err != nil {
+		return
+	}
+	stop := make(chan struct{})
+	s.shipStop = stop
+	shipper := &audit.Shipper{
+		QueuePath:  queuePath,
+		CursorPath: cursorPath,
+		Ship: func(ctx context.Context, records []audit.Record) error {
+			events := make([]cloud.Event, 0, len(records))
+			for _, record := range records {
+				events = append(events, cloud.Event{
+					Timestamp: record.Timestamp,
+					EventType: record.EventType,
+					Provider:  record.Provider,
+					Model:     record.Model,
+					Seq:       record.Seq,
+					PrevHash:  record.PrevHash,
+					Hash:      record.Hash,
+					Agent:     record.Agent,
+				})
+			}
+			return s.cloudClient.SendEvents(ctx, events)
+		},
+	}
+	go func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-stop
+			cancel()
+		}()
+		shipper.Run(ctx)
+	}()
 }
 
 // warnedDailyMeter reports the first runtime persistence failure to the live
@@ -1111,6 +1272,18 @@ func (s *session) shutdown(endLine string) {
 		if s.audit != nil {
 			_ = s.audit.Close()
 			s.audit = nil
+		}
+		if s.shipStop != nil {
+			close(s.shipStop)
+			s.shipStop = nil
+		}
+		if s.teamStop != nil {
+			close(s.teamStop)
+			s.teamStop = nil
+		}
+		if s.vault != nil {
+			s.vault.Close()
+			s.vault = nil
 		}
 		if s.cloudStop != nil {
 			close(s.cloudStop)

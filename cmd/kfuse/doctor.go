@@ -16,7 +16,7 @@ import (
 )
 
 const doctorUsage = `Usage:
-  kfuse doctor
+  kfuse doctor [--security] [--json]
 
 Checks that the global and project configs parse, whether the canonical daemon
 port (from ~/.kfuse/proxy.url, default 8787) can be bound, prints daemon health,
@@ -38,6 +38,8 @@ func doctorCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("kfuse doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, doctorUsage) }
+	security := fs.Bool("security", false, "run credential, privilege, containment, and bypass checks")
+	asJSON := fs.Bool("json", false, "print machine-readable doctor output")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -47,6 +49,9 @@ func doctorCommand(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "kfuse: doctor takes no positional arguments")
 		return 2
+	}
+	if *security || *asJSON {
+		return diagnoseSecurity(stdout, os.Getenv, listenLocal, *asJSON)
 	}
 	return diagnose(stdout, os.Getenv, listenLocal)
 }

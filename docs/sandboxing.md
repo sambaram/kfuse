@@ -39,7 +39,8 @@ arbitrary code is safe.
   writes to objects labeled Low or lower: kfuse labels only the workspace tree,
   and refuses drive roots, Windows system directories, and the user's home
   directory, asking you to run inside a project subdirectory. It is not a
-  per-path sandbox. `--no-net` refuses to start because it needs kernel network
+  per-path sandbox. Job Objects and Low Integrity do not block `.env` reads at
+  kernel level. `--no-net` refuses to start because it needs kernel network
   enforcement.
 - If the Windows Job Object assignment fails, kfuse prints a warning and
   resumes the child without that job. Low Integrity and job limits are not a

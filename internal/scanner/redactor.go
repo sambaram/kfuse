@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf16"
+
+	"github.com/sambaram/kfuse/pkg/redactor"
 )
 
 // Mode controls what the proxy does after a secret is found.
@@ -181,6 +183,19 @@ func NewWithOptions(opts Options) (*Scanner, error) {
 		return nil, err
 	}
 	return scanner, nil
+}
+
+// StreamRedactor returns a streaming redactor seeded with harvested .env
+// canaries. The proxy uses it on SSE responses so a secret split across
+// chunks is still caught.
+func (s *Scanner) StreamRedactor() *redactor.Redactor {
+	if s == nil {
+		return redactor.New(redactor.Options{})
+	}
+	s.policyMu.RLock()
+	secrets := append([]string(nil), s.envValues...)
+	s.policyMu.RUnlock()
+	return redactor.New(redactor.Options{Secrets: secrets})
 }
 
 // SetPolicyOverride atomically applies an org-level policy. Invalid input

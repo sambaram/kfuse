@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"Bash","args":{"command":"ls"}}}]}}]}
+
+data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"Bash","args":}]}}]}
+

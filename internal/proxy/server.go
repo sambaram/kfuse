@@ -19,11 +19,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/guard"
+	"github.com/sambaram/kfuse/internal/policy"
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/internal/vault"
+	"github.com/sambaram/kfuse/pkg/redactor"
 )
 
 const (
@@ -82,6 +86,9 @@ type Recorder interface {
 	RecordModelDowngrade(provider, original, fallback string, remainingUSD float64)
 	RecordGuardrail(provider, model, ruleID string, shadow bool)
 	RecordBudgetWarning(warning budget.SoftWarning)
+	RecordSecurityBlock(provider, model, ruleID string)
+	RecordPolicyTamper(reason string)
+	RecordRequest(provider, model, authMode string)
 }
 
 // Config configures the loopback proxy.
@@ -113,6 +120,15 @@ type Config struct {
 	// Policy rewrites denied tool blocks on the SSE response. A disabled
 	// policy leaves response bytes unchanged.
 	Policy guard.Policy
+	// Vault holds locked upstream keys and optional virtual-key enforcement.
+	Vault *vault.Store
+	// DenyAll blocks external AI calls after a tampered or expired lease.
+	DenyAll bool
+	// StreamRedactor redacts SSE responses with an overlap window. Nil builds
+	// one from the scanner canaries.
+	StreamRedactor *redactor.Redactor
+	// Lease is the verified team-policy lease applied to tool calls.
+	Lease policy.Lease
 }
 
 // Stats is a sanitized snapshot of session counters.
@@ -151,6 +167,10 @@ type Server struct {
 	shadow           bool
 	sleep            func(time.Duration)
 	policy           guard.Policy
+	vault            *vault.Store
+	denyAll          atomic.Bool
+	streamRedactor   *redactor.Redactor
+	lease            policy.Lease
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -220,12 +240,31 @@ func New(cfg Config) (*Server, error) {
 		shadow:           cfg.Scanner.Mode() == scanner.ModeShadow,
 		sleep:            cfg.Sleep,
 		policy:           cfg.Policy.Resolved(),
+		vault:            cfg.Vault,
+		streamRedactor:   cfg.StreamRedactor,
+		lease:            cfg.Lease,
+	}
+	s.denyAll.Store(cfg.DenyAll)
+	if len(cfg.Lease.AllowedTools) > 0 {
+		s.policy.AllowedTools = append([]string(nil), cfg.Lease.AllowedTools...)
+		s.policy.Enabled = true
+	}
+	if len(cfg.Lease.BlockedCommands) > 0 {
+		s.policy.BlockedCommands = append([]string(nil), cfg.Lease.BlockedCommands...)
+		s.policy.Enabled = true
 	}
 	for _, route := range router.Routes() {
 		route := route
 		s.proxies[route.Name] = s.newReverseProxy(route)
 	}
 	return s, nil
+}
+
+// SetDenyAll locks or unlocks external AI calls after a lease refresh.
+func (s *Server) SetDenyAll(deny bool) {
+	if s != nil {
+		s.denyAll.Store(deny)
+	}
 }
 
 func joinUpstreamPath(basePath, suffix string) string {
@@ -327,6 +366,7 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 			// later rewrite cannot drop x-api-key or Authorization, then fill
 			// from the process environment only when the client sent neither.
 			forwardAuthHeaders(pr.Out.Header, pr.In.Header)
+			s.injectUpstreamAuth(pr.Out.Header, route)
 			ensureAuthFromEnv(pr.Out.Header, route)
 			// Force an inspectable, uncompressed SSE byte stream.
 			pr.Out.Header.Set("Accept-Encoding", "identity")
@@ -378,13 +418,22 @@ func (s *Server) newReverseProxy(route Route) *httputil.ReverseProxy {
 					provider: route.Name,
 					model:    model,
 				}
-				if s.policy.Enabled {
+				if s.policy.Enabled || s.streamRedactor != nil {
 					resp.Header.Del("Content-Length")
 					resp.ContentLength = -1
+				}
+				if s.policy.Enabled {
 					body.assembler = guard.NewAssembler(route.Provider, s.policy, s.shadow, func(v guard.Verdict) {
 						modelName := body.model
+						if v.RuleID == "malformed_tool" || v.RuleID == "team_policy" {
+							body.server.recordSecurityBlock(body.provider, modelName, v.RuleID)
+							return
+						}
 						body.server.recordGuardrail(body.provider, modelName, v.RuleID, v.Shadow)
 					})
+				}
+				if s.streamRedactor != nil {
+					body.redactor = s.streamRedactor
 				}
 				resp.Body = body
 				return nil
@@ -467,6 +516,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.denyAll.Load() {
+		if s.recorder != nil {
+			s.recorder.RecordPolicyTamper("deny_all")
+		}
+		writeError(w, http.StatusForbidden, "kfuse_policy_deny_all",
+			"team policy is tampered or expired; external AI calls are denied", nil)
+		return
+	}
+	if s.vault != nil && s.vault.VirtualRequired() {
+		token := r.Header.Get("X-Api-Key")
+		if token == "" {
+			token = r.Header.Get("Authorization")
+		}
+		if !s.vault.AcceptVirtual(token) {
+			writeError(w, http.StatusUnauthorized, "kfuse_virtual_key_required",
+				"strict-prod requires a kfuse_vk_ virtual key", nil)
+			return
+		}
+	}
+
 	s.incRequest()
 	allowed := s.tracker.AllowRequest()
 	s.reportSoftWarnings()
@@ -491,6 +560,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !allowed {
 		s.rejectBudget(w, r, route)
 		return
+	}
+	if s.recorder != nil {
+		authMode := "raw_key"
+		token := r.Header.Get("X-Api-Key")
+		if token == "" {
+			token = r.Header.Get("Authorization")
+		}
+		if vault.IsVirtual(token) {
+			authMode = "virtual_key"
+		}
+		s.recorder.RecordRequest(route.Name, requestModelFromContext(r), authMode)
 	}
 
 	r.URL.Path = suffix
@@ -1541,6 +1621,9 @@ type trackedSSEBody struct {
 	provider  string
 	model     string
 	assembler *guard.Assembler
+	redactor  *redactor.Redactor
+	redactOut bytes.Buffer
+	redactW   *redactor.StreamWriter
 	pending   []byte
 	scratch   []byte
 	eof       bool
@@ -1559,7 +1642,7 @@ func (b *trackedSSEBody) Read(p []byte) (int, error) {
 		b.server.reportSoftWarnings()
 		return 0, budget.ErrBudgetExceeded
 	}
-	if b.assembler == nil {
+	if b.assembler == nil && b.redactor == nil {
 		return b.readDirect(p)
 	}
 	return b.readGuarded(p)
@@ -1584,10 +1667,17 @@ func (b *trackedSSEBody) readGuarded(p []byte) (int, error) {
 			return 0, budget.ErrBudgetExceeded
 		}
 		if n > 0 {
-			b.pending = append(b.pending, b.assembler.Push(tmp[:n])...)
+			chunk := tmp[:n]
+			if b.assembler != nil {
+				chunk = b.assembler.Push(chunk)
+			}
+			b.pending = append(b.pending, b.redactChunk(chunk, false)...)
 		}
 		if err == io.EOF {
-			b.pending = append(b.pending, b.assembler.Finish()...)
+			if b.assembler != nil {
+				b.pending = append(b.pending, b.assembler.Finish()...)
+			}
+			b.pending = append(b.pending, b.redactChunk(nil, true)...)
 			b.eof = true
 		} else if err != nil && len(b.pending) == 0 {
 			return 0, err
@@ -1605,6 +1695,58 @@ func (b *trackedSSEBody) readGuarded(p []byte) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+func (s *Server) injectUpstreamAuth(header http.Header, route Route) {
+	if s.vault == nil || route.Dynamic {
+		return
+	}
+	token := header.Get("X-Api-Key")
+	if token == "" {
+		token = header.Get("Authorization")
+	}
+	if !vault.IsVirtual(token) && !s.vault.VirtualRequired() {
+		return
+	}
+	key := s.vault.UpstreamKey(string(route.Provider))
+	if key == "" && route.Name == "deepseek" {
+		key = s.vault.UpstreamKey("deepseek")
+	}
+	if key == "" {
+		return
+	}
+	header.Del("Authorization")
+	header.Del("X-Api-Key")
+	if route.Provider == budget.ProviderAnthropic {
+		header.Set("X-Api-Key", key)
+		return
+	}
+	header.Set("Authorization", bearerToken(key))
+}
+
+func (b *trackedSSEBody) redactChunk(chunk []byte, flush bool) []byte {
+	if b.redactor == nil {
+		return chunk
+	}
+	if b.redactW == nil {
+		b.redactW = redactor.NewTextStreamWriter(&b.redactOut, b.redactor)
+	}
+	if len(chunk) > 0 {
+		_, _ = b.redactW.Write(chunk)
+	}
+	if flush {
+		_ = b.redactW.Close()
+	}
+	out := append([]byte(nil), b.redactOut.Bytes()...)
+	b.redactOut.Reset()
+	return out
+}
+
+func (s *Server) recordSecurityBlock(provider, model, ruleID string) {
+	if s.recorder != nil {
+		s.recorder.RecordSecurityBlock(provider, model, ruleID)
+	}
+	fmt.Fprintf(s.stderr, "[KFUSE] security block (%s)\n", ruleID)
 }
 
 func (s *Server) recordGuardrail(provider, model, ruleID string, shadow bool) {

@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"parts":[{"text":"hello from gemini"}]}}]}
+
+data: {"candidates":[{"finishReason":"STOP"}]}
+

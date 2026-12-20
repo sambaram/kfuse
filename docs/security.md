@@ -1,8 +1,45 @@
 # Security model
 
-kfuse is a local egress guard, not an OS sandbox. It runs on
-`127.0.0.1`, inspects outbound HTTP JSON, and enforces local budgets and loop
-limits. It cannot stop a credential that the agent has already read or written.
+kfuse is a local-first Zero-Trust Credential Broker, Outbound DLP Engine, and
+Unified Flight Recorder on `127.0.0.1`. Give AI agents autonomy, not root
+access. It cannot stop a credential that the agent has already read or written.
+
+## Four-layer defense in depth
+
+1. **Virtual-key broker.** Local agents present `kfuse_vk_` keys to the
+   loopback proxy. Real provider keys stay in locked daemon memory
+   (`mlock` on Linux and macOS, `VirtualLock` on Windows). Default install
+   stays developer-friendly. `--preset strict-prod` requires virtual keys.
+2. **Outbound DLP and SSE inspection.** Request JSON is scanned before
+   upstream contact. Streaming responses use one assembler. Text deltas fail
+   safe. Tool invocations fail closed.
+3. **Signed policy lease.** `team-policy.yaml` version `0.5.0` carries
+   `org_id`, `lease_expires_at`, `fail_open`, `allowed_tools`,
+   `blocked_commands`, and a base64 ed25519 `signature`. A bad signature, or
+   an expired lease with `fail_open: false`, locks the proxy into DENY_ALL
+   and records `POLICY_TAMPER_OR_EXPIRED`. Unsigned v0.4.2 caches still merge
+   when `fail_open` is true.
+4. **Tamper-evident flight recorder.** `~/.kfuse/audit-queue.jsonl` is an
+   append-only hash chain. `kfuse report --team` reports VERIFIED or BROKEN.
+
+## Threat model
+
+| Threat | Control | Residual risk |
+| --- | --- | --- |
+| Agent reads a live provider key from the environment | Virtual keys in strict-prod; env scrubbing | Default install still forwards env keys |
+| Secret split across SSE chunks | Overlap-window stream redaction | A secret never loaded as a canary can be missed |
+| Malformed tool frame | Fail-closed assembler abort | Text deltas with minor JSON errors still pass |
+| Tampered team policy | ed25519 verify on load and refresh | Unsigned fail-open caches remain usable for solo installs |
+| Audit log edit | SHA-256 hash chain | Local admin can still delete the whole file |
+| Direct provider call that skips 127.0.0.1 | PATH shims and doctor bypass checks | Statically linked clients that ignore base URLs |
+
+## OS containment matrix
+
+| Platform | Containment | What it does not do |
+| --- | --- | --- |
+| Linux | Landlock on kernel >= 5.13 | Older kernels warn and continue unless `KFUSE_SANDBOX_REQUIRED=1` |
+| macOS | Seatbelt | Does not replace outbound DLP |
+| Windows | Job Object process limits; optional Low Integrity writes | Job Objects and Low Integrity do not block `.env` reads at kernel level |
 
 ## What is inspected
 

@@ -38,10 +38,41 @@ type Policy struct {
 	// --hard, DROP TABLE, docker system prune) into denials. False allows
 	// them after flagging, so normal builds are never gated.
 	BlockHighImpact bool
+	// AllowedTools is the team-policy allowlist. Empty permits every tool.
+	AllowedTools []string
+	// BlockedCommands are team-policy command phrases that abort the stream.
+	BlockedCommands []string
 	// usingDefaultShell marks a policy whose DenyShell list was filled from
 	// DefaultShell, so recognized Windows delete segments can use the
 	// context-aware path instead of the phrase fallback.
 	usingDefaultShell bool
+}
+
+// ToolAllowed reports whether name is on the team allowlist. An empty list
+// permits every tool so local guardrails stay in charge.
+func (p Policy) ToolAllowed(name string) bool {
+	if len(p.AllowedTools) == 0 {
+		return true
+	}
+	name = normalizeToolName(name)
+	for _, allowed := range p.AllowedTools {
+		if normalizeToolName(allowed) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// CommandBlocked reports whether input contains a team-policy blocked phrase.
+func (p Policy) CommandBlocked(input string) bool {
+	lower := strings.ToLower(input)
+	for _, blocked := range p.BlockedCommands {
+		blocked = strings.ToLower(strings.TrimSpace(blocked))
+		if blocked != "" && strings.Contains(lower, blocked) {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultPaths are the protected prefixes used when deny_paths is omitted.

@@ -1,12 +1,19 @@
 package cli
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/config"
+	"github.com/sambaram/kfuse/internal/policy"
 	"github.com/sambaram/kfuse/internal/scanner"
 )
 
@@ -24,17 +31,90 @@ func applyTeamPolicy(cfg sessionConfig, live io.Writer) sessionConfig {
 		fmt.Fprintf(live, "[KFUSE] warning: team policy unavailable (%v); local limits remain in force\n", err)
 		return cfg
 	}
+	lease, leaseErr := policy.ParseYAML(result.Content)
+	if leaseErr != nil {
+		fmt.Fprintf(live, "[KFUSE] warning: team policy lease rejected: %v\n", leaseErr)
+		if !lease.FailOpen {
+			cfg.DenyAll = true
+		}
+		return cfg
+	}
+	cfg.Lease = lease
+	if policy.Evaluate(lease, loadPolicyPublicKey(), time.Now().UTC()) == policy.DenyAll {
+		fmt.Fprintf(live, "[KFUSE] POLICY_TAMPER_OR_EXPIRED; locking proxy into DENY_ALL\n")
+		cfg.DenyAll = true
+		return cfg
+	}
 	merged, mergeErr := mergeTeamPolicy(cfg, result.Content)
 	if mergeErr != nil {
 		fmt.Fprintf(live, "[KFUSE] warning: team policy rejected: %v\n", mergeErr)
 		return cfg
 	}
+	merged.Lease = lease
+	merged.DenyAll = cfg.DenyAll
 	if result.FromCache {
 		fmt.Fprintf(live, "[KFUSE] team policy loaded from cache | mode %s\n", merged.Mode)
 	} else {
 		fmt.Fprintf(live, "[KFUSE] team policy applied | mode %s\n", merged.Mode)
 	}
 	return merged
+}
+
+func (s *session) startTeamPolicyRefresh() {
+	if s == nil || s.handler == nil {
+		return
+	}
+	stop := make(chan struct{})
+	s.teamStop = stop
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				result, err := cloud.SyncTeamPolicy(nil)
+				if err != nil {
+					continue
+				}
+				lease, leaseErr := policy.ParseYAML(result.Content)
+				if leaseErr != nil {
+					if !lease.FailOpen {
+						s.handler.SetDenyAll(true)
+						s.RecordPolicyTamper("lease_parse")
+					}
+					continue
+				}
+				if policy.Evaluate(lease, loadPolicyPublicKey(), time.Now().UTC()) == policy.DenyAll {
+					s.handler.SetDenyAll(true)
+					s.RecordPolicyTamper("POLICY_TAMPER_OR_EXPIRED")
+					fmt.Fprintf(s.live, "[KFUSE] POLICY_TAMPER_OR_EXPIRED; locking proxy into DENY_ALL\n")
+				}
+			}
+		}
+	}()
+}
+
+func loadPolicyPublicKey() ed25519.PublicKey {
+	if raw := os.Getenv("KFUSE_POLICY_PUBKEY"); raw != "" {
+		if key, err := base64.StdEncoding.DecodeString(raw); err == nil && len(key) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(key)
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".kfuse", "policy.pub"))
+	if err != nil {
+		return nil
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return nil
+	}
+	return ed25519.PublicKey(key)
 }
 
 // mergeTeamPolicy parses team YAML on a sentinel base so only keys actually
@@ -116,6 +196,13 @@ func mergeTeamPolicy(cfg sessionConfig, data []byte) (sessionConfig, error) {
 		}
 		cfg.Guardrails = true
 		cfg.OnLimit = config.OnLimitBlock
+	}
+	if !team.FailOpen {
+		cfg.FailOpen = false
+		cfg.FailOpenSet = true
+	}
+	if team.VirtualKeys {
+		cfg.VirtualKeys = true
 	}
 	return cfg, nil
 }

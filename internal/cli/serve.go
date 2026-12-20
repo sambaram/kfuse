@@ -82,6 +82,9 @@ type ServeOptions struct {
 	LogPath              string
 	StatePath            string
 	AuditPath            string
+	VirtualKeys          bool
+	FailOpen             bool
+	FailOpenSet          bool
 	// PIDPath overrides ~/.kfuse/daemon.pid (or the StatePath directory).
 	PIDPath string
 	// Ready, if non-nil, receives the bound address once the listener is up.
@@ -210,6 +213,9 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		LogPath:              opts.LogPath,
 		StatePath:            opts.StatePath,
 		AuditPath:            opts.AuditPath,
+		VirtualKeys:          opts.VirtualKeys,
+		FailOpen:             opts.FailOpen,
+		FailOpenSet:          opts.FailOpenSet,
 	})
 	if err != nil {
 		_ = listener.Close()
