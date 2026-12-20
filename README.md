@@ -4,7 +4,7 @@
 
 kfuse is a `<0.5 ms` local Go security daemon, invisible `PATH` shim, and OS kernel sandbox for Claude Code, Codex CLI, and Cursor. It enforces real-time `.env` secret redaction at `>540 MB/s`, a fail-closed `tool_use` firewall, retry-loop and spend circuit breakers, and zero default telemetry.
 
-![Release v0.4.0](https://img.shields.io/badge/release-v0.4.0-2ea44f)
+![Release v0.4.1](https://img.shields.io/badge/release-v0.4.1-2ea44f)
 [![CI](https://github.com/sambaram/kfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/sambaram/kfuse/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sambaram/kfuse)](https://goreportcard.com/report/github.com/sambaram/kfuse)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
@@ -43,12 +43,12 @@ Open a new shell to load the updated PATH and base URLs.
 
 `install` builds a three-layer setup:
 
-1. **User-level background HTTP/SSE daemon.** Runs `kfuse serve --port <port>` on `127.0.0.1` only. It is registered as a macOS LaunchAgent (`dev.kfuse.daemon` at `~/Library/LaunchAgents/dev.kfuse.daemon.plist`), a Linux systemd user unit (`~/.config/systemd/user/kfuse.service`, with a detached background-process fallback when user systemd is unavailable), or on Windows a `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value named `kfuse` plus a hidden detached process. Runtime files are `~/.kfuse/proxy.url` (mode `0600`), `~/.kfuse/daemon.pid`, and `~/.kfuse/daemon.log`. `GET /health` returns `200 {"status":"ok"}`. The daemon handles request scanning, loop/budget accounting, the SSE tool firewall, state, and audit.
+1. **User-level background HTTP/SSE daemon.** Runs `kfuse serve --port <port>` on `127.0.0.1` only. It is registered as a macOS LaunchAgent (`dev.kfuse.daemon` at `~/Library/LaunchAgents/dev.kfuse.daemon.plist`), a Linux systemd user unit (`~/.config/systemd/user/kfuse.service`, with a detached background-process fallback when user systemd is unavailable), or on Windows a hidden `~/.kfuse/kfuse-serve.vbs` launcher registered as the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `kfuse` through `wscript.exe //B //Nologo` so no console window appears at logon. Runtime files are `~/.kfuse/proxy.url` (mode `0600`), `~/.kfuse/daemon.pid` (written atomically by `kfuse serve` after binding, removed on graceful exit when owned), `~/.kfuse/daemon.log`, and on Windows `~/.kfuse/kfuse-serve.vbs`. `GET /health` returns `200 {"status":"ok"}` with an `X-Kfuse-PID` response header; `kfuse status` and `kfuse doctor` self-heal a stale or missing PID from a healthy daemon and omit dead sessions. The daemon handles request scanning, loop/budget accounting, the SSE tool firewall, state, and audit.
 2. **Invisible `~/.kfuse/bin` PATH shims.** Installs `claude` and `codex` shims (`.cmd` shims on Windows) into `~/.kfuse/bin`. Each shim reads `~/.kfuse/proxy.url`, finds the real binary later on `PATH` while skipping the shim directory to avoid recursion, and executes:
    ```sh
    kfuse run --upstream-url "<daemon-origin>" -- "<real-binary>" "$@"
    ```
-   `--upstream-url` does not open a second proxy: it points the child's `ANTHROPIC_BASE_URL` at `<daemon>/anthropic` and `OPENAI_BASE_URL` at `<daemon>/openai/v1`, while still applying environment scrubbing, the egress-allowlist forward proxy, optional `--redact-output`, and the OS kernel sandbox. That is why you can run `claude` or `codex` directly with no `kfuse --` prefix.
+   `--upstream-url` does not open a second proxy: it points the child's `ANTHROPIC_BASE_URL` at `<daemon>/anthropic` and `OPENAI_BASE_URL` at `<daemon>/openai/v1`, while still applying environment scrubbing, the egress-allowlist forward proxy, optional `--redact-output`, and the OS kernel sandbox. That is why you can run `claude` or `codex` directly with no `kfuse --` prefix. Query, help/version, and print modes (`--version`, `-v`, `-V`, `--help`, `-h`, `-p`, `--print`) run quietly so stdout and stderr stay machine-readable while enforcement remains active.
 3. **Marker-based auto-wire.** Adds an idempotent, kfuse-owned block to `~/.zshrc`, `~/.bashrc`, and any existing PowerShell profile:
    ```text
    # >>> kfuse >>>
@@ -63,7 +63,7 @@ Day-to-day commands:
 
 | Command | Purpose |
 | --- | --- |
-| `kfuse status` | Read-only snapshot of daily/session spend, secret counts by type, budget trips, avoided spend, daemon health, PATH shim precedence, and auto-wired environment state from `~/.kfuse/state.json`. |
+| `kfuse status` | Read-only snapshot of daily/session spend, secret counts by type, budget trips, avoided spend, daemon health, PATH shim precedence, and auto-wired environment state from `~/.kfuse/state.json`. Dead session records are omitted and a stale `daemon.pid` is healed from a healthy daemon. |
 | `kfuse doctor` | Checks global/project config parsing, whether port `8787` is bindable, current base URL variables, daemon/shim/auto-wire diagnostics, every local route, and copy-paste setup for Claude Code, Cline, Cursor, Gemini, OpenRouter, DeepSeek, and custom upstreams. |
 | `kfuse guard [--dir PATH]` | Idempotently adds `.env`, `.env.*`, `*.pem`, and `*.key` to `.cursorignore` and `.clineignore`, and `Read(.env)`, `Read(.env.*)`, `Read(*.pem)`, `Read(*.key)` deny rules to `.claude/settings.json` in the project directory. |
 | `kfuse uninstall` | Stops and removes the daemon, PATH shims, shell profile blocks, Claude Code hook, Windows environment overrides, and runtime files. Missing components are ignored. |
@@ -293,6 +293,7 @@ Local files:
 | `~/.kfuse/incidents/` | Bounded incident dumps (directory `0700`, files `0600`) |
 | `~/.kfuse/proxy.url` | Running daemon loopback origin (mode `0600`) |
 | `~/.kfuse/daemon.pid`, `~/.kfuse/daemon.log` | Daemon PID and log |
+| `~/.kfuse/kfuse-serve.vbs` | Hidden Windows logon launcher (`wscript.exe //B //Nologo`) |
 | `~/.kfuse/bin/claude`, `~/.kfuse/bin/codex` | Invisible PATH shims (`.cmd` on Windows) |
 | `~/.kfuse/autowire.json` | Saved Windows environment values for clean uninstall (mode `0600`) |
 

@@ -17,6 +17,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/sambaram/kfuse/internal/proc"
 )
 
 const (
@@ -65,11 +67,14 @@ type Day struct {
 
 // Session is an in-flight kfuse process.
 type Session struct {
-	ID        string  `json:"id"`
-	StartedAt string  `json:"started_at"`
-	UpdatedAt string  `json:"updated_at"`
-	LimitUSD  float64 `json:"limit_usd"`
-	SpendUSD  float64 `json:"spend_usd"`
+	ID        string `json:"id"`
+	StartedAt string `json:"started_at"`
+	UpdatedAt string `json:"updated_at"`
+	// PID is the OS process that owns this session. Zero means a legacy
+	// record that cannot be verified and is pruned as stale.
+	PID      int     `json:"pid,omitempty"`
+	LimitUSD float64 `json:"limit_usd"`
+	SpendUSD float64 `json:"spend_usd"`
 	// TopUpUSD is extra session allowance granted while this session is
 	// active. It is layered on top of the limit passed at startup.
 	TopUpUSD float64 `json:"topup_usd,omitempty"`
@@ -165,6 +170,9 @@ type Options struct {
 	LimitUSD float64
 	// SessionID defaults to a random identifier.
 	SessionID string
+	// PID overrides the owning process ID recorded on this store's session.
+	// Zero uses the current process PID.
+	PID int
 	// Now overrides the clock in tests.
 	Now func() time.Time
 }
@@ -173,6 +181,7 @@ type Options struct {
 type Store struct {
 	path   string
 	id     string
+	pid    int
 	limit  float64
 	now    func() time.Time
 	pathMu *sync.Mutex
@@ -231,9 +240,14 @@ func New(opts Options) (*Store, error) {
 			return nil, err
 		}
 	}
+	pid := opts.PID
+	if pid == 0 {
+		pid = os.Getpid()
+	}
 	return &Store{
 		path:   path,
 		id:     id,
+		pid:    pid,
 		limit:  opts.LimitUSD,
 		now:    now,
 		pathMu: lockFor(path),
@@ -265,6 +279,7 @@ func (s *Store) BeginSession() error {
 				ID:        s.id,
 				StartedAt: stamp,
 				UpdatedAt: stamp,
+				PID:       s.pid,
 				LimitUSD:  s.limit,
 			}
 		}
@@ -289,7 +304,7 @@ func (s *Store) AddSpend(costUSD float64) (float64, error) {
 		stamp := now.Format(time.RFC3339)
 		session, ok := st.Sessions[s.id]
 		if !ok {
-			session = &Session{ID: s.id, StartedAt: stamp, LimitUSD: s.limit}
+			session = &Session{ID: s.id, StartedAt: stamp, PID: s.pid, LimitUSD: s.limit}
 			st.Sessions[s.id] = session
 		}
 		session.SpendUSD += costUSD
@@ -537,7 +552,7 @@ func (s *Store) MergeDelta(d Delta, now time.Time) (MergeResult, error) {
 			stamp := now.Format(time.RFC3339)
 			session, ok := st.Sessions[d.SessionID]
 			if !ok {
-				session = &Session{ID: d.SessionID, StartedAt: stamp, LimitUSD: s.limit}
+				session = &Session{ID: d.SessionID, StartedAt: stamp, PID: s.pid, LimitUSD: s.limit}
 				st.Sessions[d.SessionID] = session
 			}
 			session.SpendUSD += MicrosToUSD(d.SessionSpendMicros)
@@ -619,6 +634,75 @@ func (s *Store) EndSession() error {
 		delete(st.Sessions, s.id)
 		return nil
 	})
+}
+
+// PruneDeadSessions removes active sessions owned by processes that no longer
+// exist on this OS. Legacy records without a PID are treated as stale. The
+// read-modify-write cycle uses the same advisory lock and atomic rename as
+// spend accounting.
+func (s *Store) PruneDeadSessions(alive func(int) bool) (int, error) {
+	if alive == nil {
+		alive = proc.Alive
+	}
+	s.pathMu.Lock()
+	defer s.pathMu.Unlock()
+
+	now := s.now()
+	removed := 0
+	err := s.withFileLock(func() error {
+		st, err := s.load()
+		if err != nil {
+			return err
+		}
+		before := len(st.Sessions)
+		prune(st, now)
+		pruneDeadSessions(st, alive)
+		removed = before - len(st.Sessions)
+		if removed == 0 {
+			return nil
+		}
+		return saveFile(s.path, st, now)
+	})
+	return removed, err
+}
+
+// PruneDeadSessions prunes stale active sessions from path under the state
+// advisory lock. An empty path uses ~/.kfuse/state.json.
+func PruneDeadSessions(path string, now time.Time, alive func(int) bool) (int, error) {
+	if path == "" {
+		var err error
+		path, err = DefaultPath()
+		if err != nil {
+			return 0, err
+		}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	store := &Store{path: path, now: func() time.Time { return now }, pathMu: lockFor(path)}
+	return store.PruneDeadSessions(alive)
+}
+
+func pruneDeadSessions(st *fileState, alive func(int) bool) {
+	for id, session := range st.Sessions {
+		if session == nil || session.PID <= 0 || !alive(session.PID) {
+			delete(st.Sessions, id)
+		}
+	}
+}
+
+// LoadLiveAt reads a snapshot like LoadAt but omits active sessions whose
+// owning process no longer exists, without modifying the state file.
+func LoadLiveAt(path string, now time.Time, alive func(int) bool) (Snapshot, error) {
+	st, err := loadFile(path)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if alive == nil {
+		alive = proc.Alive
+	}
+	pruneDeadSessions(st, alive)
+	return snapshotFrom(st, path, now), nil
 }
 
 // Load reads a snapshot for the default path.

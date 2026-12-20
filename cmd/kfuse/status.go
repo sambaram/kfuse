@@ -60,7 +60,7 @@ func statusCommand(args []string, stdout, stderr io.Writer) int {
 // printStatus renders a read-only snapshot. It is separate from file discovery
 // so tests can point at a temporary state file.
 func printStatus(w io.Writer, cfg config.Config, statePath string, now time.Time) int {
-	snapshot, err := state.LoadAt(statePath, now)
+	snapshot, err := state.LoadLiveAt(statePath, now, nil)
 	if err != nil {
 		fmt.Fprintf(w, "[KFUSE] status: %v\n", err)
 		return 1

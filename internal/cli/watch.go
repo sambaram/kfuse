@@ -60,7 +60,9 @@ func Watch(ctx context.Context, opts WatchOptions) error {
 		opts.Now = time.Now
 	}
 	if opts.LoadState == nil {
-		opts.LoadState = state.LoadAt
+		opts.LoadState = func(path string, now time.Time) (state.Snapshot, error) {
+			return state.LoadLiveAt(path, now, nil)
+		}
 	}
 
 	fmt.Fprint(opts.Out, watchHideCursor)

@@ -65,7 +65,6 @@ func (m *manager) linuxStatus(p daemonPaths) string {
 	} else {
 		parts = append(parts, "service=not-installed")
 	}
-	parts = append(parts, m.pidDetail(p)...)
 	return strings.Join(parts, " ")
 }
 

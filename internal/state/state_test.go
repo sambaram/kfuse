@@ -550,6 +550,99 @@ func TestConcurrentTopUpsDoNotLoseUpdates(t *testing.T) {
 	}
 }
 
+func TestPruneDeadSessionsRemovesGhostsUnderLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	dead, err := New(Options{Path: path, LimitUSD: 2, SessionID: "ghost", PID: 999999999, Now: fixedClock(now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dead.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dead.AddSpend(0.5); err != nil {
+		t.Fatal(err)
+	}
+	live, err := New(Options{Path: path, LimitUSD: 3, SessionID: "live", PID: os.Getpid(), Now: fixedClock(now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := live.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := live.AddSpend(0.25); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := PruneDeadSessions(path, now, func(pid int) bool { return pid == os.Getpid() })
+	if err != nil {
+		t.Fatalf("PruneDeadSessions: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	snapshot, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.ActiveSessions) != 1 || snapshot.ActiveSessions[0].ID != "live" {
+		t.Fatalf("active sessions after prune = %+v", snapshot.ActiveSessions)
+	}
+	if math.Abs(snapshot.DailySpendUSD-0.75) > 1e-12 {
+		t.Fatalf("daily spend changed after prune: %v", snapshot.DailySpendUSD)
+	}
+}
+
+func TestLoadLiveAtFiltersDeadSessionsWithoutMutatingState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	store, err := New(Options{Path: path, LimitUSD: 2, SessionID: "ghost", PID: 999999999, Now: fixedClock(now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginSession(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := LoadLiveAt(path, now, func(int) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.ActiveSessions) != 0 {
+		t.Fatalf("LoadLiveAt counted dead session: %+v", snapshot.ActiveSessions)
+	}
+	raw, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.ActiveSessions) != 1 || raw.ActiveSessions[0].ID != "ghost" {
+		t.Fatalf("LoadLiveAt mutated state: %+v", raw.ActiveSessions)
+	}
+}
+
+func TestPruneDeadSessionsRemovesLegacyPIDLessRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	legacy := fmt.Sprintf(`{"version":1,"days":{},"sessions":{"old":{"id":"old","started_at":%q,"updated_at":%q,"limit_usd":1}}}`,
+		now.Format(time.RFC3339), now.Format(time.RFC3339))
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := PruneDeadSessions(path, now, func(int) bool { return true })
+	if err != nil {
+		t.Fatalf("PruneDeadSessions: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	snapshot, err := LoadAt(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.ActiveSessions) != 0 {
+		t.Fatalf("legacy session survived prune: %+v", snapshot.ActiveSessions)
+	}
+}
+
 // TestStateLockHelperProcess is the child side of the cross-process stress
 // test. It is a no-op unless the parent sets KFUSE_STATE_LOCK_HELPER=1.
 func TestStateLockHelperProcess(t *testing.T) {

@@ -20,7 +20,7 @@ import (
 )
 
 // version is overridden at build time by GoReleaser.
-var version = "0.2.0"
+var version = "0.4.1"
 
 const topUsage = `kfuse - a local safety fuse for AI coding agents
 
@@ -340,6 +340,8 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	command := fs.Args()
+	quiet := cli.SuppressStartupBanners(command)
 
 	upstreamURL := ""
 	upstreamURLSet := false
@@ -403,7 +405,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "kfuse: %v\n", sandboxErr)
 		return 2
 	}
-	if sandboxNote != "" {
+	if sandboxNote != "" && !quiet {
 		fmt.Fprintln(stderr, sandboxNote)
 	}
 	if _, err := sandbox.ParseMode(resolvedSandbox); err != nil {
@@ -415,7 +417,6 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	envAllowlist := append([]string(nil), cfg.EnvAllowlist...)
 	envAllowlist = append(envAllowlist, splitList(*envAllow)...)
 
-	command := fs.Args()
 	if len(command) == 0 {
 		fmt.Fprintln(stderr, "kfuse: no command supplied")
 		fmt.Fprint(stderr, runUsage)
@@ -436,6 +437,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		Command:             command,
 		UpstreamURL:         upstreamURL,
 		Receipt:             (cfg.Receipt || *forceReceipt) && !*noReceipt,
+		Quiet:               quiet,
 		Stdin:               os.Stdin,
 		Stdout:              stdout,
 		Stderr:              stderr,
@@ -471,7 +473,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		DenyPaths:           cfg.DenyPaths,
 		WebhookURL:          cfg.WebhookURL,
 		OnLimit:             cfg.OnLimit,
-		Cloud:               loadCloudClient(stderr),
+		Cloud:               loadCloudClient(cloudLogWriter(stderr, quiet)),
 	})
 
 	summary, err := runner.Run(context.Background())
@@ -482,6 +484,13 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return summary.ExitCode
+}
+
+func cloudLogWriter(stderr io.Writer, quiet bool) io.Writer {
+	if quiet {
+		return io.Discard
+	}
+	return stderr
 }
 
 // splitList splits a comma-separated flag value, trimming whitespace and

@@ -312,6 +312,9 @@ func TestInstallWindowsRunEntryAndProcess(t *testing.T) {
 	if gotPID := readFileString(t, p.pidFile); gotPID != "777" {
 		t.Fatalf("daemon.pid = %q, want 777", gotPID)
 	}
+	if gotScript, wantScript := readFileString(t, p.vbsFile), windowsVBSContent(binary, 8787); gotScript != wantScript {
+		t.Fatalf("kfuse-serve.vbs = %q, want %q", gotScript, wantScript)
+	}
 	if len(starts) != 1 {
 		t.Fatalf("start calls = %d, want 1", len(starts))
 	}
@@ -320,11 +323,15 @@ func TestInstallWindowsRunEntryAndProcess(t *testing.T) {
 		starts[0].logPath != p.logFile {
 		t.Fatalf("unexpected start call: %#v", starts[0])
 	}
+	startupCommand := windowsStartupCommand(p.vbsFile)
+	if strings.Contains(startupCommand, "serve --port") || strings.Contains(startupCommand, binary) {
+		t.Fatalf("Run value contains raw serve command: %q", startupCommand)
+	}
 	assertCalls(t, cmds.snapshot(), commandCall{
 		name: "reg",
 		args: []string{
 			"add", windowsRunKey, "/v", "kfuse", "/t", "REG_SZ",
-			"/d", `"C:\Program Files\kfuse\kfuse.exe" serve --port 8787`, "/f",
+			"/d", startupCommand, "/f",
 		},
 	})
 }
@@ -353,6 +360,7 @@ func TestInstallWindowsFailures(t *testing.T) {
 		p := testPaths(t, m)
 		assertMissing(t, p.proxyURL)
 		assertMissing(t, p.pidFile)
+		assertMissing(t, p.vbsFile)
 	})
 
 	t.Run("spawn failure removes startup entry", func(t *testing.T) {
@@ -393,6 +401,7 @@ func TestInstallWindowsFailures(t *testing.T) {
 		p := testPaths(t, m)
 		assertMissing(t, p.proxyURL)
 		assertMissing(t, p.pidFile)
+		assertMissing(t, p.vbsFile)
 	})
 }
 
@@ -533,6 +542,7 @@ func TestUninstallWindowsRemovesStartupAndProcess(t *testing.T) {
 	}
 	assertMissing(t, p.proxyURL)
 	assertMissing(t, p.pidFile)
+	assertMissing(t, p.vbsFile)
 	assertCalls(t, cmds.snapshot(),
 		commandCall{name: "reg", args: []string{"query", windowsRunKey, "/v", "kfuse"}},
 		commandCall{name: "reg", args: []string{"delete", windowsRunKey, "/v", "kfuse", "/f"}},
@@ -909,12 +919,120 @@ func TestStatusServiceStates(t *testing.T) {
 		registered = false
 		m.processAlive = func(int) bool { return false }
 		_, _, detail = m.status()
-		for _, want := range []string{"service=not-installed", "pid=stale"} {
+		for _, want := range []string{"service=not-installed", "health=ok"} {
+			if !strings.Contains(detail, want) {
+				t.Fatalf("detail %q missing %q", detail, want)
+			}
+		}
+		if strings.Contains(detail, "pid=stale") {
+			t.Fatalf("healthy daemon reported stale pid: %q", detail)
+		}
+		assertMissing(t, p.pidFile)
+	})
+
+	t.Run("windows heals stale pid from health", func(t *testing.T) {
+		m, _, cmds := newTestDaemon(t, "windows")
+		p := testPaths(t, m)
+		if err := writeProxyURL(p, "http://127.0.0.1:8787"); err != nil {
+			t.Fatalf("writeProxyURL: %v", err)
+		}
+		writeTestFile(t, p.pidFile, "111", 0o600)
+		cmds.handler = func(name string, args []string) ([]byte, error) {
+			if name == "reg" && len(args) > 0 && args[0] == "query" {
+				return []byte("kfuse"), nil
+			}
+			return nil, fmt.Errorf("unexpected command %s %v", name, args)
+		}
+		m.processAlive = func(int) bool { return false }
+		m.probePID = func(string, time.Duration) (int, error) { return 2222, nil }
+		running, _, detail := m.status()
+		if !running {
+			t.Fatalf("status running = false, detail %q", detail)
+		}
+		for _, want := range []string{"service=installed", "pid=2222", "health=ok"} {
+			if !strings.Contains(detail, want) {
+				t.Fatalf("detail %q missing %q", detail, want)
+			}
+		}
+		if strings.Contains(detail, "pid=stale") {
+			t.Fatalf("healthy daemon reported stale pid: %q", detail)
+		}
+		if got := readFileString(t, p.pidFile); got != "2222" {
+			t.Fatalf("healed daemon.pid = %q, want 2222", got)
+		}
+	})
+
+	t.Run("windows heals missing pid from health", func(t *testing.T) {
+		m, _, _ := newTestDaemon(t, "windows")
+		p := testPaths(t, m)
+		if err := writeProxyURL(p, "http://127.0.0.1:8787"); err != nil {
+			t.Fatalf("writeProxyURL: %v", err)
+		}
+		m.probePID = func(string, time.Duration) (int, error) { return 3333, nil }
+		running, _, detail := m.status()
+		if !running {
+			t.Fatalf("status running = false, detail %q", detail)
+		}
+		if !strings.Contains(detail, "pid=3333") {
+			t.Fatalf("detail %q missing healed pid", detail)
+		}
+		if got := readFileString(t, p.pidFile); got != "3333" {
+			t.Fatalf("healed daemon.pid = %q, want 3333", got)
+		}
+	})
+
+	t.Run("windows unhealthy treats pid as stale", func(t *testing.T) {
+		m, _, _ := newTestDaemon(t, "windows")
+		p := testPaths(t, m)
+		if err := writeProxyURL(p, "http://127.0.0.1:8787"); err != nil {
+			t.Fatalf("writeProxyURL: %v", err)
+		}
+		writeTestFile(t, p.pidFile, "777", 0o600)
+		m.probe = func(string, time.Duration) error { return errors.New("connection refused") }
+		running, _, detail := m.status()
+		if running {
+			t.Fatalf("status running = true for unreachable health, detail %q", detail)
+		}
+		for _, want := range []string{"pid=stale", "health=unreachable"} {
 			if !strings.Contains(detail, want) {
 				t.Fatalf("detail %q missing %q", detail, want)
 			}
 		}
 	})
+}
+
+func TestUninstallWindowsStopsDaemonFromHealthWhenPIDMissing(t *testing.T) {
+	m, _, cmds := newTestDaemon(t, "windows")
+	p := testPaths(t, m)
+	if err := writeProxyURL(p, "http://127.0.0.1:8787"); err != nil {
+		t.Fatalf("writeProxyURL: %v", err)
+	}
+	if err := writeFileAtomic(p.vbsFile, []byte("script"), 0o600); err != nil {
+		t.Fatalf("write vbs: %v", err)
+	}
+	var terminated []int
+	m.terminatePID = func(pid int) error {
+		terminated = append(terminated, pid)
+		return nil
+	}
+	m.probePID = func(proxyURL string, timeout time.Duration) (int, error) {
+		if proxyURL == "http://127.0.0.1:8787" {
+			return 5151, nil
+		}
+		return 0, errors.New("unexpected URL")
+	}
+	cmds.handler = func(string, []string) ([]byte, error) {
+		return nil, errors.New("value not found")
+	}
+	if err := m.uninstall(); err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	if !reflect.DeepEqual(terminated, []int{5151}) {
+		t.Fatalf("terminated = %v, want [5151]", terminated)
+	}
+	assertMissing(t, p.pidFile)
+	assertMissing(t, p.proxyURL)
+	assertMissing(t, p.vbsFile)
 }
 
 func TestStopPIDFallback(t *testing.T) {

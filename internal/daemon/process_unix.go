@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/sambaram/kfuse/internal/proc"
 )
 
 func startDetachedProcess(binaryPath string, args []string, logPath string) (int, error) {
@@ -58,9 +60,5 @@ func terminateProcess(pid int) error {
 }
 
 func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return proc.Alive(pid)
 }

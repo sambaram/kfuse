@@ -347,11 +347,39 @@ func TestSystemdState(t *testing.T) {
 	}
 }
 
-func TestWindowsStartupCommand(t *testing.T) {
-	got := windowsStartupCommand(`C:\Program Files\kfuse\kfuse.exe`, 8787)
-	want := `"C:\Program Files\kfuse\kfuse.exe" serve --port 8787`
+func TestWindowsVBSContentAndStartupCommand(t *testing.T) {
+	got := windowsVBSContent(`C:\Program Files\kfuse\kfuse.exe`, 8787)
+	want := "Set sh = CreateObject(\"WScript.Shell\")\n" +
+		"sh.Run \"\"\"C:\\Program Files\\kfuse\\kfuse.exe\"\" serve --port 8787\", 0, False\n"
 	if got != want {
-		t.Fatalf("windowsStartupCommand = %q, want %q", got, want)
+		t.Fatalf("windowsVBSContent = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "wscript.exe") {
+		t.Fatalf("VBS unexpectedly contains registry wrapper: %q", got)
+	}
+	cmd := windowsStartupCommand(`C:\Users\Adm\.kfuse\kfuse-serve.vbs`)
+	wantCmd := `wscript.exe //B //Nologo "C:\Users\Adm\.kfuse\kfuse-serve.vbs"`
+	if cmd != wantCmd {
+		t.Fatalf("windowsStartupCommand = %q, want %q", cmd, wantCmd)
+	}
+}
+
+func TestProbeHealthPIDReadsHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != healthPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Kfuse-PID", "4242")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	pid, err := probeHealthPID(server.URL, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("probeHealthPID: %v", err)
+	}
+	if pid != 4242 {
+		t.Fatalf("probeHealthPID pid = %d, want 4242", pid)
 	}
 }
 

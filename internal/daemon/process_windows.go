@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/sambaram/kfuse/internal/proc"
 )
 
 const (
@@ -76,17 +78,5 @@ func terminateProcess(pid int) error {
 }
 
 func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	handle, err := syscall.OpenProcess(processQueryLimited, false, uint32(pid))
-	if err != nil {
-		return false
-	}
-	defer syscall.CloseHandle(handle)
-	var exitCode uint32
-	if err := syscall.GetExitCodeProcess(handle, &exitCode); err != nil {
-		return false
-	}
-	return exitCode == stillActive
+	return proc.Alive(pid)
 }

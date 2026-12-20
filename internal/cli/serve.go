@@ -10,14 +10,17 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/sambaram/kfuse/internal/budget"
 	"github.com/sambaram/kfuse/internal/cloud"
 	"github.com/sambaram/kfuse/internal/extensions"
+	"github.com/sambaram/kfuse/internal/proc"
 	"github.com/sambaram/kfuse/internal/proxy"
 	"github.com/sambaram/kfuse/internal/scanner"
+	"github.com/sambaram/kfuse/internal/state"
 )
 
 // ServeOptions configures the standalone loopback proxy used by IDE agents.
@@ -41,13 +44,13 @@ type ServeOptions struct {
 	DenyShell          []string
 	DenyPaths          []string
 	WebhookURL         string
-	WarnAt               float64
-	MaxHourlyRate        float64
-	BurnRateMultiplier   float64
-	BurnRateWindowSec    int
-	IncidentBufferSize   int
-	CustomSecrets        []string
-	DowngradeAt          float64
+	WarnAt             float64
+	MaxHourlyRate      float64
+	BurnRateMultiplier float64
+	BurnRateWindowSec  int
+	IncidentBufferSize int
+	CustomSecrets      []string
+	DowngradeAt        float64
 	FallbackModel      string
 	// FallbackInputPer1M and FallbackOutputPer1M override the conservative
 	// USD/MTok rate used for models missing from every pricing source.
@@ -78,6 +81,8 @@ type ServeOptions struct {
 	LogPath              string
 	StatePath            string
 	AuditPath            string
+	// PIDPath overrides ~/.kfuse/daemon.pid (or the StatePath directory).
+	PIDPath string
 	// Ready, if non-nil, receives the bound address once the listener is up.
 	// Tests use it to connect before cancelling the context.
 	Ready func(addr net.Addr)
@@ -205,6 +210,26 @@ func Serve(ctx context.Context, opts ServeOptions) (ServeSummary, error) {
 		return ServeSummary{}, err
 	}
 	defer sess.shutdown("")
+
+	pidPath := servePIDPath(opts)
+	if pidPath != "" {
+		if err := proc.Write(pidPath, os.Getpid()); err != nil {
+			fmt.Fprintf(sess.live, "[KFUSE] warning: daemon PID file not written: %v\n", err)
+		} else {
+			defer func() { _ = proc.RemoveIfOwned(pidPath, os.Getpid()) }()
+		}
+	}
+
+	pruneStatePath := opts.StatePath
+	if pruneStatePath == "" {
+		pruneStatePath = sess.statePath
+	}
+	pruneCtx, cancelPrune := context.WithCancel(ctx)
+	defer cancelPrune()
+	if pruneStatePath != "" {
+		_, _ = state.PruneDeadSessions(pruneStatePath, time.Now(), nil)
+		go pruneDeadSessionsPeriodically(pruneCtx, pruneStatePath)
+	}
 
 	server := &http.Server{
 		Handler:           sess.handler,
@@ -391,4 +416,33 @@ func printServeSummary(w io.Writer, summary ServeSummary) {
 		fmt.Fprintf(w, "[KFUSE] audit log      : unavailable (%s)\n", summary.AuditErr)
 	}
 	fmt.Fprintln(w, "[KFUSE] ===================================================")
+}
+
+const staleSessionPruneInterval = 30 * time.Second
+
+func servePIDPath(opts ServeOptions) string {
+	if strings.TrimSpace(opts.PIDPath) != "" {
+		return opts.PIDPath
+	}
+	if strings.TrimSpace(opts.StatePath) != "" {
+		return proc.Path(filepath.Dir(opts.StatePath))
+	}
+	dir, err := state.DefaultDir()
+	if err != nil {
+		return ""
+	}
+	return proc.Path(dir)
+}
+
+func pruneDeadSessionsPeriodically(ctx context.Context, path string) {
+	ticker := time.NewTicker(staleSessionPruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = state.PruneDeadSessions(path, time.Now(), nil)
+		}
+	}
 }

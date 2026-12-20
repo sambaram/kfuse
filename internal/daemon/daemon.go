@@ -28,6 +28,7 @@ const (
 	windowsStartupValue  = "kfuse"
 	windowsRunKey        = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 	healthPath           = "/health"
+	healthPIDHeader      = "X-Kfuse-PID"
 	installHealthTimeout = 3 * time.Second
 	ensureHealthTimeout  = 200 * time.Millisecond
 	healthPollInterval   = 50 * time.Millisecond
@@ -47,6 +48,7 @@ type manager struct {
 	terminatePID    func(pid int) error
 	processAlive    func(pid int) bool
 	probe           func(proxyURL string, timeout time.Duration) error
+	probePID        func(proxyURL string, timeout time.Duration) (int, error)
 	portAvailable   func(port int) bool
 	freePort        func() (int, error)
 	installTimeout  time.Duration
@@ -61,6 +63,7 @@ type daemonPaths struct {
 	proxyURL    string
 	pidFile     string
 	logFile     string
+	vbsFile     string
 	launchAgent string
 	systemdUnit string
 }
@@ -74,6 +77,7 @@ func defaultManager() *manager {
 		terminatePID:    terminateProcess,
 		processAlive:    processAlive,
 		probe:           probeHealth,
+		probePID:        probeHealthPID,
 		portAvailable:   isPortAvailable,
 		freePort:        findFreePort,
 		installTimeout:  installHealthTimeout,
@@ -127,6 +131,7 @@ func (m *manager) paths() (daemonPaths, error) {
 		proxyURL:    filepath.Join(stateDir, "proxy.url"),
 		pidFile:     filepath.Join(stateDir, "daemon.pid"),
 		logFile:     filepath.Join(stateDir, "daemon.log"),
+		vbsFile:     filepath.Join(stateDir, "kfuse-serve.vbs"),
 		launchAgent: filepath.Join(home, "Library", "LaunchAgents", serviceLabel+".plist"),
 		systemdUnit: filepath.Join(home, ".config", "systemd", "user", systemdService),
 	}, nil
@@ -239,6 +244,7 @@ func (m *manager) status() (bool, string, string) {
 	var proxyURL string
 	var healthDetail string
 	healthy := false
+	livePID := 0
 	switch {
 	case readErr != nil && os.IsNotExist(readErr):
 		healthDetail = "health=missing-proxy-url"
@@ -250,20 +256,62 @@ func (m *manager) status() (bool, string, string) {
 			healthDetail = "health=invalid-proxy-url"
 		} else {
 			proxyURL = canonicalURL
-			if err := m.doProbe(canonicalURL, m.ensureTimeoutOrDefault()); err != nil {
+			if pid, err := m.probeStatus(canonicalURL, m.ensureTimeoutOrDefault()); err != nil {
 				healthDetail = fmt.Sprintf("health=unreachable: %v", err)
 			} else {
 				healthy = true
+				livePID = pid
 				healthDetail = "health=ok"
 			}
 		}
 	}
-	detail := serviceDetail
-	if detail != "" {
-		detail += "; "
+	parts := make([]string, 0, 3)
+	if serviceDetail != "" {
+		parts = append(parts, serviceDetail)
 	}
-	detail += healthDetail
-	return healthy, proxyURL, detail
+	if pidPart := m.reconcilePID(p, healthy, livePID); pidPart != "" {
+		parts = append(parts, pidPart)
+	}
+	if healthDetail != "" {
+		parts = append(parts, healthDetail)
+	}
+	return healthy, proxyURL, strings.Join(parts, "; ")
+}
+
+func (m *manager) probeStatus(proxyURL string, timeout time.Duration) (int, error) {
+	if m.probePID != nil {
+		return m.probePID(proxyURL, timeout)
+	}
+	if m.probe != nil {
+		return 0, m.probe(proxyURL, timeout)
+	}
+	return probeHealthPID(proxyURL, timeout)
+}
+
+// reconcilePID returns the sanitized pid= status fragment. A healthy daemon
+// heals a missing, stale, or mismatched daemon.pid with the live PID reported
+// by /health. Unhealthy daemons treat any recorded PID as stale.
+func (m *manager) reconcilePID(p daemonPaths, healthy bool, livePID int) string {
+	pid, ok := readPIDFile(p.pidFile)
+	if !healthy {
+		if ok {
+			return "pid=stale"
+		}
+		return ""
+	}
+	if livePID > 0 {
+		if !ok || pid != livePID || !m.isAlive(pid) {
+			_ = writeFileAtomic(p.pidFile, []byte(strconv.Itoa(livePID)), 0o600)
+		}
+		return fmt.Sprintf("pid=%d", livePID)
+	}
+	if ok {
+		if m.isAlive(pid) {
+			return fmt.Sprintf("pid=%d", pid)
+		}
+		_ = removeIfExists(p.pidFile)
+	}
+	return ""
 }
 
 func (m *manager) serviceStatus(p daemonPaths) string {
@@ -430,15 +478,44 @@ func (m *manager) startBackgroundProcess(binaryPath string, port int, p daemonPa
 
 func (m *manager) stopPIDFallback(p daemonPaths) error {
 	var errs []error
-	if pid, ok := readPIDFile(p.pidFile); ok {
+	seen := make(map[int]bool)
+	stop := func(pid int) {
+		if pid <= 0 || seen[pid] {
+			return
+		}
+		seen[pid] = true
 		if err := m.terminate(pid); err != nil {
 			errs = append(errs, fmt.Errorf("terminate daemon pid %d: %w", pid, err))
+		}
+	}
+	if pid, ok := readPIDFile(p.pidFile); ok {
+		stop(pid)
+	}
+	for _, candidate := range daemonHealthURLs(p) {
+		if livePID, err := m.probeStatus(candidate, m.ensureTimeoutOrDefault()); err == nil {
+			stop(livePID)
 		}
 	}
 	if err := removeIfExists(p.pidFile); err != nil {
 		errs = append(errs, fmt.Errorf("remove daemon PID file: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+func daemonHealthURLs(p daemonPaths) []string {
+	urls := make([]string, 0, 2)
+	if raw, err := readProxyURL(p); err == nil {
+		if canonical, _, err := parseProxyURL(raw); err == nil {
+			urls = append(urls, canonical)
+		}
+	}
+	defaultURL := proxyURLForPort(DefaultPort)
+	for _, existing := range urls {
+		if existing == defaultURL {
+			return urls
+		}
+	}
+	return append(urls, defaultURL)
 }
 
 func (m *manager) terminate(pid int) error {
@@ -531,6 +608,11 @@ func parseProxyURL(raw string) (string, int, error) {
 }
 
 func probeHealth(proxyURL string, timeout time.Duration) error {
+	_, err := probeHealthPID(proxyURL, timeout)
+	return err
+}
+
+func probeHealthPID(proxyURL string, timeout time.Duration) (int, error) {
 	if timeout <= 0 {
 		timeout = ensureHealthTimeout
 	}
@@ -539,21 +621,27 @@ func probeHealth(proxyURL string, timeout time.Duration) error {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+healthPath, nil)
 	if err != nil {
-		return fmt.Errorf("build health request: %w", err)
+		return 0, fmt.Errorf("build health request: %w", err)
 	}
 	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: timeout, Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health endpoint returned HTTP %d", resp.StatusCode)
+		return 0, fmt.Errorf("health endpoint returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	pid := 0
+	if raw := strings.TrimSpace(resp.Header.Get(healthPIDHeader)); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
+			pid = parsed
+		}
+	}
+	return pid, nil
 }
 
 func isPortAvailable(port int) bool {

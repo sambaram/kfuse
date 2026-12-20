@@ -139,6 +139,9 @@ type Options struct {
 	ClaudeSettingsPath string
 	// Receipt prints the compact end-of-session ASCII receipt.
 	Receipt bool
+	// Quiet suppresses kfuse's own startup banners and session summary while
+	// keeping child stdio, enforcement, and sanitized logs unchanged.
+	Quiet bool
 	// WebhookURL receives sanitized rule alerts. Empty disables them.
 	WebhookURL string
 	// OnLimit is "block" or "ask".
@@ -233,11 +236,15 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	// own stderr while they run. Sanitized alerts go to the session log and
 	// stderr is reserved for pre-launch notices and the post-exit summary.
 	opts = applyInheritedUpstreams(opts)
+	uiStderr := opts.Stderr
+	if opts.Quiet {
+		uiStderr = io.Discard
+	}
 	sess, err := newSession(sessionConfig{
 		BudgetUSD:            opts.BudgetUSD,
 		DailyBudgetUSD:       opts.DailyBudgetUSD,
 		Mode:                 opts.Mode,
-		Stderr:               opts.Stderr,
+		Stderr:               uiStderr,
 		AnthropicUpstream:    opts.AnthropicUpstream,
 		OpenAIUpstream:       opts.OpenAIUpstream,
 		GeminiUpstream:       opts.GeminiUpstream,
@@ -287,7 +294,9 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 		return Summary{}, err
 	}
 	defer sess.shutdown("")
-	sess.announceLog()
+	if !opts.Quiet {
+		sess.announceLog()
+	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -437,9 +446,11 @@ func (r *Runner) Run(ctx context.Context) (Summary, error) {
 	}
 	sess.shutdown(fmt.Sprintf("[KFUSE] session ended: exit=%d spend=$%.6f tripped=%t secrets=%d",
 		exitCode, snapshot.SpentUSD, snapshot.Tripped, stats.SecretsCaught))
-	printSummary(sess.ui, summary)
-	if opts.Receipt {
-		receipt.Render(sess.ui, receiptData)
+	if !opts.Quiet {
+		printSummary(sess.ui, summary)
+		if opts.Receipt {
+			receipt.Render(sess.ui, receiptData)
+		}
 	}
 
 	if serverErr != nil {
@@ -472,7 +483,11 @@ func DaemonBaseURL(raw string) (string, error) {
 // applies the same environment scrubbing, egress allowlist, output redaction,
 // and kernel sandbox as a normal run without opening a second proxy session.
 func (r *Runner) runViaDaemon(ctx context.Context, opts Options, daemonBase string) (Summary, error) {
-	ui := &lockedWriter{w: opts.Stderr}
+	uiStderr := opts.Stderr
+	if opts.Quiet {
+		uiStderr = io.Discard
+	}
+	ui := &lockedWriter{w: uiStderr}
 	workspace := opts.SandboxWorkspace
 	if workspace == "" {
 		workspace, _ = os.Getwd()
